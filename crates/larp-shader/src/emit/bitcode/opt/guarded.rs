@@ -99,19 +99,16 @@ impl Module {
         {
             return;
         }
-        if self.pixel_stage && !pixel_wave_skip_enabled() {
-            return;
-        }
         // `dx.op.waveAnyTrue` excludes pixel helper lanes, which can corrupt
         // downstream screen-space derivatives or quad ops; disallow dynamic
         // wave skipping in pixel stages until helper-independent demand is proven.
-        let allow_wave_skip = wave_fast_skip_enabled() && !self.pixel_stage;
+        // Static wave-uniform conditions (e.g. CBuffer flags) are identical for
+        // all lanes including pixel helper lanes and safe on both NVIDIA and AMD.
+        let allow_wave_skip =
+            wave_fast_skip_enabled() && (!self.pixel_stage || pixel_wave_skip_enabled());
         let allow_loops = loop_lighting_gates_enabled();
-        let uniform_strict = self.wave_uniform_mode() == (true, true);
-        if !uniform_strict && !allow_wave_skip {
-            return;
-        }
-        self.guard_material_work_with(uniform_strict, allow_wave_skip, allow_loops);
+        let allow_uniform = true;
+        self.guard_material_work_with(allow_uniform, allow_wave_skip, allow_loops);
     }
 
     pub(crate) fn guard_material_work_with(

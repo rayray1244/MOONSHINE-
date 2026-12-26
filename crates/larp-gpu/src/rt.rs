@@ -7876,7 +7876,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             }
             first += triangles;
         }
-        l.hold(Box::new(range.clone()));
+        l.hold_position_range(range.clone());
         POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
         POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
     }

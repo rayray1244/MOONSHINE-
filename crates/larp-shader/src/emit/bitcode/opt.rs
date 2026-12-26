@@ -1024,7 +1024,7 @@ impl Module {
     /// Whether write `i` can change what a buffer view reads.
     fn may_change_buffers(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
-            Op::Store(..) => false,
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
             Op::Call(f, _) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
@@ -6413,7 +6413,7 @@ impl Module {
                     .body
                     .iter()
                     .rev()
-                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .find(|&&i| self.class(effects, i) == Effect::Writes && self.may_change_buffers(i))
                     .map_or(entry[b], |&i| n + i as usize),
             );
         }
@@ -7503,7 +7503,9 @@ impl Module {
                     }
                 }
                 if class == Effect::Writes {
-                    region = self.blocks.len() + i as usize;
+                    if self.may_change_buffers(i) {
+                        region = self.blocks.len() + i as usize;
+                    }
                     read.clear();
                 }
                 kept.push(i);
@@ -9574,7 +9576,7 @@ impl Module {
             let body_len = self.blocks[b].body.len();
             let mut region_id = 0usize;
             let mut by_key: BTreeMap<
-                (usize, V, Vec<V>, bool, Option<u32>, u32, Option<V>),
+                (usize, V, Vec<V>, bool, u32, Option<V>),
                 Vec<Candidate>,
             > = BTreeMap::new();
             for pos in 0..body_len {
@@ -9635,7 +9637,6 @@ impl Module {
                         *handle,
                         group_terms,
                         clamped_2gb,
-                        align_block,
                         f,
                         if heap { shift_guard } else { None },
                     ))
@@ -9669,11 +9670,7 @@ impl Module {
                         continue;
                     }
                     let run_start = cands[i].off;
-                    let align_block = cands[i].align_block;
-                    let tight = !aggressive_wide
-                        && (cands[i].shift_guard.is_some() || align_block.is_some());
-                    let hole = if tight { 0 } else { base_hole };
-                    let max_span = if tight { 48 } else { usize::MAX };
+                    let mut align_block = cands[i].align_block;
                     let mut run_idx = vec![i];
                     let mut cur_end = run_start.saturating_add(4 * cands[i].width);
                     let mut run_min_pos = cands[i].pos;
@@ -9688,6 +9685,15 @@ impl Module {
                             j += 1;
                             continue;
                         }
+                        let merged_align = match (align_block, cands[j].align_block) {
+                            (Some(a), Some(b_al)) => Some(a.min(b_al)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                        let tight = !aggressive_wide
+                            && (cands[i].shift_guard.is_some() || merged_align.is_some());
+                        let hole = if tight { 0 } else { base_hole };
+                        let max_span = if tight { 48 } else { usize::MAX };
                         if cands[j].off > cur_end.saturating_add(hole) {
                             break;
                         }
@@ -9697,11 +9703,12 @@ impl Module {
                             && (cands[j].off - run_start).is_multiple_of(4)
                             && new_end - run_start <= 16
                             && new_max_pos - new_min_pos <= max_span
-                            && align_block.is_none_or(|a| run_start / a == (new_end - 1) / a)
+                            && merged_align.is_none_or(|a| run_start / a == (new_end - 1) / a)
                         {
                             cur_end = new_end;
                             run_min_pos = new_min_pos;
                             run_max_pos = new_max_pos;
+                            align_block = merged_align;
                             run_idx.push(j);
                         }
                         j += 1;
@@ -9929,7 +9936,8 @@ impl Module {
         }
         let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        let mut seen: FxHashMap<(u32, V, Vec<V>, u32), Vec<(u32, usize)>> = FxHashMap::default();
+        let mut seen: FxHashMap<(u32, V, Vec<(bool, V)>, u32), Vec<(u32, usize)>> =
+            FxHashMap::default();
         let mut dwords: Vec<(u32, u32)> = Vec::new();
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
@@ -9948,9 +9956,9 @@ impl Module {
                         let &[_, handle, row] = args.as_slice() else {
                             continue;
                         };
-                        let at = match self.op_of(row) {
+                        let key = if let Some(at) = match self.op_of(row) {
                             Some(&Op::Bin(Bin::LShr, at, by)) if self.int_k(by) == Some((32, 4)) => {
-                                at
+                                Some(at)
                             }
                             Some(Op::Call(g, a))
                                 if self.funcs[*g as usize].name == "dx.op.tertiary.i32"
@@ -9959,14 +9967,44 @@ impl Module {
                                     && self.int_k(a[1]) == Some((32, 28))
                                     && self.int_k(a[2]) == Some((32, 4)) =>
                             {
-                                a[3]
+                                Some(a[3])
                             }
-                            _ => continue,
-                        };
-                        let Some((terms, offset)) = self.row_aligned_address(at) else {
+                            _ => None,
+                        } {
+                            let Some((terms, offset)) = self.row_aligned_address(at) else {
+                                continue;
+                            };
+                            // Canonicalize `Shl(x, 4)` -> `(true, x)` so lane 0 simplified
+                            // into `x & 0x0FFF_FFFF` or `x` matches `((x << 4) + k) >> 4`.
+                            let mut row_terms: Vec<(bool, V)> = terms
+                                .into_iter()
+                                .map(|t| match self.op_of(t) {
+                                    Some(&Op::Bin(Bin::Shl, x, by))
+                                        if self.int_k(by) == Some((32, 4)) =>
+                                    {
+                                        (true, x)
+                                    }
+                                    _ => (false, t),
+                                })
+                                .collect();
+                            row_terms.sort_unstable();
+                            (row_terms, offset >> 4)
+                        } else if let Some(&Op::Bin(Bin::And, x, y)) = self.op_of(row) {
+                            let base = if self.int_k(y) == Some((32, 0x0fff_ffff)) {
+                                Some(x)
+                            } else if self.int_k(x) == Some((32, 0x0fff_ffff)) {
+                                Some(y)
+                            } else {
+                                None
+                            };
+                            let Some(base) = base else { continue };
+                            (vec![(true, base)], 0)
+                        } else if self.unsigned_max(row, 32, 6) <= 0x0fff_ffff {
+                            (vec![(true, row)], 0)
+                        } else {
                             continue;
                         };
-                        let reads = seen.entry((*f, handle, terms, offset >> 4)).or_default();
+                        let reads = seen.entry((*f, handle, key.0, key.1)).or_default();
                         let earlier = reads.iter().find(|&&(_, at)| {
                             at == b || (cross_block && Self::dominates(&tree.idom, at, b))
                         });

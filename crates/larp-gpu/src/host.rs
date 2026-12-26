@@ -10066,6 +10066,14 @@ pub(crate) fn capture_completed(queue: usize) -> u64 {
 
 type AfterSignal = Box<dyn FnOnce(QueueFence) + Send>;
 
+/// Items retained by a command list until reset. Storing `Arc<crate::rt::Range>`
+/// inline avoids hundreds of small `Box::new` heap allocations per RT list.
+#[allow(dead_code)]
+enum HeldItem {
+    Any(Box<dyn std::any::Any + Send>),
+    PositionRange(std::sync::Arc<crate::rt::Range>),
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -10093,8 +10101,8 @@ struct Deferred {
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     /// What else the list's commands need alive until it has run: a DLSS
-    /// feature it evaluated (`crate::dlss`).
-    held: Vec<Box<dyn std::any::Any + Send>>,
+    /// feature it evaluated (`crate::dlss`) or RT position copy ranges.
+    held: Vec<HeldItem>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -11008,8 +11016,8 @@ mod retirement_tests {
                 let mut d = record.deferred();
                 let step = Probe(1);
                 d.copies.push(Step::Host(Box::new(move || { let _ = &step; })));
-                d.held.push(Box::new(Probe(2)));
-                d.held.push(Box::new(Probe(3)));
+                d.held.push(HeldItem::Any(Box::new(Probe(2))));
+                d.held.push(HeldItem::Any(Box::new(Probe(3))));
                 d.ends_at_write = true;
                 d.budget_zeroed = true;
                 d.indirect_used = 24;
@@ -21426,7 +21434,12 @@ impl HostList {
     /// Keeps `thing` until the list is reset (after it has run, or without
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
-        self.deferred().held.push(thing);
+        self.deferred().held.push(HeldItem::Any(thing));
+    }
+
+    /// Keeps an RT BLAS position copy range alive inline without boxing.
+    pub(crate) fn hold_position_range(&self, range: std::sync::Arc<crate::rt::Range>) {
+        self.deferred().held.push(HeldItem::PositionRange(range));
     }
 
     /// The title's occlusion queries on the list (`crate::query`).

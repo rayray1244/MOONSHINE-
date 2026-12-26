@@ -894,6 +894,17 @@ impl Module {
                     return Some(e);
                 }
             }
+            Op::Bin(Bin::Mul, a, b) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
+                if let (Some(x), Some(y)) = (
+                    self.min_positive_bound(*a, next),
+                    self.min_positive_bound(*b, next),
+                ) {
+                    let prod = x * y;
+                    if prod.is_finite() && prod >= f32::MIN_POSITIVE {
+                        return Some(prod);
+                    }
+                }
+            }
             Op::Select(_, t, f) => {
                 if let (Some(a), Some(b)) = (self.min_positive_bound(*t, next), self.min_positive_bound(*f, next)) {
                     return Some(a.min(b));
@@ -917,6 +928,27 @@ impl Module {
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 match (name, args.first().and_then(|&op| self.int_value(op))) {
+                    ("dx.op.unary.f32", Some(24)) => {
+                        if let Some(&x) = args.get(1)
+                            && let Some(e) = self.min_positive_bound(x, next)
+                        {
+                            let s = e.sqrt();
+                            if s.is_finite() && s >= f32::MIN_POSITIVE {
+                                return Some(s);
+                            }
+                        }
+                    }
+                    ("dx.op.unary.f32", Some(21)) => {
+                        if let Some(&x) = args.get(1)
+                            && let Some((lo, _)) = self.float_bounds(x, next)
+                            && lo >= -120.0
+                        {
+                            let e = 2.0f32.powf(lo);
+                            if e.is_finite() && e >= f32::MIN_POSITIVE {
+                                return Some(e);
+                            }
+                        }
+                    }
                     ("dx.op.binary.f32", Some(35)) => {
                         let a = args.get(1).and_then(|&x| self.min_positive_bound(x, next));
                         let b = args.get(2).and_then(|&x| self.min_positive_bound(x, next));
@@ -1071,6 +1103,34 @@ impl Module {
         }
     }
 
+    /// Proves that `fdiv a, b` is guaranteed strictly finite (never NaN, never ±Inf,
+    /// denominator bounded away from zero by at least `f32::MIN_POSITIVE`, and quotient
+    /// bounded within `f32::MAX`) so NVIDIA's DXIL->SASS backend can emit 1-inst `MUFU.RCP`
+    /// for provably-finite reciprocals instead of a ~14-inst IEEE division sequence.
+    pub(crate) fn is_provably_finite_fdiv(&self, a: V, b: V, depth: u32) -> bool {
+        if self.may_be_non_finite(a, depth) || self.may_be_non_finite(b, depth) {
+            return false;
+        }
+        let min_b = self.min_positive_bound(b, depth).or_else(|| {
+            self.float_bounds(b, depth)
+                .and_then(|(_, hi)| (hi < 0.0).then_some(-hi))
+        });
+        let Some(min_b) = min_b else {
+            return false;
+        };
+        if !min_b.is_finite() || min_b < f32::MIN_POSITIVE {
+            return false;
+        }
+        if let Some(ka) = self.f32_value(a) {
+            return ka.is_finite() && (ka.abs() as f64) / (min_b as f64) <= f32::MAX as f64;
+        }
+        if let Some((lo, hi)) = self.float_bounds(a, depth) {
+            let max_a = lo.abs().max(hi.abs());
+            return max_a.is_finite() && (max_a as f64) / (min_b as f64) <= f32::MAX as f64;
+        }
+        false
+    }
+
     /// Protect both the strict dataflow cone and local operations that can
     /// produce or consume non-finite values from `fast` and `FMad` contraction.
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
@@ -1088,7 +1148,7 @@ impl Module {
                     continue;
                 }
                 strict[i as usize] = match &inst.op {
-                    Op::Bin(Bin::SDiv, _, _) => true,
+                    Op::Bin(Bin::SDiv, a, b) => !self.is_provably_finite_fdiv(*a, *b, 2),
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
                         self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
                     }
