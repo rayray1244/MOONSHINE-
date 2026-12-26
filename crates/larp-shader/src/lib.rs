@@ -10,6 +10,7 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub(crate) mod fast_hash;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -109,6 +110,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("fast_hash.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),

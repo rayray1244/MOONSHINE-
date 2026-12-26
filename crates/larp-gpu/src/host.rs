@@ -19818,10 +19818,13 @@ impl HostList {
     pub(crate) fn note_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
         if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.mark_dirty(DIRTY_BARRIER_BATCHES);
-            self.barrier_batches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(crate::barriers::Batch::new(globals, textures));
+            let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
+            let skip_dup_full = crate::barriers::Batch::is_standalone_full(globals, textures)
+                && batches.last().is_some_and(crate::barriers::Batch::full);
+            if !skip_dup_full {
+                batches.push(crate::barriers::Batch::new(globals, textures));
+            }
+            drop(batches);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
     }

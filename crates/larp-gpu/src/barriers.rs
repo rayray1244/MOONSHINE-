@@ -2198,6 +2198,11 @@ impl Batch {
         Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
     }
 
+    /// True when the incoming barrier call is a single standalone full global wait.
+    pub(crate) fn is_standalone_full(globals: &[Global], textures: &[Texture]) -> bool {
+        textures.is_empty() && globals == [FULL]
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.globals.is_empty() && self.textures.is_empty()
     }

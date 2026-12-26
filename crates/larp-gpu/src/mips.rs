@@ -1673,22 +1673,30 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
         return;
     }
     let mut seen = crate::host::FastSet::default();
-    let mut pending = Vec::new();
-    let mut note = |h: &Arc<Hosted>| {
+    let mut pending: Vec<&Arc<Hosted>> = Vec::new();
+    #[inline]
+    fn note<'a>(
+        seen: &mut crate::host::FastSet<usize>,
+        pending: &mut Vec<&'a Arc<Hosted>>,
+        h: &'a Arc<Hosted>,
+    ) {
         if h.made().is_none() && !h.unmade() && seen.insert(Arc::as_ptr(h) as usize) {
-            pending.push(h.clone());
+            pending.push(h);
         }
-    };
+    }
     for op in ops.iter().rev() {
         match op {
             Op::Copy { from, into, .. } => {
-                note(into);
-                note(from);
+                note(&mut seen, &mut pending, into);
+                note(&mut seen, &mut pending, from);
             }
-            Op::GpuUpload { into, .. } | Op::Upload { into, .. } => note(into),
-            Op::Shows { hosted, .. } => note(hosted),
+            Op::GpuUpload { into, .. } | Op::Upload { into, .. } => {
+                note(&mut seen, &mut pending, into);
+            }
+            Op::Shows { hosted, .. } => note(&mut seen, &mut pending, hosted),
         }
     }
+    drop(seen);
     if pending.len() < MIN_BATCH {
         return;
     }
@@ -1706,9 +1714,13 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
             }))
             .collect()
     });
+    if helpers.is_empty() {
+        return;
+    }
     let share = pending.len().div_ceil(helpers.len() + 1);
     for (helper, chunk) in helpers.iter().zip(pending.chunks(share)) {
-        let _ = helper.give(chunk.to_vec());
+        let batch: Vec<Arc<Hosted>> = chunk.iter().map(|h| (*h).clone()).collect();
+        let _ = helper.give(batch);
     }
 }
 

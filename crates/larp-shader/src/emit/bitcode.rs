@@ -1703,8 +1703,8 @@ impl Module {
         &mut self,
         max_pairs: u8,
         sites: &[ExchangeSite],
-        bank_adds: &mut HashSet<u32>,
-        trailing_syncs: &mut HashSet<u32>,
+        bank_adds: &mut crate::fast_hash::FxHashSet<u32>,
+        trailing_syncs: &mut crate::fast_hash::FxHashSet<u32>,
     ) {
         if max_pairs < 2 || sites.len() < 2 {
             return;
@@ -1910,8 +1910,8 @@ impl Module {
     pub(crate) fn ping_pong_exchanges(
         &mut self,
         stride: u32,
-        bank_adds: &HashSet<u32>,
-        trailing_syncs: &HashSet<u32>,
+        bank_adds: &crate::fast_hash::FxHashSet<u32>,
+        trailing_syncs: &crate::fast_hash::FxHashSet<u32>,
     ) {
         if stride == 0 || bank_adds.is_empty() {
             return;
@@ -2607,8 +2607,8 @@ mod tests {
         let value = s.m.extract(b, load, 0);
         let candidate = exchange(&mut s, value);
         let sites = [anchor, candidate];
-        let mut banks = HashSet::from(sites.map(|site| site.bank_add));
-        let mut trailing = HashSet::from(sites.map(|site| site.trailing_sync));
+        let mut banks: crate::fast_hash::FxHashSet<u32> = sites.map(|site| site.bank_add).into_iter().collect();
+        let mut trailing: crate::fast_hash::FxHashSet<u32> = sites.map(|site| site.trailing_sync).into_iter().collect();
         let before = s.m.blocks[b].body.clone();
 
         s.m.coalesce_exchanges(2, &sites, &mut banks, &mut trailing);

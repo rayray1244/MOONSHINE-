@@ -2475,8 +2475,8 @@ impl Module {
         if passes & DEAD != 0 {
             self.dedup_discards();
             self.drop_dead();
-            self.dedup_barriers();
             self.narrow_barrier_modes();
+            self.dedup_barriers();
         }
     }
 
@@ -2562,7 +2562,8 @@ impl Module {
     }
 
     /// Drops redundant back-to-back `dx.op.barrier` calls within a block when no
-    /// memory read or write stands between them and one barrier's fence flags cover the other.
+    /// memory read or write stands between them, merging disjoint fence flags
+    /// into a single barrier call.
     fn dedup_barriers(&mut self) {
         let effects = self.effects();
         for b in 0..self.blocks.len() {
@@ -2571,6 +2572,7 @@ impl Module {
             }
             let mut body = std::mem::take(&mut self.blocks[b].body);
             let mut keep = vec![true; body.len()];
+            let mut rewrite: Vec<(u32, u32)> = Vec::new();
             let mut last: Option<(usize, u32)> = None;
             let mut changed = false;
             for (pos, &inst_idx) in body.iter().enumerate() {
@@ -2584,7 +2586,11 @@ impl Module {
                             last = Some((pos, mode));
                             changed = true;
                         } else {
-                            last = Some((pos, mode));
+                            let merged = prev_mode | mode;
+                            rewrite.push((body[prev_pos], merged));
+                            keep[pos] = false;
+                            last = Some((prev_pos, merged));
+                            changed = true;
                         }
                     } else {
                         last = Some((pos, mode));
@@ -2615,11 +2621,20 @@ impl Module {
                 });
             }
             self.blocks[b].body = body;
+            for (inst_idx, merged) in rewrite {
+                let mode_v = self.i32(merged);
+                if let Op::Call(_, ref mut args) = self.insts[inst_idx as usize].op
+                    && args.len() > 1
+                {
+                    args[1] = mode_v;
+                }
+            }
         }
     }
 
     /// Strips `UAVFenceGlobal` (`2`) / `UAVFenceThreadGroup` (`4`) from `dx.op.barrier`
-    /// calls that no global UAV write/atomic can reach along any CFG path.
+    /// calls that no global UAV write/atomic can reach along any CFG path since entry
+    /// or the last threadgroup-synchronized global UAV fence (`mode & 3 == 3`).
     fn narrow_barrier_modes(&mut self) {
         let nb = self.blocks.len();
         if nb == 0 {
@@ -2635,30 +2650,45 @@ impl Module {
         };
 
         let mut has_any_uav_barrier = false;
-        let mut block_writes = vec![false; nb];
+        // Forward gen/kill transfer for reaching UAV writes:
+        // - block_gen[b]: a UAV write occurs after the last `(mode & 3) == 3` barrier in block b
+        // - block_kill[b]: block b contains a `(mode & 3) == 3` barrier (SyncThreadGroup | UAVFenceGlobal)
+        let mut block_gen = vec![false; nb];
+        let mut block_kill = vec![false; nb];
         for (b, blk) in self.blocks.iter().enumerate() {
+            let mut generates = false;
+            let mut kill = false;
             for &inst_idx in &blk.body {
                 if let Some(mode) = self.barrier_mode(inst_idx) {
                     if mode & 6 != 0 {
                         has_any_uav_barrier = true;
                     }
+                    if (mode & 3) == 3 {
+                        kill = true;
+                        generates = false;
+                    }
                 } else if is_uav_write(inst_idx) {
-                    block_writes[b] = true;
+                    generates = true;
                 }
             }
+            block_gen[b] = generates;
+            block_kill[b] = kill;
         }
         if !has_any_uav_barrier {
             return;
         }
 
+        // Fixed-point dataflow:
+        //   in_dirty[s]  = OR_{p in preds(s)} out_dirty[p]
+        //   out_dirty[b] = block_gen[b] || (in_dirty[b] && !block_kill[b])
         let mut in_dirty = vec![false; nb];
-        let mut out_dirty = block_writes.clone();
+        let mut out_dirty = block_gen.clone();
         let mut queue: Vec<usize> = (0..nb).filter(|&b| out_dirty[b]).collect();
         while let Some(b) = queue.pop() {
             for &s in &*successors(self.blocks[b].term) {
                 if s < nb && !in_dirty[s] {
                     in_dirty[s] = true;
-                    if !out_dirty[s] {
+                    if !block_kill[s] && !out_dirty[s] {
                         out_dirty[s] = true;
                         queue.push(s);
                     }
@@ -2676,6 +2706,9 @@ impl Module {
                         if narrowed != 0 {
                             to_narrow.push((inst_idx, narrowed));
                         }
+                    } else if dirty && (mode & 3) == 3 {
+                        // All threads in the group have now fenced global UAV writes.
+                        dirty = false;
                     }
                 } else if is_uav_write(inst_idx) {
                     dirty = true;
@@ -17501,6 +17534,95 @@ mod pr3145_tests {
             .filter_map(|&idx| k.m.barrier_mode(idx))
             .collect();
         assert_eq!(barriers, vec![9, 9]);
+        k.m.write();
+    }
+
+    #[test]
+    fn barrier_narrowing_clears_dirty_after_global_uav_sync_and_merges_disjoint() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let void = k.m.void();
+        let fty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(fty);
+        let barrier = k
+            .m
+            .function("dx.op.barrier", fty, Some(Attr::NoDuplicate), false);
+        let op80 = k.m.i32(80);
+        let m11 = k.m.i32(11); // SyncThreadGroup | UAVFenceGlobal | TGSMFence
+        let m9 = k.m.i32(9);   // SyncThreadGroup | TGSMFence
+        let m2 = k.m.i32(2);   // UAVFenceGlobal
+        let zero = k.m.i32(0);
+
+        // Phase 1: UAV write -> barrier(11) must stay 11 and clear dirty.
+        k.m.call(k.b, k.writes, vec![zero, zero]);
+        k.m.call(k.b, barrier, vec![op80, m11]);
+        // Live read (consumed below) separates barriers without dirtying UAVs.
+        let r = k.m.call(k.b, k.reads, vec![zero]);
+        // Phase 2: no UAV write since barrier(11), so barrier(11) narrows to 9.
+        k.m.call(k.b, barrier, vec![op80, m11]);
+        // Adjacent disjoint barriers after another UAV write merge into one 11.
+        k.m.call(k.b, k.writes, vec![zero, r]);
+        k.m.call(k.b, barrier, vec![op80, m9]);
+        k.m.call(k.b, barrier, vec![op80, m2]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(DEAD);
+        let barriers: Vec<u32> = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter_map(|&idx| k.m.barrier_mode(idx))
+            .collect();
+        assert_eq!(barriers, vec![11, 9, 11]);
+        k.m.write();
+    }
+
+    #[test]
+    fn barrier_narrowing_preserves_global_fence_across_conditional_uav_write() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let void = k.m.void();
+        let fty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(fty);
+        let barrier = k
+            .m
+            .function("dx.op.barrier", fty, Some(Attr::NoDuplicate), false);
+        let op80 = k.m.i32(80);
+        let m11 = k.m.i32(11);
+        let zero = k.m.i32(0);
+
+        let cond_val = k.m.call(k.b, k.reads, vec![zero]);
+        let cond = k.m.cmp(k.b, pred::NE, cond_val, zero);
+        let b_then = k.m.new_block();
+        let b_else = k.m.new_block();
+        let b_merge = k.m.new_block();
+
+        // Entry writes UAV and fences it with 11 (dirty cleared).
+        k.m.call(k.b, k.writes, vec![zero, zero]);
+        k.m.call(k.b, barrier, vec![op80, m11]);
+        k.m.terminate(k.b, Term::CondBr(cond, b_then, b_else));
+
+        // Only `then` writes UAV again; `else` does nothing.
+        k.m.call(b_then, k.writes, vec![zero, zero]);
+        k.m.terminate(b_then, Term::Br(b_merge));
+        k.m.terminate(b_else, Term::Br(b_merge));
+
+        // Merge block barrier MUST retain 11 because one incoming edge is dirty.
+        k.m.call(b_merge, barrier, vec![op80, m11]);
+        k.m.terminate(b_merge, Term::Ret);
+
+        k.m.optimise(DEAD);
+        let entry_barriers: Vec<u32> = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter_map(|&idx| k.m.barrier_mode(idx))
+            .collect();
+        let merge_barriers: Vec<u32> = k.m.blocks[b_merge]
+            .body
+            .iter()
+            .filter_map(|&idx| k.m.barrier_mode(idx))
+            .collect();
+        assert_eq!(entry_barriers, vec![11]);
+        assert_eq!(merge_barriers, vec![11]);
         k.m.write();
     }
 

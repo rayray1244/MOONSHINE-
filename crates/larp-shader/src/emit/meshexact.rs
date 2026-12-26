@@ -1,4 +1,4 @@
-//! `LARP_MESH_EXACT`: mesh programs tell the host their own vertex and
+﻿//! `LARP_MESH_EXACT`: mesh programs tell the host their own vertex and
 //! primitive counts instead of the declared maxima.
 //!
 //! The console program sends its counts from thread 0 in one allocation
@@ -21,8 +21,9 @@
 //!   plan keeps the maxima, counted by reason.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
+use crate::fast_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::container::SigElement;
@@ -131,7 +132,7 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
     let &[(a, ri)] = &requests[..] else {
         return Err("requests");
     };
-    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::default();
     for (b, blk) in p.blocks.iter().enumerate() {
         for (i, inst) in blk.insts.iter().enumerate() {
             for &(_, w) in &inst.writes {
