@@ -1,5 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -38,6 +40,9 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    /// 256-bit bitset tracking which two-hex-char shard directories (`00..ff`)
+    /// have already been created, avoiding redundant `create_dir_all` syscalls.
+    shards: Arc<[AtomicU64; 4]>,
 }
 
 impl Cache {
@@ -46,12 +51,20 @@ impl Cache {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            root,
+            shards: Arc::new([const { AtomicU64::new(0) }; 4]),
+        })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        let hex = key.0.to_hex();
+        let s = hex.as_str();
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + 1 + 2 + 1 + 62);
+        path.push(&self.root);
+        path.push(&s[..2]);
+        path.push(&s[2..]);
+        path
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -62,7 +75,7 @@ impl Cache {
         let found = path.is_file();
         drop(looking);
         if found {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
+            tracing::trace!(converter = converter.id(), key = %key.0.to_hex(), "cache: hit");
             return Ok(path);
         }
         let output = converter
@@ -79,13 +92,31 @@ impl Cache {
         let path = self.path_for(key);
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
+        let shard = key.0.as_bytes()[0] as usize;
+        let word = shard >> 6;
+        let bit = 1u64 << (shard & 63);
+        if (self.shards[word].load(Ordering::Acquire) & bit) == 0 {
+            std::fs::create_dir_all(dir)?;
+            self.shards[word].fetch_or(bit, Ordering::Release);
+        }
         // Write-then-rename so readers never see partial output.
         let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp)?;
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Directory was removed externally after being cached; recreate.
+                std::fs::create_dir_all(dir)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?
+            }
+            Err(err) => return Err(err.into()),
+        };
         let written = file.write_all(output);
         drop(file);
         if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, &path)) {
@@ -101,7 +132,6 @@ impl Cache {
 }
 
 fn tempfile_in(dir: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".tmp-{}-{n}", std::process::id()))

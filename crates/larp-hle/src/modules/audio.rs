@@ -115,7 +115,7 @@ struct Heap {
     /// By host address.
     blocks: BTreeMap<usize, Arc<Block>>,
     /// Host address by device address.
-    by_apu: BTreeMap<u32, usize>,
+    by_apu: BTreeMap<u32, Arc<Block>>,
     /// Free device address ranges, start to end, merged with neighbours.
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
@@ -137,9 +137,8 @@ const APU_BASE: u32 = 0x0001_0000;
 
 impl Heap {
     fn lookup(&self, apu: u32, len: usize) -> Option<(&Arc<Block>, usize)> {
-        let (&start, &host) = self.by_apu.range(..=apu).next_back()?;
+        let (&start, block) = self.by_apu.range(..=apu).next_back()?;
         let offset = (apu - start) as usize;
-        let block = &self.blocks[&host];
         heap_range_fits(block.size, offset, len).then_some((block, offset))
     }
 
@@ -230,8 +229,8 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         layout,
         inputs: Mutex::new(Vec::new()),
     });
+    heap.by_apu.insert(apu, block.clone());
     heap.blocks.insert(block.host, block);
-    heap.by_apu.insert(apu, ptr as usize);
     drop(heap);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.

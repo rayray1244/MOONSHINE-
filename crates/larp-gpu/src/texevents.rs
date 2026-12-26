@@ -357,17 +357,58 @@ fn unaligned_blocks() -> bool {
     })
 }
 
+#[derive(Default, Clone, Copy)]
+struct ShapeBuildHasher;
+
+struct ShapeHasher(u64);
+
+impl std::hash::Hasher for ShapeHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks_exact(8) {
+            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
+        }
+        for &b in bytes.chunks_exact(8).remainder() {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+impl std::hash::BuildHasher for ShapeBuildHasher {
+    type Hasher = ShapeHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        ShapeHasher(0)
+    }
+}
+
+type ShapeMap = std::collections::HashMap<([u32; 14], u32, bool), Option<Arc<Shape>>, ShapeBuildHasher>;
+
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
 /// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+static SHAPES: std::sync::OnceLock<std::sync::RwLock<ShapeMap>> = std::sync::OnceLock::new();
+
+fn shapes_map() -> &'static std::sync::RwLock<ShapeMap> {
+    SHAPES.get_or_init(|| std::sync::RwLock::new(ShapeMap::with_hasher(ShapeBuildHasher)))
+}
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
+    let k = (*key, first, handle);
+    if let Some(s) = shapes_map().read().unwrap_or_else(|e| e.into_inner()).get(&k) {
         return s.clone();
     }
     let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
+    shapes_map().write().unwrap_or_else(|e| e.into_inner()).insert(k, made.clone());
     made
 }
 
@@ -2857,9 +2898,6 @@ pub(crate) fn placed(view: &View) {
     // (Thousands a second while the title streams: the profile's long
     // frames are runs of these.)
     let _zone = larp_tracy::zone!("texture events: a view placed");
-    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
     // (`tex_mip_slot_texture_create_unplaced` 0x14501F1A0 views GPU
@@ -2874,16 +2912,21 @@ pub(crate) fn placed(view: &View) {
     if crate::mips::is_handle(address) {
         return;
     }
+    // Pre-compute descriptor key, first mip and cached shape outside EVENT.
+    let key = crate::resource::placed_desc_key(resource);
+    let first = crate::resource::first_mip(desc);
+    let resolved_shape = shape(&key, first, false);
+    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     // A loaded texture of a resource's chunks is at a handle: a view in a
     // resource's chunk is counted (`crate::mips::arena_texture`, must be 0),
     // and served as before.
     if crate::pager::in_arena(address as usize, 1) {
         crate::mips::arena_texture(address, true, resource);
     }
-    let key = crate::resource::placed_desc_key(resource);
-    let first = crate::resource::first_mip(desc);
     let serial = SERIAL.fetch_add(1, Relaxed);
-    let Some(shape) = shape(&key, first, false) else {
+    let Some(shape) = resolved_shape else {
         add(NO_LAYOUT, 1);
         with_registry(|r| r.unplace(address));
         told(address);

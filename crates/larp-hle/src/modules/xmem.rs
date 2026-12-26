@@ -41,13 +41,45 @@ const MIB: usize = 1 << 20;
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Default, Clone, Copy)]
+struct PtrBuildHasher;
+
+struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+impl std::hash::BuildHasher for PtrBuildHasher {
+    type Hasher = PtrHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        PtrHasher(0)
+    }
+}
+
+type RegistryMap = HashMap<usize, Layout, PtrBuildHasher>;
+
 /// The layout of every live `XMemAllocDefault` block, by the user pointer
 /// handed out: the trusted record a free is checked against (the header
 /// below the pointer is the title's to corrupt and proves nothing).
-static REGISTRY: [LazyLock<Mutex<HashMap<usize, Layout>>>; 32] =
-    [const { LazyLock::new(|| Mutex::new(HashMap::new())) }; 32];
+static REGISTRY: [LazyLock<Mutex<RegistryMap>>; 32] =
+    [const { LazyLock::new(|| Mutex::new(HashMap::with_hasher(PtrBuildHasher))) }; 32];
 
-fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
+fn registry_for(user: usize) -> &'static Mutex<RegistryMap> {
     // Mix in higher bits so page-aligned blocks also spread across shards.
     &REGISTRY[((user >> 6) ^ (user >> 14)) & (REGISTRY.len() - 1)]
 }
@@ -59,10 +91,10 @@ fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
 /// `insert` that had to grow the map under memory pressure would abort
 /// across that boundary instead of letting the caller return null.
 fn register_block(
-    registry: &Mutex<HashMap<usize, Layout>>,
+    registry: &Mutex<RegistryMap>,
     user: usize,
     layout: Layout,
-    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+    reserve: impl FnOnce(&mut RegistryMap) -> Result<(), std::collections::TryReserveError>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
     if reserve(&mut registry).is_err() {
@@ -2697,7 +2729,7 @@ mod default_allocator_tests {
 
     #[test]
     fn a_failed_registry_reserve_records_nothing() {
-        let registry = Mutex::new(HashMap::new());
+        let registry = Mutex::new(RegistryMap::with_hasher(PtrBuildHasher));
         let layout = layout(1000, 0).expect("a plain block's layout");
         let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
         assert!(!failed, "an impossible reserve fails");

@@ -340,12 +340,17 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
     Ok(Api(out))
 }
 
+/// Serializes concurrent `APIData_v2` markers on the present/render path
+/// without blocking behind `GIVING` (which is held across `APIData_v1`'s
+/// blocking frame-pacing sleep on the update thread).
+static MARKING: Mutex<()> = Mutex::new(());
+
 fn mark(flags: u32) {
     if !wanted() || GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
     let Some(api) = api(false) else { return };
-    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _one = MARKING.lock().unwrap_or_else(PoisonError::into_inner);
     let hr = api.mark(flags);
     if hr != S_OK {
         static SAID: std::sync::Once = std::sync::Once::new();

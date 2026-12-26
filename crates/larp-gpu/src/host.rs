@@ -2282,33 +2282,37 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory).
+/// Staggered maintenance before a submission starts: runs one of 10
+/// cleanup passes every 100 ms (full cycle = 1000 ms, matching the original
+/// cadence while avoiding a single 1 Hz submission-thread tail spike).
 fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    if now < last + 100
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
         return;
     }
-    crate::pipeline::save_lists_soon();
-    crate::drivercache::start();
-    crate::shadow::let_go_idle();
-    crate::rt::trim_live_tables();
-    crate::poolheap::trim_layouts();
-    crate::heaps::trim_idle_card_spare();
-    crate::ownedslab::sweep();
-    trim_idle_bind_spares();
-    let finished = finished();
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
+    let step = STEP.fetch_add(1, Ordering::Relaxed) % 10;
+    match step {
+        0 => crate::pipeline::save_lists_soon(),
+        1 => crate::drivercache::start(),
+        2 => crate::shadow::let_go_idle(),
+        3 => crate::rt::trim_live_tables(),
+        4 => crate::poolheap::trim_layouts(),
+        5 => crate::heaps::trim_idle_card_spare(),
+        6 => crate::ownedslab::sweep(),
+        7 => trim_idle_bind_spares(),
+        8 => crate::shadow::trim_uploads(finished(), now),
+        _ => crate::heapfeed::trim_uploads(finished(), now),
+    }
 }
 
 /// Detach completed leases while the pool is locked. The native allocator
@@ -2621,14 +2625,29 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let Some(object) = sweepfree::capture(object) else { return };
     let started = started();
     if started > finished() {
+        // Allocate the boxed handle before acquiring the global RETIRED lock.
+        let boxed = Box::new(object);
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         // The last flight can finish between the first check and the lock.
         // Its bury pass either sees this entry or already published FINISHED.
         if started > finished() {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, Retired(Box::new(object))));
+            retired.push((started, Retired(boxed)));
             return;
         }
+        drop(retired);
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        if crate::renderopt::release_held()
+            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ID3D12Resource>()
+        {
+            drop_retired([Retired(boxed)]);
+        } else {
+            if let Some(resource) = (&*boxed as &dyn std::any::Any).downcast_ref::<ID3D12Resource>() {
+                invalidate_retired_target(&retired_desc(resource), &TARGET_VIEW_EPOCH);
+            }
+            drop(boxed);
+        }
+        return;
     }
     RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
     if crate::renderopt::release_held()

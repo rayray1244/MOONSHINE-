@@ -17,13 +17,54 @@ struct PagingFence {
     value: u64,
 }
 
+/// Inline storage for the small set of host queues (Direct/Compute/Copy)
+/// that have already been told to wait on a pending texture's fence.
+struct WaitedQueues {
+    inline: [usize; 4],
+    len: u8,
+    overflow: Vec<usize>,
+}
+
+impl WaitedQueues {
+    fn new() -> Self {
+        Self {
+            inline: [0; 4],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn contains(&self, key: usize) -> bool {
+        self.inline[..self.len as usize].contains(&key) || self.overflow.contains(&key)
+    }
+
+    fn push(&mut self, key: usize) {
+        if (self.len as usize) < self.inline.len() {
+            self.inline[self.len as usize] = key;
+            self.len += 1;
+        } else {
+            self.overflow.push(key);
+        }
+    }
+}
+
 /// Keep the resource alive until its fence signals. Record a wait only
 /// once per queue, even across concurrent command list submissions.
 struct Pending {
     resource: ID3D12Resource,
     fence: ID3D12Fence,
     value: u64,
-    waited: Vec<usize>,
+    waited: WaitedQueues,
+}
+
+/// 64-bit bloom mask of raw `ID3D12Resource` pointers currently in `pending`.
+/// Lets `settle()` skip `PAGING.lock()` for non-pending textures.
+static PENDING_MASK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn ptr_bit(ptr: usize) -> u64 {
+    let h = (ptr as u64).wrapping_mul(0x517cc1b727220a95);
+    1u64 << ((h ^ (h >> 32)) & 63)
 }
 
 struct Paging {
@@ -202,12 +243,14 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         return false;
     }
     f.value = value;
+    let bit = ptr_bit(resource.as_raw() as usize);
     p.pending.push(Pending {
         resource: resource.clone(),
         fence: f.fence,
         value,
-        waited: Vec::new(),
+        waited: WaitedQueues::new(),
     });
+    PENDING_MASK.fetch_or(bit, Ordering::Release);
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     TIMING[T_PEAK_PENDING].fetch_max(p.pending.len() as u64, Ordering::Relaxed);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -218,6 +261,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 /// for the next enqueues.
 fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
     let mut i = 0;
+    let mut mask = 0u64;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
         if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
@@ -228,9 +272,11 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
                 value: done.value,
             });
         } else {
+            mask |= ptr_bit(p.pending[i].resource.as_raw() as usize);
             i += 1;
         }
     }
+    PENDING_MASK.store(mask, Ordering::Release);
     PENDING.store(p.pending.len() as u64, Ordering::Release);
 }
 
@@ -247,6 +293,7 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
 
 // A failed queue wait must remain retryable and keep the fence alive until
 // the CPU fallback runs outside the paging lock.
+#[cfg(test)]
 fn wait_once<F: Clone, E>(
     waited: &mut Vec<usize>, key: usize, fence: &F, value: u64,
     fallback: &mut Vec<(F, u64)>, submit: impl FnOnce() -> Result<(), E>,
@@ -270,20 +317,28 @@ fn gate(queue: &ID3D12CommandQueue) {
     TIMING[T_GATE_BUSY].fetch_add(1, Ordering::Relaxed);
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
-    let mut p = paging();
-    prune(&mut p, &mut retired);
+    // Snapshot fences needing waits under PAGING, then submit queue.Wait()
+    // outside the lock so enqueue/settle never stall behind WDDM calls.
+    let mut to_wait: Vec<(ID3D12Fence, u64)> = Vec::new();
+    {
+        let mut p = paging();
+        prune(&mut p, &mut retired);
+        for e in &mut p.pending {
+            if !e.waited.contains(key) {
+                e.waited.push(key);
+                to_wait.push((e.fence.clone(), e.value));
+            }
+        }
+    }
     let mut fallback = Vec::new();
-    for e in &mut p.pending {
-        let submit = || {
-            // SAFETY: our queue and a fence of ours.
-            unsafe { queue.Wait(&e.fence, e.value) }
-        };
-        match wait_once(&mut e.waited, key, &e.fence, e.value, &mut fallback, submit) {
-            Ok(true) => {
+    for (fence, value) in to_wait {
+        // SAFETY: our queue and a fence of ours.
+        match unsafe { queue.Wait(&fence, value) } {
+            Ok(()) => {
                 ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
             }
-            Ok(false) => {}
             Err(err) => {
+                fallback.push((fence, value));
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
                     tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
@@ -291,7 +346,6 @@ fn gate(queue: &ID3D12CommandQueue) {
             }
         }
     }
-    drop(p);
     for (fence, value) in fallback {
         wait_for(&fence, value);
     }
@@ -305,8 +359,11 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new();
     let key = resource.as_raw() as usize;
+    if (PENDING_MASK.load(Ordering::Acquire) & ptr_bit(key)) == 0 {
+        return;
+    }
+    let mut retired = Vec::new();
     let wait = {
         let mut p = paging();
         prune(&mut p, &mut retired);

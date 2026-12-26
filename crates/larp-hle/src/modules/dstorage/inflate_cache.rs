@@ -33,6 +33,44 @@ struct Key {
     size: u32,
 }
 
+#[derive(Default, Clone, Copy)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks_exact(8) {
+            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
+        }
+        for &b in bytes.chunks_exact(8).remainder() {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
 #[derive(Default)]
 struct Shard {
     used: usize,
@@ -40,7 +78,7 @@ struct Shard {
     cold: bool,
     referenced: usize,
     order: VecDeque<Key>,
-    data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
+    data: HashMap<Key, (Arc<Vec<u8>>, bool), FastBuildHasher>,
 }
 
 impl Shard {

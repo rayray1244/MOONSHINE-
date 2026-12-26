@@ -3,3 +3,8 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+[target.x86_64-pc-windows-msvc]
+# Enable AVX2, FMA, BMI1/2, POPCNT, LZCNT across all DX12-era x86-64 CPUs
+# (Haswell / Zen+) and eliminate VEX/non-VEX transition overhead.
+rustflags = ["-C", "target-cpu=x86-64-v3"]
