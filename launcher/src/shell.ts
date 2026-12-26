@@ -1093,7 +1093,7 @@ function mountShell(): void {
       </div>
 
       <header class="top" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region><img class="brand-mark" src="/brand/icon.svg" alt="" width="36" height="36" draggable="false"><b data-tauri-drag-region>Vodka Continued</b></div>
+        <div class="brand" data-tauri-drag-region><img class="brand-mark" src="/brand/icon.svg" alt="" width="36" height="36" draggable="false"><b data-tauri-drag-region>MOONSHINE</b></div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
           ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="page-${id}"

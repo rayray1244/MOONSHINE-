@@ -2151,9 +2151,63 @@ fn drop_finished(presenting: &mut Option<Presenting>) {
 }
 
 fn wait_for_picture(at: Instant) {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SYNCHRONIZATION_SYNCHRONIZE, SetWaitableTimer, TIMER_MODIFY_STATE, WaitForSingleObject,
+    };
+
+    const SPIN_LEAD: Duration = Duration::from_micros(250);
+    const MIN_TIMER_SLEEP: Duration = Duration::from_micros(350);
+
     let remaining = at.saturating_duration_since(Instant::now());
-    if !remaining.is_zero() {
-        std::thread::sleep(remaining);
+    if remaining.is_zero() {
+        return;
+    }
+
+    if remaining > MIN_TIMER_SLEEP {
+        thread_local! {
+            static HIGH_RES_TIMER: Option<OwnedHandle> = {
+                // SAFETY: unnamed auto-reset high-resolution waitable timer owned by this thread.
+                let raw = unsafe {
+                    CreateWaitableTimerExW(
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                    )
+                };
+                if raw.is_null() {
+                    None
+                } else {
+                    // SAFETY: `raw` is a fresh valid handle from CreateWaitableTimerExW.
+                    Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+                }
+            };
+        }
+
+        let sleep_for = remaining.saturating_sub(SPIN_LEAD);
+        let waited = HIGH_RES_TIMER.with(|slot| {
+            let Some(timer) = slot.as_ref() else {
+                return false;
+            };
+            let ticks = -((sleep_for.as_nanos() / 100).max(1) as i64);
+            // SAFETY: `timer` is live for this thread; synchronous single-object wait.
+            unsafe {
+                if SetWaitableTimer(timer.as_raw_handle(), &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                    return false;
+                }
+                WaitForSingleObject(timer.as_raw_handle(), INFINITE);
+            }
+            true
+        });
+
+        if !waited {
+            std::thread::sleep(sleep_for);
+        }
+    }
+
+    while Instant::now() < at {
+        std::hint::spin_loop();
     }
 }
 

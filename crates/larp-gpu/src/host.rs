@@ -7829,7 +7829,11 @@ impl<T> Spare<T> {
         if frame.saturating_sub(self.window_frame) < window {
             return removed;
         }
-        let floor = if level == TrimPressure::OverBudget { 8 << 20 } else { 16 << 20 };
+        // Keep a 16 MiB Bind spare floor even under OverBudget VRAM pressure
+        // to avoid thrashing committed Bind buffers (12k+ recreate cycles on
+        // 12 GB GPUs near budget).
+        const BIND_SPARE_FLOOR: u64 = 16 << 20;
+        let floor = BIND_SPARE_FLOOR;
         let mut budget = self.card_bytes.saturating_sub(floor).min(4 * SCRATCH_CHUNK);
         for (i, bin, size) in [(1, &mut self.full, SCRATCH_CHUNK), (0, &mut self.first, SCRATCH_FIRST)] {
             let ready = frame.saturating_sub(self.last_alloc_frame[i]) >= ALLOCATION_COOLDOWN;
@@ -8209,7 +8213,7 @@ mod scratch_pool_tests {
             for frame in [90, 135, 180, 225] {
                 pool.trim(frame, TrimPressure::OverBudget);
             }
-            assert_eq!(pool.card_bytes, 8 << 20);
+            assert_eq!(pool.card_bytes, 16 << 20);
         }
     }
 

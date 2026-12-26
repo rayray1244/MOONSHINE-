@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Vodka Continued",
+  "productName": "MOONSHINE",
   "version": "1.1.2-beta.2",
   "identifier": "app.skuza.vodka",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "Vodka Continued",
+      "title": "MOONSHINE",
       "decorations": false,
       "width": 1040,
       "height": 700,

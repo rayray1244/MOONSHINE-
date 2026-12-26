@@ -43,6 +43,8 @@ pub fn initial(base: &Path) -> Config {
         .filter(|dir| !dir.as_os_str().is_empty())
         .flat_map(|dir| {
             [
+                dir.join("moonshine.exe"),
+                dir.join("bin").join("moonshine.exe"),
                 dir.join("vodka-continued.exe"),
                 dir.join("bin").join("vodka-continued.exe"),
                 dir.join("vodka.exe"),
