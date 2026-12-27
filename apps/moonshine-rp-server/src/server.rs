@@ -92,10 +92,12 @@ impl RpServer {
         Ok(server)
     }
 
+    #[allow(dead_code)]
     pub fn udp_addr(&self) -> Result<SocketAddr> {
         Ok(self.socket.local_addr()?)
     }
 
+    #[allow(dead_code)]
     pub fn http_addr(&self) -> SocketAddr {
         self.http_addr
     }
@@ -167,6 +169,7 @@ impl RpServer {
     }
 
     /// Processes a single incoming UDP datagram.
+    #[allow(dead_code)]
     pub fn poll_once(&mut self) {
         let mut buf = [0u8; MAX_PACKET_BYTES];
         while let Ok((len, peer)) = self.socket.recv_from(&mut buf) {
