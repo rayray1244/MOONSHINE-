@@ -145,7 +145,7 @@ function startBootSplash(): void {
 }
 
 function getPageTitleHtml(): string {
-  return esc(state.tab === 'Play' ? playHeading()[0] : t(state.tab))
+  return esc(state.tab === 'Play' ? playHeading()[0] : t(pages[state.tab].label))
 }
 
 function getTopbarSubtitle(tab: Tab = 'Settings'): string {
@@ -1099,11 +1099,11 @@ function mountShell(): void {
       </div>
 
       <header class="top" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region><img class="brand-mark" src="/brand/icon.svg" alt="" width="36" height="36" draggable="false"><b data-tauri-drag-region>MOONSHINE</b></div>
+        <div class="brand" data-tauri-drag-region><img class="brand-mark" src="/brand/icon.svg" alt="" width="36" height="36" draggable="false"><b data-tauri-drag-region>MOONSHINE</b><span class="brand-tag" data-tauri-drag-region>VI</span></div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
           ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="page-${id}"
-            aria-selected="${id === primaryTab()}">${tx(id)}
+            aria-selected="${id === primaryTab()}">${tx(pages[id].label)}
             ${id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>' : ''}
           </button>`).join('')}
         </nav>
@@ -1125,6 +1125,10 @@ function mountShell(): void {
           ${shaderDrawer()}
         </section>
         <div class="after-play">
+          <section class="page" id="page-Servers" data-page="Servers" role="tabpanel" aria-labelledby="tab-Servers">
+            <div class="page-title" aria-hidden="true">${tx('RP Servers')}</div>
+            <div class="pane" id="pane-Servers"></div>
+          </section>
           <section class="page" id="page-Settings" data-page="Settings" role="tabpanel" aria-labelledby="tab-Settings">
             <div class="page-title" aria-hidden="true">${tx('Settings')}</div>
             <div class="pane" id="pane-Settings"></div>

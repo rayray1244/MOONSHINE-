@@ -65,22 +65,46 @@
   width: 100%;
   height: 100%;
 }
+.stars {
+  fill: var(--sun);
+  opacity: var(--star-opacity, 0.72);
+}
+.halo-core { stop-color: var(--sun); stop-opacity: 0.44; }
+.halo-mid { stop-color: var(--sky-end); stop-opacity: 0.16; }
+.halo-edge { stop-color: var(--sky-mid); stop-opacity: 0; }
+.moon-hi { stop-color: var(--day); }
+.moon-lo { stop-color: var(--sun); }
 .sun { fill: var(--sun); }
-.cloud { fill: var(--cloud); opacity: 0.5; }
+.moon-disc {
+  filter: drop-shadow(0 0 18px color-mix(in srgb, var(--sun) 55%, transparent));
+}
+.cloud { fill: var(--cloud); opacity: 0.42; }
+.town-far { fill: var(--town); opacity: 0.48; }
+.bridge { fill: var(--town); color: var(--town); opacity: 0.82; }
 .town { fill: var(--town); }
-.lit { fill: var(--lit); }
+.lit { fill: var(--lit); opacity: 0.92; }
+.neon-trim { fill: var(--neon, var(--glow)); opacity: 0.85; }
+.beacon { fill: var(--danger); opacity: 0.9; }
 .sea-far { stop-color: var(--sea); }
+.sea-mid { stop-color: color-mix(in srgb, var(--sea) 55%, var(--night)); }
 .sea-near { stop-color: var(--night); }
-.glint { fill: var(--lit); opacity: 0.8; }
+.horizon-edge { stop-color: var(--sky-end); stop-opacity: 0; }
+.horizon-peak { stop-color: var(--sun); stop-opacity: 0.55; }
+.glint { fill: var(--lit); opacity: 0.84; }
+.glint-soft { fill: var(--neon, var(--lit)); opacity: 0.34; }
 .near { fill: var(--night); }
 .nearer { fill: var(--nearer); }
 .scene::after {
   content: '';
   position: absolute;
   inset: auto 0 0;
-  /* Keep the heading readable over the sunlit water. */
-  height: 210px;
-  background: linear-gradient(transparent, color-mix(in srgb, var(--night) 72%, transparent));
+  /* Keep the heading and Play controls crisp over the moonlit bay. */
+  height: 240px;
+  background: linear-gradient(
+    transparent,
+    color-mix(in srgb, var(--night) 48%, transparent) 48%,
+    color-mix(in srgb, var(--night) 86%, transparent)
+  );
 }
 
 /* ---------------------------------------------------------------- header */
@@ -105,7 +129,7 @@
 .brand {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 10px;
   flex-shrink: 0;
   direction: ltr;
 }
@@ -116,10 +140,27 @@
   flex-shrink: 0;
   pointer-events: none;
   user-select: none;
+  border-radius: 9px;
+  filter: drop-shadow(0 4px 12px color-mix(in srgb, var(--night) 65%, transparent));
 }
 .brand b {
-  font: 800 19px/1 var(--font-display);
+  font: 800 18px/1 var(--font-display);
+  letter-spacing: 0.08em;
   white-space: nowrap;
+  text-shadow: 0 2px 12px color-mix(in srgb, var(--night) 70%, transparent);
+}
+.brand .brand-tag {
+  display: inline-grid;
+  place-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--night) 68%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--day) 22%, transparent);
+  color: var(--sun);
+  font: 800 11px/1 var(--font-display);
+  letter-spacing: 0.08em;
+  user-select: none;
 }
 .nav {
   position: relative;
@@ -133,7 +174,11 @@
   margin-inline: auto;
   padding: 4px;
   border-radius: 24px;
-  background: var(--night);
+  background: color-mix(in srgb, var(--night) 84%, transparent);
+  backdrop-filter: blur(16px);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--day) 14%, transparent),
+    0 8px 26px color-mix(in srgb, var(--night) 45%, transparent);
   white-space: nowrap;
   overflow-x: auto;
   scrollbar-width: none;
@@ -146,6 +191,7 @@
   transform: translateX(var(--x, 0));
   border-radius: 20px;
   background: var(--day);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--night) 35%, transparent);
   transition:
     transform 0.3s var(--ease),
     width 0.3s var(--ease);
@@ -163,9 +209,9 @@
   align-items: center;
   padding: 0 17px;
   border-radius: 20px;
-  font: 600 16px/1 var(--font-sans);
+  font: 600 15.5px/1 var(--font-sans);
   color: var(--day);
-  transition: color 0.15s;
+  transition: color 0.15s, background-color 0.15s;
 }
 .nv:not([aria-selected='true']):hover {
   background: color-mix(in srgb, var(--day) 14%, transparent);
@@ -195,11 +241,14 @@
   border-radius: 20px;
   background: var(--night);
   color: var(--day);
-  font: 600 15px/1 var(--font-sans);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--day) 14%, transparent);
+  font: 600 14.5px/1 var(--font-sans);
   white-space: nowrap;
+  transition: background-color 0.16s, transform 0.16s var(--ease);
 }
 .hub-link:hover {
   background: var(--nearer);
+  transform: translateY(-1px);
 }
 .hub-link svg {
   width: 14px;
@@ -222,13 +271,16 @@
   padding-left: 18px;
 }
 .top.compact-links .nv {
-  font-size: 15px;
+  font-size: 14.5px;
   padding-inline: 11px;
 }
 .top.compact-links .brand b {
-  font-size: 17px;
+  font-size: 16px;
 }
-.top.icon-links :is(.brand b, .hub-link span) {
+.top.compact-links .brand .brand-tag {
+  display: none;
+}
+.top.icon-links :is(.brand b, .brand .brand-tag, .hub-link span) {
   display: none;
 }
 .top.icon-links .hub-link {
@@ -417,11 +469,14 @@
   background: var(--slab);
   color: var(--accent-fg);
   font-weight: 700;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 24%, transparent);
+  transition: filter 0.16s, transform 0.16s var(--ease), box-shadow 0.16s;
 }
 .btn.primary:hover:not(:disabled) {
   background: var(--slab);
-  box-shadow: none;
-  filter: brightness(1.08);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 34%, transparent);
+  filter: brightness(1.07);
+  transform: translateY(-1px);
 }
 .btn.ghost {
   background: none;
@@ -1824,13 +1879,16 @@
   display: block;
 }
 #home-title {
-  font: 800 clamp(34px, 5.4vw, 58px)/1.06 var(--font-display);
-  letter-spacing: -0.02em;
+  font: 800 clamp(34px, 5.4vw, 58px)/1.05 var(--font-display);
+  letter-spacing: -0.025em;
   text-wrap: balance;
+  text-shadow: 0 4px 22px color-mix(in srgb, var(--night) 80%, transparent);
 }
 #home-detail {
-  margin-top: 6px;
-  font: 500 18px/1.4 var(--font-sans);
+  margin-top: 7px;
+  font: 500 17.5px/1.4 var(--font-sans);
+  opacity: 0.92;
+  text-shadow: 0 2px 12px color-mix(in srgb, var(--night) 78%, transparent);
 }
 #home-detail:empty {
   display: none;
@@ -1841,6 +1899,7 @@
   gap: 8px;
   margin-bottom: 50px;
   font: 600 15px/1.3 var(--font-sans);
+  text-shadow: 0 2px 10px color-mix(in srgb, var(--night) 75%, transparent);
 }
 .home-after input {
   width: 18px;
@@ -1860,19 +1919,33 @@
   border-radius: 34px;
   background: var(--day);
   color: var(--night);
+  box-shadow:
+    0 12px 32px color-mix(in srgb, var(--night) 58%, transparent),
+    0 0 28px color-mix(in srgb, var(--sun) 28%, transparent);
+  transition: transform 0.18s var(--ease), box-shadow 0.2s var(--ease);
+}
+#canvas .home .launch-group:hover:has(button:enabled) {
+  transform: translateY(-2px);
+  box-shadow:
+    0 16px 38px color-mix(in srgb, var(--night) 64%, transparent),
+    0 0 36px color-mix(in srgb, var(--sun) 42%, transparent);
 }
 #canvas .home :is(#home-launch, #home-more) {
   height: 68px;
   border-radius: 34px;
   background: none;
   color: inherit;
+  box-shadow: none;
+  transform: none;
 }
 #canvas .home :is(#home-launch, #home-more):hover:enabled {
   background: color-mix(in srgb, var(--night) 10%, transparent);
+  box-shadow: none;
   filter: none;
+  transform: none;
 }
 #canvas .home #home-launch {
-  min-width: 158px;
+  min-width: 162px;
   padding: 0 28px;
   font-size: 24px;
 }
@@ -1888,18 +1961,33 @@
 }
 .home-facts {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 12px 28px;
+  grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
+  gap: 12px;
   margin: 0;
-  padding: 20px var(--gutter) 14px;
+  padding: 18px var(--gutter) 14px;
+}
+.home-facts > div {
+  padding: 13px 16px 14px;
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: var(--outline);
+  transition: box-shadow 0.16s, background-color 0.16s;
+}
+.home-facts > div:hover {
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.home-facts > div:is(.tight, .over) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 48%, transparent);
 }
 .home-facts dt {
   color: var(--fg-muted);
-  font: 500 14px/1.4 var(--font-sans);
+  font: 600 12px/1.3 var(--font-sans);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 .home-facts dd {
-  margin: 2px 0 0;
-  font: 600 17px/1.35 var(--font-sans);
+  margin: 5px 0 0;
+  font: 700 16px/1.35 var(--font-sans);
 }
 .home-facts :is(.tight, .over) dd {
   color: var(--warn);

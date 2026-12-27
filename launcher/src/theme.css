@@ -190,95 +190,107 @@
  * --night is the ink of the palms and the header pills, --day the text on them. */
 :root,
 :root[data-theme="ember"] {
-  --glow: #ff6f86;
-  --sky-top: #5b2180;
-  --sky-mid: #e8437f;
-  --sky-low: #ff9150;
-  --sky-end: #ffc765;
-  --sun: #ffe08a;
-  --cloud: #ff8f86;
-  --town: #7b2467;
-  --lit: #ffd37a;
-  --sea: #c33a78;
+  --glow: #ff8c69;
+  --sky-top: #16082e;
+  --sky-mid: #3f176c;
+  --sky-low: #9a3276;
+  --sky-end: #eb8f62;
+  --sun: #fff1c2;
+  --cloud: #b86fa8;
+  --town: #2a0e46;
+  --lit: #ffd87a;
+  --neon: #ff7ab2;
+  --sea: #561d61;
   --night: #2a0f45;
   --nearer: #3b1353;
   --day: #fff4e8;
+  --star-opacity: 0.78;
 }
 :root[data-theme="obsidian"],
 :root[data-theme="zinc"],
 :root[data-theme="ink"] {
-  --glow: #c9c9c9;
-  --sky-top: #161616;
-  --sky-mid: #3c3c3c;
-  --sky-low: #7d7d7d;
-  --sky-end: #b5b5b5;
-  --sun: #f2f2f2;
-  --cloud: #8a8a8a;
-  --town: #262626;
-  --lit: #e6e6e6;
-  --sea: #4a4a4a;
+  --glow: #c9d4e6;
+  --sky-top: #07090f;
+  --sky-mid: #131826;
+  --sky-low: #273145;
+  --sky-end: #4b5a73;
+  --sun: #eef4ff;
+  --cloud: #47556e;
+  --town: #0f131c;
+  --lit: #dce8ff;
+  --neon: #9eb8e6;
+  --sea: #151c2b;
   --night: #0c0c0c;
   --nearer: #181818;
   --day: #f2f2f2;
+  --star-opacity: 0.88;
 }
 :root[data-theme="paper"],
 :root[data-theme="chalk"] {
   --glow: #3a3a38;
-  --sky-top: #4c5a68;
-  --sky-mid: #8f6f66;
-  --sky-low: #cf9d7d;
-  --sky-end: #ecc9a0;
-  --sun: #fff0cf;
-  --cloud: #d9ab94;
-  --town: #5b4c47;
-  --lit: #ffe9bd;
-  --sea: #8a6b60;
+  --sky-top: #384658;
+  --sky-mid: #745d63;
+  --sky-low: #c49177;
+  --sky-end: #ebd0ac;
+  --sun: #fff5db;
+  --cloud: #cfa28e;
+  --town: #473d3c;
+  --lit: #ffecbe;
+  --neon: #f5b695;
+  --sea: #725a57;
   --night: #2b2623;
   --nearer: #3a332f;
   --day: #fdfdfc;
+  --star-opacity: 0.28;
 }
 :root[data-theme="vice"] {
   --glow: #ff86b4;
-  --sky-top: #1d0f3a;
-  --sky-mid: #7b2a8e;
-  --sky-low: #ff4d8d;
-  --sky-end: #ff9bb5;
-  --sun: #ffd0dc;
-  --cloud: #ff7fb0;
-  --town: #3a1656;
-  --lit: #7ff5e0;
-  --sea: #8e2b78;
+  --sky-top: #100626;
+  --sky-mid: #3c1468;
+  --sky-low: #c92d78;
+  --sky-end: #ff86a8;
+  --sun: #ffe2ec;
+  --cloud: #d45ca0;
+  --town: #1e0b3a;
+  --lit: #5ef5e2;
+  --neon: #ff5ca8;
+  --sea: #591c63;
   --night: #0b0714;
   --nearer: #1d132e;
   --day: #fff6fb;
+  --star-opacity: 0.84;
 }
 :root[data-theme="ocean"] {
   --glow: #5ff0c0;
-  --sky-top: #06253a;
-  --sky-mid: #0f6f86;
-  --sky-low: #3fc7bd;
-  --sky-end: #c9f3d4;
-  --sun: #f3fbd6;
-  --cloud: #8fdcd2;
-  --town: #0d4358;
-  --lit: #ffe9a8;
-  --sea: #14788a;
+  --sky-top: #041524;
+  --sky-mid: #0a3c59;
+  --sky-low: #1b8c99;
+  --sky-end: #8be6d5;
+  --sun: #eefcf4;
+  --cloud: #4eb8be;
+  --town: #08283b;
+  --lit: #ffe8a3;
+  --neon: #29f0dc;
+  --sea: #0d5066;
   --night: #06111a;
   --nearer: #0d2233;
   --day: #eef9ff;
+  --star-opacity: 0.8;
 }
 :root[data-theme="leonida"] {
   --glow: #ffc06a;
-  --sky-top: #3b1230;
-  --sky-mid: #a62f4f;
-  --sky-low: #ff7f45;
-  --sky-end: #ffc46b;
-  --sun: #ffe39a;
-  --cloud: #ff9a72;
-  --town: #571c35;
-  --lit: #ffd37a;
-  --sea: #a33a4c;
+  --sky-top: #1f091d;
+  --sky-mid: #631b3d;
+  --sky-low: #d4563d;
+  --sky-end: #ffbe66;
+  --sun: #ffebb0;
+  --cloud: #dc7c66;
+  --town: #330f24;
+  --lit: #ffd978;
+  --neon: #ff8854;
+  --sea: #6e223d;
   --night: #120a0d;
   --nearer: #28171e;
   --day: #fff5ee;
+  --star-opacity: 0.68;
 }
