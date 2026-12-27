@@ -197,6 +197,14 @@ impl WaveUniform {
     }
 }
 
+/// Canonical additive term in 32-bit byte-address decomposition (`split_wrapping_sum`).
+/// `Prod(a, b)` matches both `Op::Bin(Bin::Mul, a, b)` and `dx.op.tertiary.i32` `IMad`/`UMad`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum AddrTerm {
+    Val(V),
+    Prod(V, V),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CseScope {
     AllCrossBlock,
@@ -2239,7 +2247,9 @@ impl Module {
             self.place_descriptors(cfg.descriptors);
         }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
-            self.fold_simple_diamonds();
+            if self.fold_simple_diamonds() {
+                self.merge_linear_blocks();
+            }
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
             self.retype_float_joins();
@@ -4758,6 +4768,33 @@ impl Module {
             .is_some_and(|max| max <= mask(bits))
     }
 
+    fn mul_low_bits_zero(&self, a: V, b: V, count: u32, depth: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if let Some((_, k)) = self.int_k(a) {
+            k == 0 || self.low_bits_zero(b, count.saturating_sub(k.trailing_zeros()), depth)
+        } else if let Some((_, k)) = self.int_k(b) {
+            k == 0 || self.low_bits_zero(a, count.saturating_sub(k.trailing_zeros()), depth)
+        } else {
+            self.low_bits_zero(a, count, depth) || self.low_bits_zero(b, count, depth)
+        }
+    }
+
+    fn i32_mad_operands(&self, v: V) -> Option<(V, V, V)> {
+        let Some(Op::Call(f, args)) = self.op_of(v) else {
+            return None;
+        };
+        if self.funcs[*f as usize].name == "dx.op.tertiary.i32"
+            && let &[opcode, a, b, c] = args.as_slice()
+            && matches!(self.int_k(opcode), Some((32, 48 | 49)))
+        {
+            Some((a, b, c))
+        } else {
+            None
+        }
+    }
+
     fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
         if count == 0 {
             return true;
@@ -4774,15 +4811,12 @@ impl Module {
                 s < u64::from(bits)
                     && self.low_bits_zero(x, count.saturating_sub(s as u32), depth - 1)
             }),
-            Some(&Op::Bin(Bin::Mul, a, b)) => {
-                if let Some((_, k)) = self.int_k(a) {
-                    k == 0
-                        || self.low_bits_zero(b, count.saturating_sub(k.trailing_zeros()), depth - 1)
-                } else if let Some((_, k)) = self.int_k(b) {
-                    k == 0
-                        || self.low_bits_zero(a, count.saturating_sub(k.trailing_zeros()), depth - 1)
+            Some(&Op::Bin(Bin::Mul, a, b)) => self.mul_low_bits_zero(a, b, count, depth - 1),
+            Some(Op::Call(..)) => {
+                if let Some((a, b, c)) = self.i32_mad_operands(v) {
+                    self.mul_low_bits_zero(a, b, count, depth - 1) && aligned(c)
                 } else {
-                    aligned(a) || aligned(b)
+                    false
                 }
             }
             Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b))
@@ -8101,13 +8135,13 @@ impl Module {
         any_changed
     }
 
-    /// Folds small two-arm diamonds whose memory ops were hoisted out by
-    /// `place_descriptors` (such as `in_heap` view-shift diamonds leaving
-    /// only `extractvalue` or `slt(entry, 0)` joins) into branchless `select`s
-    /// (OceanDrive 73a5cfdb78).
-    fn fold_simple_diamonds(&mut self) {
+    /// Folds small pure-ALU two-arm diamonds (<=4 ops) and one-arm triangles
+    /// (<=3 ops) with <=4 PHIs into branchless `select`s, eliminating tiny
+    /// divergent GPU branches and enabling `merge_linear_blocks()`.
+    fn fold_simple_diamonds(&mut self) -> bool {
+        let mut any_changed = false;
         for _ in 0..8 {
-            if self.blocks.len() < 3 {
+            if self.blocks.len() < 2 {
                 break;
             }
             let reached = self.reached();
@@ -8143,19 +8177,6 @@ impl Module {
                         && self.blocks[b].phis.is_empty()
                         && matches!(self.blocks[b].term, Some(Term::Br(x)) if x == m)
                 };
-
-                let Some(Term::Br(m)) = self.blocks[t].term else {
-                    continue;
-                };
-                if m == 0
-                    || m == entry
-                    || touched[m]
-                    || !is_arm(t, m, &incoming_edges, &touched)
-                    || !is_arm(f, m, &incoming_edges, &touched)
-                {
-                    continue;
-                }
-
                 let pure_inst = |i: u32| {
                     matches!(
                         &self.insts[i as usize].op,
@@ -8166,91 +8187,171 @@ impl Module {
                             if !matches!(op, Bin::SDiv | Bin::UDiv | Bin::URem)
                     )
                 };
-                let tb = &self.blocks[t].body;
-                let fb = &self.blocks[f].body;
-                if tb.len() + fb.len() > 4
-                    || !tb.iter().all(|&i| pure_inst(i))
-                    || !fb.iter().all(|&i| pure_inst(i))
+
+                // Case 1: Two-arm diamond (`entry -> t -> m`, `entry -> f -> m`).
+                if let Some(Term::Br(m)) = self.blocks[t].term
+                    && m != 0
+                    && m != entry
+                    && !touched[m]
+                    && is_arm(t, m, &incoming_edges, &touched)
+                    && is_arm(f, m, &incoming_edges, &touched)
                 {
-                    continue;
-                }
-                let has_extract = tb
-                    .iter()
-                    .chain(fb.iter())
-                    .any(|&i| matches!(self.insts[i as usize].op, Op::Extract(..)));
-                let is_in_heap_cmp = matches!(
-                    self.op_of(cond),
-                    Some(&Op::Cmp(pred::SLT, _, zero)) if self.int_k(zero) == Some((32, 0))
-                );
-                if !has_extract && !is_in_heap_cmp {
-                    continue;
-                }
-
-                let mut phi_pairs = Vec::with_capacity(self.blocks[m].phis.len());
-                let mut phis_ok = true;
-                for &p in &self.blocks[m].phis {
-                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
-                        phis_ok = false;
-                        break;
-                    };
-                    let vt = incoming.iter().rfind(|&&(_, from)| from == t).map(|&(v, _)| v);
-                    let vf = incoming.iter().rfind(|&&(_, from)| from == f).map(|&(v, _)| v);
-                    let (Some(vt), Some(vf)) = (vt, vf) else {
-                        phis_ok = false;
-                        break;
-                    };
-                    let ty = self.insts[p as usize].ty;
-                    let select_legal = matches!(
-                        self.types[ty.0 as usize],
-                        TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                    let tb = &self.blocks[t].body;
+                    let fb = &self.blocks[f].body;
+                    let has_extract = tb
+                        .iter()
+                        .chain(fb.iter())
+                        .any(|&i| matches!(self.insts[i as usize].op, Op::Extract(..)));
+                    let is_in_heap_cmp = matches!(
+                        self.op_of(cond),
+                        Some(&Op::Cmp(pred::SLT, _, zero)) if self.int_k(zero) == Some((32, 0))
                     );
-                    if vt != vf && !select_legal {
-                        phis_ok = false;
-                        break;
+                    let max_phis = if has_extract || is_in_heap_cmp { usize::MAX } else { 4 };
+                    if tb.len() + fb.len() <= 4
+                        && self.blocks[m].phis.len() <= max_phis
+                        && tb.iter().all(|&i| pure_inst(i))
+                        && fb.iter().all(|&i| pure_inst(i))
+                    {
+                        let mut phi_pairs = Vec::with_capacity(self.blocks[m].phis.len());
+                        let mut phis_ok = true;
+                        for &p in &self.blocks[m].phis {
+                            let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                                phis_ok = false;
+                                break;
+                            };
+                            let vt = incoming.iter().rfind(|&&(_, from)| from == t).map(|&(v, _)| v);
+                            let vf = incoming.iter().rfind(|&&(_, from)| from == f).map(|&(v, _)| v);
+                            let (Some(vt), Some(vf)) = (vt, vf) else {
+                                phis_ok = false;
+                                break;
+                            };
+                            let ty = self.insts[p as usize].ty;
+                            let select_legal = matches!(
+                                self.types[ty.0 as usize],
+                                TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                            );
+                            if vt != vf && !select_legal {
+                                phis_ok = false;
+                                break;
+                            }
+                            phi_pairs.push((p, vt, vf));
+                        }
+                        if phis_ok {
+                            let arm_t = std::mem::take(&mut self.blocks[t]);
+                            self.blocks[entry].body.extend(arm_t.body);
+                            let arm_f = std::mem::take(&mut self.blocks[f]);
+                            self.blocks[entry].body.extend(arm_f.body);
+                            touched[t] = true;
+                            touched[f] = true;
+
+                            let mut remaining_phis = Vec::new();
+                            for (p, vt, vf) in phi_pairs {
+                                let sel = if vt == vf { vt } else { self.select(entry, cond, vt, vf) };
+                                let Op::Phi(incoming) = &mut self.insts[p as usize].op else {
+                                    unreachable!()
+                                };
+                                incoming.retain(|&(_, from)| reached[from] && from != t && from != f);
+                                if incoming.is_empty() {
+                                    repl[p as usize] = Some(sel);
+                                } else {
+                                    incoming.push((sel, entry));
+                                    remaining_phis.push(p);
+                                }
+                            }
+                            self.blocks[m].phis = remaining_phis;
+                            self.blocks[entry].term = Some(Term::Br(m));
+                            incoming_edges[m] = incoming_edges[m].saturating_sub(1);
+                            touched[entry] = true;
+                            touched[m] = true;
+                            changed = true;
+                            continue;
+                        }
                     }
-                    phi_pairs.push((p, vt, vf));
-                }
-                if !phis_ok {
-                    continue;
                 }
 
-                let arm_t = std::mem::take(&mut self.blocks[t]);
-                self.blocks[entry].body.extend(arm_t.body);
-                let arm_f = std::mem::take(&mut self.blocks[f]);
-                self.blocks[entry].body.extend(arm_f.body);
-                touched[t] = true;
-                touched[f] = true;
+                // Case 2: One-arm triangle (`entry -> arm -> m` and `entry -> m`).
+                let triangle = if is_arm(t, f, &incoming_edges, &touched) {
+                    Some((t, f, true))
+                } else if is_arm(f, t, &incoming_edges, &touched) {
+                    Some((f, t, false))
+                } else {
+                    None
+                };
+                if let Some((arm, m, arm_is_true)) = triangle
+                    && m != 0
+                    && m != entry
+                    && !touched[m]
+                {
+                    let ab = &self.blocks[arm].body;
+                    if ab.len() <= 3
+                        && self.blocks[m].phis.len() <= 4
+                        && ab.iter().all(|&i| pure_inst(i))
+                    {
+                        let mut phi_pairs = Vec::with_capacity(self.blocks[m].phis.len());
+                        let mut phis_ok = true;
+                        for &p in &self.blocks[m].phis {
+                            let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                                phis_ok = false;
+                                break;
+                            };
+                            let va = incoming.iter().rfind(|&&(_, from)| from == arm).map(|&(v, _)| v);
+                            let ve = incoming.iter().rfind(|&&(_, from)| from == entry).map(|&(v, _)| v);
+                            let (Some(va), Some(ve)) = (va, ve) else {
+                                phis_ok = false;
+                                break;
+                            };
+                            let (vt, vf) = if arm_is_true { (va, ve) } else { (ve, va) };
+                            let ty = self.insts[p as usize].ty;
+                            let select_legal = matches!(
+                                self.types[ty.0 as usize],
+                                TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                            );
+                            if vt != vf && !select_legal {
+                                phis_ok = false;
+                                break;
+                            }
+                            phi_pairs.push((p, vt, vf));
+                        }
+                        if phis_ok {
+                            let arm_blk = std::mem::take(&mut self.blocks[arm]);
+                            self.blocks[entry].body.extend(arm_blk.body);
+                            touched[arm] = true;
 
-                let mut remaining_phis = Vec::new();
-                for (p, vt, vf) in phi_pairs {
-                    let sel = if vt == vf { vt } else { self.select(entry, cond, vt, vf) };
-                    let Op::Phi(incoming) = &mut self.insts[p as usize].op else {
-                        unreachable!()
-                    };
-                    incoming.retain(|&(_, from)| reached[from] && from != t && from != f);
-                    if incoming.is_empty() {
-                        repl[p as usize] = Some(sel);
-                    } else {
-                        incoming.push((sel, entry));
-                        remaining_phis.push(p);
+                            let mut remaining_phis = Vec::new();
+                            for (p, vt, vf) in phi_pairs {
+                                let sel = if vt == vf { vt } else { self.select(entry, cond, vt, vf) };
+                                let Op::Phi(incoming) = &mut self.insts[p as usize].op else {
+                                    unreachable!()
+                                };
+                                incoming.retain(|&(_, from)| reached[from] && from != arm && from != entry);
+                                if incoming.is_empty() {
+                                    repl[p as usize] = Some(sel);
+                                } else {
+                                    incoming.push((sel, entry));
+                                    remaining_phis.push(p);
+                                }
+                            }
+                            self.blocks[m].phis = remaining_phis;
+                            self.blocks[entry].term = Some(Term::Br(m));
+                            incoming_edges[m] = incoming_edges[m].saturating_sub(1);
+                            touched[entry] = true;
+                            touched[m] = true;
+                            changed = true;
+                        }
                     }
                 }
-                self.blocks[m].phis = remaining_phis;
-                self.blocks[entry].term = Some(Term::Br(m));
-                incoming_edges[m] = incoming_edges[m].saturating_sub(1);
-                touched[entry] = true;
-                touched[m] = true;
-                changed = true;
             }
 
             if !changed {
                 break;
             }
+            any_changed = true;
             if repl.iter().any(Option::is_some) {
                 repl.resize(self.insts.len(), None);
                 self.rewrite_values(&repl);
             }
         }
+        any_changed
     }
 
     /// A block reached solely by an unconditional branch can continue in
@@ -9443,7 +9544,7 @@ impl Module {
         check(a, b) || check(b, a)
     }
 
-    fn heap_address(&self, at: V) -> (Vec<V>, u32, bool, Option<V>, Option<u32>) {
+    fn heap_address(&self, at: V) -> (Vec<AddrTerm>, u32, bool, Option<V>, Option<u32>) {
         let clamp = self
             .op_of(at)
             .and_then(|op| self.umin_limit(op))
@@ -9484,15 +9585,16 @@ impl Module {
             alignment = candidates
                 .iter()
                 .copied()
-                .find(|&bits| terms.iter().all(|&v| self.low_bits_zero(v, bits, 6)))
+                .find(|&bits| terms.iter().all(|&t| self.addr_term_low_bits_zero(t, bits, 6)))
                 .map(|bits| 1 << bits);
             if alignment.is_none() {
                 if tagged_shift {
-                    return (vec![at], 0, false, None, None);
+                    return (vec![AddrTerm::Val(at)], 0, false, None, None);
                 }
-                terms.clear();
+                let mut raw_terms = Vec::new();
                 off = 0;
-                self.split_byte_address(base, 6, &mut terms, &mut off);
+                self.split_byte_address(base, 6, &mut raw_terms, &mut off);
+                terms = raw_terms.into_iter().map(|v| self.normalize_addr_term(v)).collect();
             }
         } else if tagged_shift {
             alignment = Some(16);
@@ -9561,7 +9663,7 @@ impl Module {
             pos: usize,
             inst: u32,
             handle: V,
-            terms: Vec<V>,
+            terms: Vec<AddrTerm>,
             clamped_2gb: bool,
             shift_guard: Option<V>,
             align_block: Option<u32>,
@@ -9576,7 +9678,7 @@ impl Module {
             let body_len = self.blocks[b].body.len();
             let mut region_id = 0usize;
             let mut by_key: BTreeMap<
-                (usize, V, Vec<V>, bool, u32, Option<V>),
+                (usize, V, Vec<AddrTerm>, bool, u32, Option<V>),
                 Vec<Candidate>,
             > = BTreeMap::new();
             for pos in 0..body_len {
@@ -9628,7 +9730,7 @@ impl Module {
                 }
                 let mut group_terms = terms.clone();
                 if let Some(shift) = shift_guard {
-                    group_terms.push(shift);
+                    group_terms.push(AddrTerm::Val(shift));
                     group_terms.sort_unstable();
                 }
                 by_key
@@ -9726,11 +9828,10 @@ impl Module {
                     if !is_before(min_cand.handle, b, first_pos) {
                         continue;
                     }
-                    if !min_cand
-                        .terms
-                        .iter()
-                        .all(|&t| is_before(t, b, first_pos))
-                    {
+                    if !min_cand.terms.iter().all(|&t| match t {
+                        AddrTerm::Val(v) => is_before(v, b, first_pos),
+                        AddrTerm::Prod(a, c) => is_before(a, b, first_pos) && is_before(c, b, first_pos),
+                    }) {
                         continue;
                     }
                     if let Some(shift) = min_cand.shift_guard
@@ -9746,12 +9847,45 @@ impl Module {
                         || min_cand.clamped_2gb
                     {
                         let mut acc = if !min_cand.terms.is_empty() {
-                            let mut acc = min_cand.terms[0];
+                            fn emit_term(
+                                insts: &mut Vec<Inst>,
+                                insertions: &mut Vec<(usize, u32)>,
+                                first_pos: usize,
+                                i32_ty: Ty,
+                                t: AddrTerm,
+                            ) -> V {
+                                match t {
+                                    AddrTerm::Val(v) => v,
+                                    AddrTerm::Prod(a, c) => {
+                                        let mul_id = insts.len() as u32;
+                                        insts.push(Inst {
+                                            ty: i32_ty,
+                                            op: Op::Bin(Bin::Mul, a, c),
+                                        });
+                                        insertions.push((first_pos, mul_id));
+                                        V::Inst(mul_id)
+                                    }
+                                }
+                            }
+                            let mut acc = emit_term(
+                                &mut self.insts,
+                                &mut insertions,
+                                first_pos,
+                                i32_ty,
+                                min_cand.terms[0],
+                            );
                             for &t in &min_cand.terms[1..] {
+                                let tv = emit_term(
+                                    &mut self.insts,
+                                    &mut insertions,
+                                    first_pos,
+                                    i32_ty,
+                                    t,
+                                );
                                 let add_id = self.insts.len() as u32;
                                 self.insts.push(Inst {
                                     ty: i32_ty,
-                                    op: Op::Bin(Bin::Add, acc, t),
+                                    op: Op::Bin(Bin::Add, acc, tv),
                                 });
                                 insertions.push((first_pos, add_id));
                                 acc = V::Inst(add_id);
@@ -9884,7 +10018,22 @@ impl Module {
         any_changed
     }
 
-    fn split_wrapping_sum(&self, at: V, depth: u32, terms: &mut Vec<V>, offset: &mut u32) {
+    fn normalize_addr_term(&self, v: V) -> AddrTerm {
+        if let Some(&Op::Bin(Bin::Mul, a, b)) = self.op_of(v) {
+            AddrTerm::Prod(a.min(b), a.max(b))
+        } else {
+            AddrTerm::Val(v)
+        }
+    }
+
+    fn addr_term_low_bits_zero(&self, term: AddrTerm, count: u32, depth: u32) -> bool {
+        match term {
+            AddrTerm::Val(v) => self.low_bits_zero(v, count, depth),
+            AddrTerm::Prod(a, b) => self.mul_low_bits_zero(a, b, count, depth),
+        }
+    }
+
+    fn split_wrapping_sum(&self, at: V, depth: u32, terms: &mut Vec<AddrTerm>, offset: &mut u32) {
         if let Some((32, k)) = self.int_k(at) {
             *offset = offset.wrapping_add(k as u32);
             return;
@@ -9905,17 +10054,27 @@ impl Module {
                         }
                     }
                 }
+                Some(&Op::Bin(Bin::Mul, a, b)) => {
+                    terms.push(AddrTerm::Prod(a.min(b), a.max(b)));
+                    return;
+                }
+                Some(Op::Call(..)) => {
+                    if let Some((a, b, c)) = self.i32_mad_operands(at) {
+                        terms.push(AddrTerm::Prod(a.min(b), a.max(b)));
+                        return self.split_wrapping_sum(c, depth - 1, terms, offset);
+                    }
+                }
                 _ => {}
             }
         }
-        terms.push(at);
+        terms.push(AddrTerm::Val(at));
     }
 
-    fn row_aligned_address(&self, at: V) -> Option<(Vec<V>, u32)> {
+    fn row_aligned_address(&self, at: V) -> Option<(Vec<AddrTerm>, u32)> {
         let mut terms = Vec::new();
         let mut offset = 0u32;
         self.split_wrapping_sum(at, 6, &mut terms, &mut offset);
-        if terms.is_empty() || !terms.iter().all(|&t| self.low_bits_zero(t, 4, 6)) {
+        if terms.is_empty() || !terms.iter().all(|&t| self.addr_term_low_bits_zero(t, 4, 6)) {
             return None;
         }
         terms.sort_unstable();
@@ -9936,7 +10095,7 @@ impl Module {
         }
         let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        let mut seen: FxHashMap<(u32, V, Vec<(bool, V)>, u32), Vec<(u32, usize)>> =
+        let mut seen: FxHashMap<(u32, V, Vec<(u8, V, V)>, u32), Vec<(u32, usize)>> =
             FxHashMap::default();
         let mut dwords: Vec<(u32, u32)> = Vec::new();
         for &b in &tree.order {
@@ -9974,17 +10133,20 @@ impl Module {
                             let Some((terms, offset)) = self.row_aligned_address(at) else {
                                 continue;
                             };
-                            // Canonicalize `Shl(x, 4)` -> `(true, x)` so lane 0 simplified
+                            // Canonicalize `Shl(x, 4)` -> `(1, x, x)` so lane 0 simplified
                             // into `x & 0x0FFF_FFFF` or `x` matches `((x << 4) + k) >> 4`.
-                            let mut row_terms: Vec<(bool, V)> = terms
+                            let mut row_terms: Vec<(u8, V, V)> = terms
                                 .into_iter()
-                                .map(|t| match self.op_of(t) {
-                                    Some(&Op::Bin(Bin::Shl, x, by))
-                                        if self.int_k(by) == Some((32, 4)) =>
-                                    {
-                                        (true, x)
-                                    }
-                                    _ => (false, t),
+                                .map(|t| match t {
+                                    AddrTerm::Val(v) => match self.op_of(v) {
+                                        Some(&Op::Bin(Bin::Shl, x, by))
+                                            if self.int_k(by) == Some((32, 4)) =>
+                                        {
+                                            (1, x, x)
+                                        }
+                                        _ => (0, v, v),
+                                    },
+                                    AddrTerm::Prod(a, c) => (2, a, c),
                                 })
                                 .collect();
                             row_terms.sort_unstable();
@@ -9998,9 +10160,9 @@ impl Module {
                                 None
                             };
                             let Some(base) = base else { continue };
-                            (vec![(true, base)], 0)
+                            (vec![(1, base, base)], 0)
                         } else if self.unsigned_max(row, 32, 6) <= 0x0fff_ffff {
-                            (vec![(true, row)], 0)
+                            (vec![(1, row, row)], 0)
                         } else {
                             continue;
                         };
@@ -10179,7 +10341,7 @@ impl Module {
         &self,
         v: V,
         allow_shifted: bool,
-    ) -> Option<(Vec<V>, u32, bool, Option<V>, Option<u32>)> {
+    ) -> Option<(Vec<AddrTerm>, u32, bool, Option<V>, Option<u32>)> {
         if let Some(op) = self.op_of(v)
             && let Some((inner, 0x7fff_ffc0)) = self.umin_limit(op)
         {
@@ -10208,12 +10370,17 @@ impl Module {
                     }
                 }
             }
-            let mut terms = Vec::new();
+            let mut raw_terms = Vec::new();
             let mut offset = 0u32;
-            self.split_byte_address(base, 6, &mut terms, &mut offset);
+            self.split_byte_address(base, 6, &mut raw_terms, &mut offset);
+            let mut terms: Vec<AddrTerm> = raw_terms
+                .into_iter()
+                .map(|t| self.normalize_addr_term(t))
+                .collect();
             let mut align_block = None;
             for t in &mut terms {
-                if let Some(&Op::Bin(Bin::Add, p, q)) = self.op_of(*t) {
+                let AddrTerm::Val(tv) = *t else { continue };
+                if let Some(&Op::Bin(Bin::Add, p, q)) = self.op_of(tv) {
                     let pair = if let Some((32, k)) = self.int_k(q) {
                         Some((p, k as u32))
                     } else if let Some((32, k)) = self.int_k(p) {
@@ -10237,9 +10404,31 @@ impl Module {
                             && (offset == 0 || (k.is_multiple_of(a) && offset < a))
                             && let Some(new_off) = offset.checked_add(k)
                         {
-                            *t = root;
+                            *t = self.normalize_addr_term(root);
                             offset = new_off;
                             align_block = Some(a);
+                            break;
+                        }
+                    }
+                } else if let Some((a, b, c)) = self.i32_mad_operands(tv)
+                    && let Some((32, k)) = self.int_k(c)
+                {
+                    let k = k as u32;
+                    if k > 0 && k < 0x1000_0000 && k.is_multiple_of(4) {
+                        let align = if self.mul_low_bits_zero(a, b, 4, 8) {
+                            Some(16u32)
+                        } else if self.mul_low_bits_zero(a, b, 3, 8) {
+                            Some(8u32)
+                        } else {
+                            None
+                        };
+                        if let Some(align) = align
+                            && (offset == 0 || (k.is_multiple_of(align) && offset < align))
+                            && let Some(new_off) = offset.checked_add(k)
+                        {
+                            *t = AddrTerm::Prod(a.min(b), a.max(b));
+                            offset = new_off;
+                            align_block = Some(align);
                             break;
                         }
                     }
@@ -10248,10 +10437,14 @@ impl Module {
             terms.sort_unstable();
             return Some((terms, offset, true, shift_guard, align_block));
         }
-        let mut terms = Vec::new();
+        let mut raw_terms = Vec::new();
         let mut offset = 0u32;
-        self.split_byte_address(v, 6, &mut terms, &mut offset);
-        if terms.len() == 1 && terms[0] == v && offset == 0 {
+        self.split_byte_address(v, 6, &mut raw_terms, &mut offset);
+        let mut terms: Vec<AddrTerm> = raw_terms
+            .into_iter()
+            .map(|t| self.normalize_addr_term(t))
+            .collect();
+        if terms.len() == 1 && matches!(terms[0], AddrTerm::Val(x) if x == v) && offset == 0 {
             return Some((terms, 0, false, None, None));
         }
         terms.sort_unstable();
@@ -18507,7 +18700,10 @@ mod pr3145_tests {
                     "URem pow2 should lower to And"
                 );
                 if matches!(m.insts[id as usize].op, Op::Select(..)) {
-                    panic!("i1 selects and cmp_umin select should all simplify away");
+                    assert_ne!(
+                        m.insts[id as usize].ty, i1t,
+                        "i1 selects should all simplify away"
+                    );
                 }
             }
         }
@@ -18671,8 +18867,13 @@ mod pr3145_tests {
 
         m.optimise(ALL);
 
-        let heap_nu_flag = |b_idx: usize| -> Option<bool> {
-            m.blocks[b_idx].body.iter().find_map(|&id| {
+        let heap_nu_flags: Vec<bool> = m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(bi, _)| m.reached()[bi])
+            .flat_map(|(_, blk)| blk.body.iter())
+            .filter_map(|&id| {
                 if let Op::Call(f, args) = &m.insts[id as usize].op
                     && m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
                     && let Some(&nu) = args.get(3)
@@ -18682,9 +18883,120 @@ mod pr3145_tests {
                 }
                 None
             })
-        };
-        assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
-        assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+            .collect();
+        assert_eq!(
+            heap_nu_flags,
+            vec![false, true],
+            "uniform SRV + uniform Phi clears nonUniformIndex while divergent diamond/select keeps nonUniformIndex=true"
+        );
+    }
+
+    #[test]
+    fn umad_struct_loads_coalesce_to_wide_128bit_load() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let r_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let k0 = m.i32(0);
+        let k4 = m.i32(4);
+        let k8 = m.i32(8);
+        let k11 = m.i32(11);
+        let k12 = m.i32(12);
+        let k48 = m.i32(48);
+        let k8_0 = m.i8(0);
+        let mask1 = m.i8(1);
+        let bfalse = m.bool(false);
+        let undef_i = m.undef(i32t);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let bind = m.aggregate(bind_ty, &[k0, k0, k0, k8_0]);
+        let srv_b = m.emit_dx_op(entry, "createHandleFromBinding", Attr::ReadNone, h_ty, 217, &[bind, k0, bfalse]);
+        let srv = m.emit_dx_op(entry, "annotateHandle", Attr::ReadNone, h_ty, 216, &[srv_b, props]);
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        // Offset 0 via Mul(tid, 48), offsets +4/+8/+12 via UMad(tid, 48, k).
+        let a0 = m.bin(entry, Bin::Mul, tid, k48);
+        let a1 = m.emit_dx_op(entry, "tertiary.i32", Attr::ReadNone, i32t, 49, &[tid, k48, k4]);
+        let a2 = m.emit_dx_op(entry, "tertiary.i32", Attr::ReadNone, i32t, 49, &[tid, k48, k8]);
+        let a3 = m.emit_dx_op(entry, "tertiary.i32", Attr::ReadNone, i32t, 49, &[tid, k48, k12]);
+        let k_limit = m.i32(0x7fff_ffc0);
+        let c0 = m.emit_dx_op(entry, "binary.i32", Attr::ReadNone, i32t, 40, &[a0, k_limit]);
+        let c1 = m.emit_dx_op(entry, "binary.i32", Attr::ReadNone, i32t, 40, &[a1, k_limit]);
+        let c2 = m.emit_dx_op(entry, "binary.i32", Attr::ReadNone, i32t, 40, &[a2, k_limit]);
+        let c3 = m.emit_dx_op(entry, "binary.i32", Attr::ReadNone, i32t, 40, &[a3, k_limit]);
+        let l0 = m.emit_dx_op(entry, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[srv, c0, undef_i, mask1, k4]);
+        let l1 = m.emit_dx_op(entry, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[srv, c1, undef_i, mask1, k4]);
+        let l2 = m.emit_dx_op(entry, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[srv, c2, undef_i, mask1, k4]);
+        let l3 = m.emit_dx_op(entry, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[srv, c3, undef_i, mask1, k4]);
+        let e0 = m.extract(entry, l0, 0);
+        let e1 = m.extract(entry, l1, 0);
+        let e2 = m.extract(entry, l2, 0);
+        let e3 = m.extract(entry, l3, 0);
+        let s01 = m.bin(entry, Bin::Add, e0, e1);
+        let s23 = m.bin(entry, Bin::Add, e2, e3);
+        let _w = m.call(entry, writes, vec![s01, s23]);
+        m.terminate(entry, Term::Ret);
+
+        m.optimise(ALL);
+
+        let loads: Vec<u64> = m.blocks[entry]
+            .body
+            .iter()
+            .filter_map(|&id| {
+                let (_, args, _) = m.raw_srv_load(id)?;
+                m.int_k(args[4]).map(|(_, mask)| mask)
+            })
+            .collect();
+        assert_eq!(loads, vec![15], "Mul + 3 UMad 16B-aligned struct loads must coalesce to one 128-bit load (mask=15)");
+    }
+
+    #[test]
+    fn pure_alu_diamond_and_triangle_fold_to_branchless_selects() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k5 = m.i32(5);
+        let k9 = m.i32(9);
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let c1 = m.cmp(entry, pred::NE, tid, k0);
+        let t_blk = m.new_block();
+        let f_blk = m.new_block();
+        let m1 = m.new_block();
+        m.terminate(entry, Term::CondBr(c1, t_blk, f_blk));
+        let vt = m.bin(t_blk, Bin::Add, tid, k5);
+        m.terminate(t_blk, Term::Br(m1));
+        let vf = m.bin(f_blk, Bin::Xor, tid, k9);
+        m.terminate(f_blk, Term::Br(m1));
+        let p1 = m.phi(m1, i32t);
+        m.set_phi(p1, vec![(vt, t_blk), (vf, f_blk)]);
+
+        // One-arm triangle after diamond.
+        let c2 = m.cmp(m1, pred::IULT, p1, k9);
+        let tri = m.new_block();
+        let m2 = m.new_block();
+        m.terminate(m1, Term::CondBr(c2, tri, m2));
+        let vtri = m.bin(tri, Bin::Add, p1, k9);
+        m.terminate(tri, Term::Br(m2));
+        let p2 = m.phi(m2, i32t);
+        m.set_phi(p2, vec![(vtri, tri), (p1, m1)]);
+        let _w = m.call(m2, writes, vec![p1, p2]);
+        m.terminate(m2, Term::Ret);
+
+        m.optimise(ALL);
+
+        let reached_count = m.reached().into_iter().filter(|&r| r).count();
+        assert_eq!(reached_count, 1, "both pure ALU diamond and one-arm triangle must collapse to 1 branchless block");
     }
 
     #[test]
