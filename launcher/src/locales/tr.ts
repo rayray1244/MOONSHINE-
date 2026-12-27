@@ -2349,4 +2349,6 @@ export default {
   "Smooth lamp shadows": "Yumuşak lamba gölgeleri",
   "Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.": "Işın izlemeli lamba gölgelerinin grenli kenarlarını yumuşatır. Birkaç FPS düşürür.",
   "Needs {0} on {1} or higher.": "{0} ayarının {1} veya üzeri olması gerekir.",
+  "RP Servers": "RP Sunucuları",
+  "Create, host, mod, and join private GTA VI RP servers.": "Özel GTA VI RP sunucuları oluşturun, barındırın, modlayın ve katılın.",
 } satisfies Record<string, string>

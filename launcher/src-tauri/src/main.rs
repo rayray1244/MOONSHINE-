@@ -19,6 +19,7 @@ mod process;
 mod profiles;
 mod quick_play;
 mod reports;
+mod rp;
 mod runtimes;
 mod save_import;
 mod settings;
@@ -53,6 +54,7 @@ struct Launcher {
     session: Arc<Mutex<quick_play::Session>>,
     runner: process::Runner,
     benchmark: Arc<benchmark::Control>,
+    rp_host: rp::HostManager,
 }
 
 impl Launcher {
@@ -67,6 +69,7 @@ impl Launcher {
             session: Arc::default(),
             runner: process::Runner::default(),
             benchmark: Arc::default(),
+            rp_host: rp::HostManager::default(),
         }
     }
 }
@@ -1073,6 +1076,7 @@ fn main() {
             }
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<Launcher>().benchmark.stop();
+                window.state::<Launcher>().rp_host.stop();
             }
             window_state::event(window, event);
         })
@@ -1149,6 +1153,17 @@ fn main() {
             save_import::commands::check_save_folder,
             save_import::commands::import_save_slots,
             save_import::commands::open_saves_folder,
+            rp_load_store,
+            rp_save_store,
+            rp_ping_server,
+            rp_create_server,
+            rp_create_resource,
+            rp_start_local_server,
+            rp_stop_local_server,
+            rp_send_server_command,
+            rp_local_server_status,
+            rp_open_server_folder,
+            rp_connect,
         ])
         .run(tauri::generate_context!())
         .expect("VODKA Launcher failed to start");
@@ -1286,6 +1301,163 @@ async fn save_benchmark_report(app: AppHandle, png: Vec<u8>) -> Reply<bool> {
         let path = file.into_path().map_err(|error| error.to_string())?;
         reply(settings::atomic_write(&path, &png))?;
         Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn rp_load_store(state: State<'_, Launcher>) -> rp::RpStore {
+    rp::load_store(&state.base)
+}
+
+#[tauri::command]
+fn rp_save_store(state: State<'_, Launcher>, store: rp::RpStore) -> Reply<()> {
+    reply(rp::save_store(&state.base, &store))
+}
+
+#[tauri::command]
+async fn rp_ping_server(address: String) -> rp::PingResult {
+    async_runtime::spawn_blocking(move || rp::ping_server(&address))
+        .await
+        .unwrap_or_else(|e| rp::PingResult {
+            online: false,
+            ping_ms: None,
+            manifest: None,
+            error: Some(e.to_string()),
+        })
+}
+
+#[tauri::command]
+fn rp_create_server(
+    state: State<'_, Launcher>,
+    name: String,
+    gamemode: String,
+    port: u16,
+    http_port: u16,
+    max_players: u16,
+) -> Reply<(rp::LocalServerEntry, rp::RpStore)> {
+    reply(rp::create_local_server(
+        &state.base,
+        name,
+        gamemode,
+        port,
+        http_port,
+        max_players,
+    ))
+}
+
+#[tauri::command]
+fn rp_create_resource(
+    state: State<'_, Launcher>,
+    server_id: String,
+    name: String,
+    author: String,
+) -> Reply<PathBuf> {
+    let store = rp::load_store(&state.base);
+    let Some(entry) = store.local_servers.iter().find(|s| s.id == server_id) else {
+        return Err(format!("Local RP server '{server_id}' not found"));
+    };
+    reply(rp::create_resource(&entry.dir, &name, &author))
+}
+
+#[tauri::command]
+fn rp_start_local_server(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    server_id: String,
+) -> Reply<rp::LocalServerStatus> {
+    let store = rp::load_store(&state.base);
+    let Some(entry) = store.local_servers.iter().find(|s| s.id == server_id) else {
+        return Err(format!("Local RP server '{server_id}' not found"));
+    };
+    let Some(bin) = rp::locate_server_binary(&larp_exe) else {
+        return Err(
+            "moonshine-server.exe was not found next to moonshine.exe or the launcher.".into(),
+        );
+    };
+    reply(state.rp_host.start(&bin, entry))
+}
+
+#[tauri::command]
+fn rp_stop_local_server(state: State<'_, Launcher>) -> rp::LocalServerStatus {
+    state.rp_host.stop()
+}
+
+#[tauri::command]
+fn rp_send_server_command(state: State<'_, Launcher>, command: String) -> Reply<()> {
+    reply(state.rp_host.send_command(&command))
+}
+
+#[tauri::command]
+fn rp_local_server_status(state: State<'_, Launcher>) -> rp::LocalServerStatus {
+    state.rp_host.status()
+}
+
+#[tauri::command]
+fn rp_open_server_folder(state: State<'_, Launcher>, server_id: String, resources: bool) -> Reply<()> {
+    let store = rp::load_store(&state.base);
+    let Some(entry) = store.local_servers.iter().find(|s| s.id == server_id) else {
+        return Err(format!("Local RP server '{server_id}' not found"));
+    };
+    let target = if resources {
+        entry.dir.join("resources")
+    } else {
+        entry.dir.clone()
+    };
+    reply(open_directory(&target))
+}
+
+#[tauri::command]
+async fn rp_connect(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+    address: String,
+    nickname: String,
+    token: String,
+    http_port: Option<u16>,
+    sync_mods: bool,
+) -> Reply<Option<rp::SyncResult>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        if state.benchmark.active.load(Ordering::Acquire) {
+            return Err("Wait for the VIrage benchmark to finish before joining an RP server.".into());
+        }
+        let normalized_addr = rp::normalize_address(&address);
+        let mut extra_env = vec![
+            ("MOONSHINE_RP_SERVER".to_owned(), normalized_addr.clone()),
+            ("MOONSHINE_RP_NICK".to_owned(), nickname.trim().to_owned()),
+        ];
+        if !token.trim().is_empty() {
+            extra_env.push(("MOONSHINE_RP_TOKEN".to_owned(), token.trim().to_owned()));
+        }
+        let synced = if sync_mods {
+            match rp::sync_server_resources(&normalized_addr, http_port, &config.paths.data_dir) {
+                Ok(res) => {
+                    if res.native_mods_count > 0 {
+                        extra_env.push((
+                            "LARP_MODS_DIR".to_owned(),
+                            res.mods_dir.to_string_lossy().into_owned(),
+                        ));
+                    }
+                    Some(res)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        reply(state.runner.start_with_env(
+            app,
+            &state.base,
+            config,
+            process::Kind::Play,
+            Values::new(),
+            false,
+            extra_env,
+        ))?;
+        Ok(synced)
     })
     .await
     .map_err(|error| error.to_string())?

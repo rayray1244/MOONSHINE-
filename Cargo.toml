@@ -24,8 +24,12 @@ larp-tracy = { path = "crates/larp-tracy" }
 larp-ultrawide = { path = "crates/larp-ultrawide" }
 larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
+moonshine-rp-proto = { path = "crates/moonshine-rp-proto" }
+larp-rp = { path = "crates/larp-rp" }
 
 # External crates
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
 fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"

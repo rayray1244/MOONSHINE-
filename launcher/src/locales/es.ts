@@ -2349,4 +2349,6 @@ export default {
   "Smooth lamp shadows": "Sombras de lámparas suaves",
   "Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.": "Suaviza los bordes granulados de las sombras de lámparas con trazado de rayos. Cuesta algunos FPS.",
   "Needs {0} on {1} or higher.": "Necesita {0} en {1} o superior.",
+  "RP Servers": "Servidores RP",
+  "Create, host, mod, and join private GTA VI RP servers.": "Crea, aloja, modifica y únete a servidores privados de RP de GTA VI.",
 } satisfies Record<string, string>

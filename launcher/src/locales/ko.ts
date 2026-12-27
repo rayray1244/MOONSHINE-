@@ -2549,4 +2549,6 @@ export default {
   "Smooth lamp shadows": "부드러운 조명 그림자",
   "Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.": "레이 트레이싱 조명 그림자의 거친 가장자리를 부드럽게 합니다. FPS가 약간 줄어듭니다.",
   "Needs {0} on {1} or higher.": "{0} 설정이 {1} 이상이어야 합니다.",
+  "RP Servers": "RP 서버",
+  "Create, host, mod, and join private GTA VI RP servers.": "비공개 GTA VI RP 서버를 생성, 호스팅, 모딩하고 참여하세요.",
 } satisfies Record<string, string>

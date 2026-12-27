@@ -183,12 +183,26 @@ impl Runner {
         changes: Values,
         quick_play: bool,
     ) -> Result<()> {
+        self.start_with_env(app, base, config, kind, changes, quick_play, Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_env(
+        &self,
+        app: AppHandle,
+        base: &Path,
+        config: Config,
+        kind: Kind,
+        changes: Values,
+        quick_play: bool,
+        extra_env: Vec<(String, String)>,
+    ) -> Result<()> {
         let operation = self.reserve(kind)?;
         // Counted before any check, so an attempt that never started shows too.
         let attempt = self.history.lock().unwrap().begin(kind);
         let mut slot = Some(operation);
         let result = self.launch(
-            &mut slot, attempt, app, base, config, kind, changes, quick_play,
+            &mut slot, attempt, app, base, config, kind, changes, quick_play, extra_env,
         );
         if let Err(error) = &result {
             // Still reserved: no other attempt can begin before this one ends.
@@ -220,6 +234,7 @@ impl Runner {
         kind: Kind,
         changes: Values,
         quick_play: bool,
+        extra_env: Vec<(String, String)>,
     ) -> Result<()> {
         config.validate()?;
         crate::platform::ready(base)?;
@@ -233,6 +248,17 @@ impl Runner {
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
         let mut first = planned(&ctx, &config, &root, kind, false)?;
+        for key in [
+            "MOONSHINE_RP_SERVER",
+            "MOONSHINE_RP_NICK",
+            "MOONSHINE_RP_TOKEN",
+            "MOONSHINE_RP_IPC_PORT",
+        ] {
+            first.env_remove(key);
+        }
+        for (key, value) in extra_env {
+            first.env(key, value);
+        }
         self.check_cancelled()?;
         let overrides = if kind == Kind::Play {
             let changes = ctx.settings_changes(&config, changes);

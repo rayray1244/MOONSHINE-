@@ -1410,6 +1410,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::calling();
     let result = original(state);
+    crate::rp::tick();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
@@ -2169,6 +2170,20 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
         Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
+    }
+}
+
+/// Returns `(world_position, forward_vector)` from the title's live camera
+/// viewport matrix, used by MOONSHINE RP telemetry when RP mode is active.
+pub(crate) fn camera_snapshot() -> Option<([f32; 3], [f32; 3])> {
+    let cam = camera()?;
+    // RAGE 4x4 row-major camera matrix: row 3 = world position, row 1 = forward (+Y in RAGE).
+    let pos = [cam.matrix[3][0], cam.matrix[3][1], cam.matrix[3][2]];
+    let fwd = [cam.matrix[1][0], cam.matrix[1][1], cam.matrix[1][2]];
+    if pos.iter().all(|v| v.is_finite()) && fwd.iter().all(|v| v.is_finite()) {
+        Some((pos, fwd))
+    } else {
+        None
     }
 }
 

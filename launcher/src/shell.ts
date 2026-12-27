@@ -18,6 +18,7 @@ import { resetRemap } from './pages/remap'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
+import { refreshServers, serversPage } from './pages/servers'
 import { gameFileWarning, launchNotices, playHeading, playPage, shaderDrawer, updateFactsBar, updateHomeFacts, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
@@ -78,6 +79,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 
 const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
   Play: { label: 'Play', icon: icons.play, page: playPage },
+  Servers: { label: 'RP Servers', icon: icons.servers, page: serversPage },
   Settings: { label: 'Settings', icon: icons.settings, page: settingsPage },
   Benchmark: { label: 'Benchmark', icon: icons.benchmark, page: benchmarkPage },
   Saves: { label: 'Saves', icon: icons.folder, page: savesPage },
@@ -150,6 +152,8 @@ function getTopbarSubtitle(tab: Tab = 'Settings'): string {
   switch (tab) {
     case 'Play':
       return playHeading()[1]
+    case 'Servers':
+      return t('Create, host, mod, and join private GTA VI RP servers.')
     case 'System':
       return ''
     case 'Settings':
@@ -412,7 +416,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   scheduleColorSave()
 }
 
-const primary: Tab[] = ['Play', 'Settings', 'Saves', 'Mods', 'System']
+const primary: Tab[] = ['Play', 'Servers', 'Settings', 'Saves', 'Mods', 'System']
 const subTabs: Partial<Record<Tab, string[]>> = {
   get System() {
     return state.boot?.platform.actions.includes('benchmark')
@@ -515,7 +519,7 @@ function updateHints(): void {
 
 export function navigate(event: KeyboardEvent): boolean {
   if (event.isComposing || event.altKey || state.editingProfile) return false
-  if (event.ctrlKey && /^[1-5]$/.test(event.key)) {
+  if (event.ctrlKey && /^[1-6]$/.test(event.key)) {
     const page = primary.filter(id => id !== 'Play' || playShown())[Number(event.key) - 1]
     if (page) openPage(page, true)
   } else if (!event.ctrlKey && !event.metaKey && !event.shiftKey && /^[qe]$/i.test(event.key) &&
@@ -653,6 +657,7 @@ function normalizeTab(value: string): Tab {
     case 'Console': return 'Logs'
     case 'Benchmark': return subTabs.System?.includes(value) ? value : 'System'
     case 'Play': return playShown() ? 'Play' : 'Settings'
+    case 'Servers':
     case 'Settings':
     case 'Saves':
     case 'Mods':
@@ -691,6 +696,7 @@ function goTo(next: Tab, sub: string, focus: boolean, smooth: boolean): void {
     }
     if (state.tab === 'Saves') void refreshSaveSources()
     if (state.tab === 'Mods') void refreshMods()
+    if (state.tab === 'Servers') void refreshServers()
   }
   showPage(primaryTab(), smooth)
   if (turned) {

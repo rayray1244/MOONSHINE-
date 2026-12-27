@@ -2520,4 +2520,6 @@ export default {
   "Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.": "Làm mềm các cạnh sạn của bóng đổ từ đèn dùng dò tia. Tốn một ít FPS.",
   "Needs {0} on {1} or higher.": "Cần đặt {0} ở mức {1} trở lên.",
   "Softens the grainy edges of ray-traced lamp shadows. Only with Ray-traced local shadows (rt_local_shadows) on Medium or higher. Costs some GPU time.": "Làm mềm các cạnh sạn của bóng đổ từ đèn dùng dò tia. Chỉ có tác dụng khi bóng cục bộ dò tia (rt_local_shadows) ở mức trung bình trở lên. Tốn thêm thời gian GPU.",
+  "RP Servers": "Máy chủ RP",
+  "Create, host, mod, and join private GTA VI RP servers.": "Tạo, lưu trữ, mod và tham gia các máy chủ RP GTA VI riêng tư.",
 } satisfies Record<string, string>

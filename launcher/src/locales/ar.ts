@@ -2349,4 +2349,6 @@ export default {
   "Smooth lamp shadows": "ظلال مصابيح ناعمة",
   "Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.": "ينعّم الحواف المحبّبة لظلال المصابيح بتتبع الأشعة. يكلّف بعض الإطارات في الثانية.",
   "Needs {0} on {1} or higher.": "يتطلب ضبط {0} على {1} أو أعلى.",
+  "RP Servers": "خوادم RP",
+  "Create, host, mod, and join private GTA VI RP servers.": "أنشئ خوادم RP خاصة لـ GTA VI واستضفها وعدّلها وانضم إليها.",
 } satisfies Record<string, string>

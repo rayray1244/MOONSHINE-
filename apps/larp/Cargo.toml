@@ -28,6 +28,8 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
+larp-rp.workspace = true
+moonshine-rp-proto.workspace = true
 tracing.workspace = true
 
 [features]

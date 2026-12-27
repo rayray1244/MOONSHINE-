@@ -58,6 +58,20 @@ pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
 const GAMERTAG: &str = "Player";
 
+fn active_gamertag() -> &'static str {
+    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| {
+        std::env::var("MOONSHINE_RP_NICK")
+            .ok()
+            .map(|s| {
+                let cleaned: String = s.trim().chars().filter(|c| !c.is_control()).take(24).collect();
+                cleaned.trim().to_owned()
+            })
+            .filter(|s| s.chars().count() >= 2)
+            .unwrap_or_else(|| GAMERTAG.to_owned())
+    })
+}
+
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
 static USER: User = User;
@@ -168,7 +182,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => active_gamertag(),
     };
     put_string(text, size, buffer, used)
 }

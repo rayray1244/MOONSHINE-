@@ -246,11 +246,13 @@ dependencies = [
  "larp-hle",
  "larp-loader",
  "larp-pe",
+ "larp-rp",
  "larp-shader",
  "larp-tracy",
  "larp-ultrawide",
  "memchr",
  "mimalloc",
+ "moonshine-rp-proto",
  "tracing",
  "walkdir",
 ]
@@ -389,6 +391,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-rp"
+version = "0.1.0"
+dependencies = [
+ "moonshine-rp-proto",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "larp-shader"
 version = "0.1.0"
 dependencies = [
@@ -475,6 +487,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
 dependencies = [
  "libmimalloc-sys",
+]
+
+[[package]]
+name = "moonshine-rp-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "moonshine-rp-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "moonshine-rp-proto",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
 ]
 
 [[package]]

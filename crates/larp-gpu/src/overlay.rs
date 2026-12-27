@@ -93,3 +93,18 @@ pub fn ask_overlay_opacity(percent: u32) {
 pub fn overlay_opacity() -> u32 {
     OPACITY.load(Ordering::Relaxed)
 }
+
+/// Displays a sleek top-center notice card for MOONSHINE RP events, chat, and zone transitions.
+pub fn show_rp_notice(headline: String, detail: String) {
+    places::show_notice(larp_overlay::Notice::Progress {
+        headline,
+        detail: Some(detail),
+        done: None,
+        warning: None,
+    });
+}
+
+/// Clears the currently shown RP notice card.
+pub fn hide_rp_notice() {
+    places::hide_alert();
+}

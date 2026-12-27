@@ -2574,4 +2574,6 @@ export default {
   "Smooth lamp shadows": "平滑燈光陰影",
   "Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.": "柔化光線追蹤燈光陰影的顆粒狀邊緣。會損失少量 FPS。",
   "Needs {0} on {1} or higher.": "需要將「{0}」設為「{1}」或更高。",
+  "RP Servers": "RP 伺服器",
+  "Create, host, mod, and join private GTA VI RP servers.": "建立、託管、模組化並加入私人 GTA VI RP 伺服器。",
 } satisfies Record<string, string>

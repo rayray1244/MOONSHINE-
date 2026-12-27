@@ -1,0 +1,17 @@
+[package]
+name = "larp-rp"
+description = "Host-side MOONSHINE RP multiplayer client, world sync state, and localhost IPC mod bridge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+moonshine-rp-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
