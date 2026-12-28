@@ -25,7 +25,7 @@ let entered: (page: Tab) => void = () => {}
 const FIXED_KEY = 'vodka.fixedPages'
 
 export function fixedPages(): boolean {
-  try { return localStorage.getItem(FIXED_KEY) === '1' } catch { return false }
+  try { return localStorage.getItem(FIXED_KEY) !== '0' } catch { return true }
 }
 
 const PLAY_KEY = 'vodka.hidePlay'

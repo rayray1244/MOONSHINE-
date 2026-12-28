@@ -2162,3 +2162,7 @@
   justify-content: center;
   border-radius: 19px;
 }
+/* Never stack RP Servers under Play even if long-scroll mode is enabled manually. */
+#canvas[data-pages='long'] #page-Servers:not(.current) {
+  display: none;
+}

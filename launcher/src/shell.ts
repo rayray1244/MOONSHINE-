@@ -1202,10 +1202,6 @@ function mountShell(): void {
           ${shaderDrawer()}
         </section>
         <div class="after-play">
-          <section class="page" id="page-Servers" data-page="Servers" role="tabpanel" aria-labelledby="tab-Servers">
-            <div class="page-title" aria-hidden="true">${tx('RP Servers')}</div>
-            <div class="pane" id="pane-Servers"></div>
-          </section>
           <section class="page" id="page-Settings" data-page="Settings" role="tabpanel" aria-labelledby="tab-Settings">
             <div class="page-title" aria-hidden="true">${tx('Settings')}</div>
             <div class="pane" id="pane-Settings"></div>
@@ -1223,6 +1219,10 @@ function mountShell(): void {
             <div id="section-tabs" class="tabs"></div>
             ${renderLogActions()}
             <div class="pane" id="pane-System"></div>
+          </section>
+          <section class="page" id="page-Servers" data-page="Servers" role="tabpanel" aria-labelledby="tab-Servers">
+            <div class="page-title" aria-hidden="true">${tx('RP Servers')}</div>
+            <div class="pane" id="pane-Servers"></div>
           </section>
           ${actionbar()}
         </div>
