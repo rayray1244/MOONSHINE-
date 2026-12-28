@@ -24,6 +24,7 @@ mod runtimes;
 mod save_import;
 mod settings;
 mod shortcut;
+#[allow(dead_code)]
 mod updater;
 mod window_state;
 
@@ -779,36 +780,37 @@ async fn import_runtime(
 
 #[tauri::command]
 async fn check_update() -> Reply<updater::UpdateInfo> {
-    platform::authorize_update()?;
-    async_runtime::spawn_blocking(|| reply(updater::check()))
-        .await
-        .map_err(|error| error.to_string())?
+    // MOONSHINE is detached from upstream Vodka Continued releases so the
+    // launcher never prompts users to overwrite MOONSHINE with upstream builds.
+    let current = updater::CURRENT_VERSION.to_owned();
+    Ok(updater::UpdateInfo {
+        current_version: current.clone(),
+        latest_version: current.clone(),
+        update_available: false,
+        release_name: format!("MOONSHINE v0.5 ({current})"),
+        release_url: String::new(),
+        notes: "MOONSHINE is an independent fork; upstream Vodka Continued auto-updates are disabled.".to_owned(),
+        asset_url: None,
+        asset_size: None,
+        checksums_url: None,
+        source: "moonshine-local".to_owned(),
+    })
 }
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
-    platform::authorize_update()?;
-    async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
-        .await
-        .map_err(|error| error.to_string())?
+    // Detached from upstream Vodka Continued history.
+    Ok(Vec::new())
 }
 
 #[tauri::command]
 async fn install_update(
-    app: AppHandle,
-    state: State<'_, Launcher>,
-    larp_exe: PathBuf,
-    version: Option<String>,
+    _app: AppHandle,
+    _state: State<'_, Launcher>,
+    _larp_exe: PathBuf,
+    _version: Option<String>,
 ) -> Reply<updater::UpdateInfo> {
-    platform::authorize_update()?;
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        reply(freeze_for_update(&state, || {
-            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
-        }))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    Err("Upstream Vodka Continued auto-update is disabled in MOONSHINE builds to protect your fork.".to_owned())
 }
 
 /// Pages the launcher may open. Only these fixed URLs are accepted.

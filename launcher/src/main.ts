@@ -71,7 +71,6 @@ import {
   app,
   applyTokenColorChange,
   changeLanguage,
-  checkForUpdates,
   drawPaletteDrawer,
   drawUpdateUi,
   launchProcess,
@@ -735,9 +734,7 @@ async function main(): Promise<void> {
   void refreshBindings()
   const runtimes = state.config.paths.larpExe ? refreshRuntimes(false) : undefined
   drawUpdateUi()
-  if (state.boot.platform?.updateMode !== 'manual') window.setTimeout(() => {
-    void checkForUpdates(false)
-  }, 1200)
+  // MOONSHINE is detached from upstream Vodka Continued auto-updates.
 
   void refreshMods()
   // Keep the Play checklist visible while recommendations load in the background.
