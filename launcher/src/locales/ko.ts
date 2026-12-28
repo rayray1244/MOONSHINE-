@@ -2596,6 +2596,7 @@ export default {
   "Normal stays rock-solid; Native draws directly on PC D3D12.": "Normal은 가장 안정적이며, Native는 PC D3D12로 직접 렌더링합니다.",
   "Normal (Stable)": "Normal (안정)",
   "Native (PC)": "Native (PC)",
+  "Native 1:1": "네이티브",
   "Upscaling & Sharpness": "업스케일링 및 선명도",
   "Smoothly multiplies frame rate without lowering graphics.": "그래픽 저하 없이 프레임을 부드럽게 높입니다.",
   "Screen & FPS cap": "화면 및 FPS 제한",

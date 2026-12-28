@@ -14,11 +14,10 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::HashMap;
 use std::hash::Hasher;
 use std::ops::Not;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -322,7 +321,7 @@ pub(crate) struct Rays {
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
-    taken: Mutex<HashMap<u64, Taken>>,
+    taken: std::sync::RwLock<super::fast::Map<u64, Taken>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
@@ -349,28 +348,56 @@ unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
 
-/// What reads and writes structures, and what builds them, waits for what did before.
-pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
-    let structures = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
-        AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
-    };
-    let memory = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-    };
-    let all = [memory, structures];
+/// Targeted Enhanced Barrier after compute unpacking writes geometry/instance buffers
+/// before `BuildRaytracingAccelerationStructure` reads them.
+pub(super) fn barrier_after_unpack(list: &ID3D12GraphicsCommandList7) {
+    let b = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    }];
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: all.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
     };
-    // SAFETY: a list of the caller's; the barriers live for the call.
+    // SAFETY: a list of the caller's; the barrier lives for the call.
     unsafe { list.Barrier(&[group]) };
+}
+
+/// Targeted Enhanced Barrier after `BuildRaytracingAccelerationStructure` before
+/// post-build compacted-size copies, subsequent RT builds, or shaders tracing rays.
+pub(super) fn barrier_after_build(list: &ID3D12GraphicsCommandList7) {
+    let b = [
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+            SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_RAYTRACING
+                | D3D12_BARRIER_SYNC_ALL_SHADING
+                | D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        },
+    ];
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
+    };
+    // SAFETY: a list of the caller's; the barrier lives for the call.
+    unsafe { list.Barrier(&[group]) };
+}
+
+/// What reads and writes structures, and what builds them, waits for what did before.
+pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
+    barrier_after_build(list);
 }
 
 /// The API's description of a build's inputs. (`descriptions` has to live as long as it is used.)
@@ -491,7 +518,7 @@ impl Rays {
             structures,
             pool,
             places,
-            taken: Mutex::default(),
+            taken: std::sync::RwLock::default(),
             dealt: Mutex::default(),
             signature,
             programs,
@@ -516,8 +543,12 @@ impl Rays {
         &self.programs[which as usize]
     }
 
-    fn taken(&self) -> MutexGuard<'_, HashMap<u64, Taken>> {
-        self.taken.lock().unwrap_or_else(|e| e.into_inner())
+    fn taken_read(&self) -> std::sync::RwLockReadGuard<'_, super::fast::Map<u64, Taken>> {
+        self.taken.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn taken(&self) -> std::sync::RwLockWriteGuard<'_, super::fast::Map<u64, Taken>> {
+        self.taken.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
@@ -669,7 +700,7 @@ impl Rays {
         if !self.holds(address) {
             return None;
         }
-        self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+        self.taken_read().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
     /// Where a view of the structure at `address` leads: there if one is built, else to one with nothing in it.
@@ -723,7 +754,7 @@ impl Rays {
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
     pub(super) fn beside(&self, address: u64) -> Option<u64> {
-        self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
+        self.taken_read().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
     }
 
     /// A buffer the lists recorded so far still use.
@@ -745,7 +776,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.taken_read().iter().map(|(&at, &t)| (at, t)).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
@@ -761,7 +792,7 @@ impl Rays {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
-        for t in self.taken().values() {
+        for t in self.taken_read().values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
             built += u64::from(t.built.is_some());

@@ -837,19 +837,114 @@ impl Module {
                             None
                         }
                     }
+                    ("dx.op.unary.f32", Some(22)) => {
+                        let a = *args.get(1)?;
+                        (!self.may_be_non_finite(a, next)).then_some((0.0, 1.0))
+                    }
                     ("dx.op.unary.f32", Some(24)) => {
                         let (l, h) = self.float_bounds(*args.get(1)?, next)?;
                         (l >= 0.0).then(|| (l.sqrt(), h.sqrt()))
                     }
+                    ("dx.op.unary.f32", Some(25)) => {
+                        let (l, h) = self.float_bounds(*args.get(1)?, next)?;
+                        if l > 0.0 {
+                            let lo = 1.0 / h.sqrt();
+                            let hi = 1.0 / l.sqrt();
+                            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+                        } else {
+                            None
+                        }
+                    }
                     ("dx.op.binary.f32", Some(35)) => {
-                        let (l1, h1) = self.float_bounds(*args.get(1)?, next)?;
-                        let (l2, h2) = self.float_bounds(*args.get(2)?, next)?;
-                        Some((l1.max(l2), h1.max(h2)))
+                        let (a, b) = (*args.get(1)?, *args.get(2)?);
+                        if let (Some((l1, h1)), Some((l2, h2))) =
+                            (self.float_bounds(a, next), self.float_bounds(b, next))
+                        {
+                            return Some((l1.max(l2), h1.max(h2)));
+                        }
+                        // FMax(FMin(x, hi), lo) == clamp(x, lo, hi) under DXIL maxNum/minNum
+                        // even when x is NaN or ±Inf.
+                        let clamp_fmax = |lo_v: V, inner: V| -> Option<(f32, f32)> {
+                            let lo = self.f32_value(lo_v)?;
+                            if !lo.is_finite() {
+                                return None;
+                            }
+                            let V::Inst(i) = inner else { return None };
+                            if let Op::Call(fi, ia) = &self.insts[i as usize].op
+                                && self.funcs[*fi as usize].name == "dx.op.binary.f32"
+                                && ia.first().and_then(|&op| self.int_value(op)) == Some(36)
+                            {
+                                let hi = ia
+                                    .get(1)
+                                    .and_then(|&v| self.f32_value(v))
+                                    .or_else(|| ia.get(2).and_then(|&v| self.f32_value(v)))?;
+                                if hi.is_finite() && lo <= hi {
+                                    return Some((lo, hi));
+                                }
+                            }
+                            None
+                        };
+                        clamp_fmax(a, b).or_else(|| clamp_fmax(b, a))
                     }
                     ("dx.op.binary.f32", Some(36)) => {
-                        let (l1, h1) = self.float_bounds(*args.get(1)?, next)?;
-                        let (l2, h2) = self.float_bounds(*args.get(2)?, next)?;
-                        Some((l1.min(l2), h1.min(h2)))
+                        let (a, b) = (*args.get(1)?, *args.get(2)?);
+                        if let (Some((l1, h1)), Some((l2, h2))) =
+                            (self.float_bounds(a, next), self.float_bounds(b, next))
+                        {
+                            return Some((l1.min(l2), h1.min(h2)));
+                        }
+                        let clamp_fmin = |hi_v: V, inner: V| -> Option<(f32, f32)> {
+                            let hi = self.f32_value(hi_v)?;
+                            if !hi.is_finite() {
+                                return None;
+                            }
+                            if let V::Inst(i) = inner
+                                && let Op::Call(fi, ia) = &self.insts[i as usize].op
+                                && self.funcs[*fi as usize].name == "dx.op.binary.f32"
+                                && ia.first().and_then(|&op| self.int_value(op)) == Some(35)
+                            {
+                                let lo = ia
+                                    .get(1)
+                                    .and_then(|&v| self.f32_value(v))
+                                    .or_else(|| ia.get(2).and_then(|&v| self.f32_value(v)))?;
+                                if lo.is_finite() && lo <= hi {
+                                    return Some((lo, hi));
+                                }
+                            }
+                            if hi >= 0.0 && self.is_nonneg_not_nan(inner, next) {
+                                return Some((0.0, hi));
+                            }
+                            None
+                        };
+                        clamp_fmin(a, b).or_else(|| clamp_fmin(b, a))
+                    }
+                    ("dx.op.dot2.f32", Some(54))
+                    | ("dx.op.dot3.f32", Some(55))
+                    | ("dx.op.dot4.f32", Some(56)) => {
+                        let n = (args.len().saturating_sub(1)) / 2;
+                        if n >= 2 && args.len() == 1 + 2 * n {
+                            let (mut lo, mut hi) = (0.0f32, 0.0f32);
+                            for k in 0..n {
+                                let x = args[1 + k];
+                                let y = args[1 + n + k];
+                                let (pl, ph) = if x == y {
+                                    let (l, h) = self.float_bounds(x, next)?;
+                                    sq_iv(l, h)?
+                                } else {
+                                    let (l1, h1) = self.float_bounds(x, next)?;
+                                    let (l2, h2) = self.float_bounds(y, next)?;
+                                    mul_iv(l1, h1, l2, h2)?
+                                };
+                                lo += pl;
+                                hi += ph;
+                                if !lo.is_finite() || !hi.is_finite() {
+                                    return None;
+                                }
+                            }
+                            Some((lo, hi))
+                        } else {
+                            None
+                        }
                     }
                     ("dx.op.tertiary.f32", Some(46)) => {
                         let [_, a, b, c] = args.as_slice() else { return None };
@@ -1121,6 +1216,10 @@ impl Module {
         if !min_b.is_finite() || min_b < f32::MIN_POSITIVE {
             return false;
         }
+        if min_b >= 1.0 {
+            // `a` is finite (checked above) and `|b| >= 1.0`, so `|a / b| <= |a| <= f32::MAX`.
+            return true;
+        }
         if let Some(ka) = self.f32_value(a) {
             return ka.is_finite() && (ka.abs() as f64) / (min_b as f64) <= f32::MAX as f64;
         }
@@ -1148,9 +1247,9 @@ impl Module {
                     continue;
                 }
                 strict[i as usize] = match &inst.op {
-                    Op::Bin(Bin::SDiv, a, b) => !self.is_provably_finite_fdiv(*a, *b, 2),
+                    Op::Bin(Bin::SDiv, a, b) => !self.is_provably_finite_fdiv(*a, *b, 6),
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
-                        self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
+                        self.may_be_non_finite(*a, 6) || self.may_be_non_finite(*b, 6)
                     }
                     _ => false,
                 };

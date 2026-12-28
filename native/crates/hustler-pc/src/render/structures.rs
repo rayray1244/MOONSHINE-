@@ -510,7 +510,7 @@ impl Recorder {
             }
             if !batch.unpacking.is_empty() {
                 run(&batch.unpacking);
-                rays::barrier(&list);
+                rays::barrier_after_unpack(&list);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
@@ -530,9 +530,9 @@ impl Recorder {
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
-            rays::barrier(&list);
-            // The engine's processor reads the sizes some frames from now. Until then they say nothing.
-            let mut copied = false;
+            rays::barrier_after_build(&list);
+            // The engine's processor reads the sizes some frames from now via queue fence,
+            // so no extra full-GPU pipeline stall is required after CopyBufferRegion.
             for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
@@ -544,13 +544,8 @@ impl Recorder {
                     continue;
                 };
                 list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
-                copied = true;
-            }
-            if copied {
-                rays::barrier(&list);
             }
         }
-        self.tracker.memory();
         self.worked = true;
     }
 }

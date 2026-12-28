@@ -394,7 +394,7 @@ struct Shared {
     most_ahead: usize,
     formats: Formats,
     /// By [`key`].
-    all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
+    all: std::sync::RwLock<super::fast::Map<Vec<u8>, Arc<Made>>>,
     /// By their bytes, with the plans over each.
     signatures: Mutex<HashMap<Vec<u8>, (ID3D12RootSignature, Vec<Arc<Plan>>)>>,
     queues: Mutex<Queues>,
@@ -453,7 +453,7 @@ impl Pipelines {
             finished: OnceLock::new(),
             most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
             formats: Formats::of(device),
-            all: Mutex::default(),
+            all: std::sync::RwLock::default(),
             signatures: Mutex::default(),
             queues: Mutex::default(),
             work: Condvar::new(),
@@ -711,12 +711,12 @@ impl Shared {
     fn ask(&self, of: &Pipeline, quad: bool, urgency: u8) -> Arc<Made> {
         let quad = quad && of.compute.is_none();
         let key = key(of, quad);
-        let known = lock(&self.all).get(&key).cloned();
+        let known = self.all.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         let made = known.unwrap_or_else(|| {
             let name = compiled::name(NAMELESS, &key);
             let fresh = Arc::new(self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name)));
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
-            lock(&self.all).entry(key).or_insert(fresh).clone()
+            self.all.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(fresh).clone()
         });
         let before = {
             // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
@@ -2045,7 +2045,7 @@ pub(crate) mod tests {
         let pipelines = Pipelines::with(&device, pack.clone(), 1, Some(open())).unwrap();
         assert_eq!([5, 5, 4].map(|m| pipelines.keep(&with_mask(m), false).expect("kept")), [true, false, false]);
         assert!(pipelines.keep(&described(77, None, depth_alone()), false).unwrap_err().contains("no finished vertex program"));
-        assert_eq!((pipelines.stats().made, lock(&pipelines.shared.all).len()), (0, 0));
+        assert_eq!((pipelines.stats().made, pipelines.shared.all.read().unwrap_or_else(|e| e.into_inner()).len()), (0, 0));
         drop(pipelines);
         // Under a name stands what belongs to another: the driver, or the API in front of it, refuses it, and it is made anew.
         let files = open();

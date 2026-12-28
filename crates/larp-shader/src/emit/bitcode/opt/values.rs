@@ -97,7 +97,7 @@ impl Module {
     /// lanes: a read of a named lane or of the quad, a sample or a level
     /// of detail that takes derivatives, a derivative, and every call not
     /// named here.
-    fn reads_own_lane(&self, f: u32, args: &[V]) -> bool {
+    pub(super) fn reads_own_lane(&self, f: u32, args: &[V]) -> bool {
         let Some(name) = self.funcs[f as usize].name.strip_prefix("dx.op.") else {
             return false;
         };

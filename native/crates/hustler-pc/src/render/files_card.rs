@@ -673,6 +673,7 @@ impl Card {
             return Err("no memory for another heap".into());
         }
         let size = HEAP[kind].max(bytes);
+        drop(heaps);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -680,7 +681,8 @@ impl Card {
             ..Default::default()
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: a plain creation.
+        // SAFETY: a plain creation. Performed outside `self.heaps` so WDDM kernel allocation
+        // does not stall other texture workers, frees, or defrag threads.
         unsafe { self.device.CreateHeap(&desc, &mut heap) }.inspect_err(|_| self.full.store(true, Relaxed)).map_err(err("a heap for textures"))?;
         let heap = heap.ok_or("no heap for textures")?;
         super::card::priority(&self.device, &heap, D3D12_RESIDENCY_PRIORITY_LOW);
@@ -688,6 +690,7 @@ impl Card {
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
         let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None });
+        let mut heaps = lock(&self.heaps);
         let n = match heaps[kind].iter().position(Option::is_none) {
             Some(n) => {
                 heaps[kind][n] = new;
@@ -1097,6 +1100,7 @@ type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
 /// Records the copies of some jobs; `held`: what lists that name it need to live.
 fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) {
     let c = &card.counts;
+    let mut written_in_list: Vec<*mut core::ffi::c_void> = Vec::new();
     for job in jobs {
         // (What takes levels over from one that has nothing in it comes to nothing as well.)
         let hollow = job.kept.as_ref().is_some_and(|(old, _)| !old.is_filled());
@@ -1109,18 +1113,22 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
             if let Some((old, parts)) = &job.kept
                 && let Some(old) = old.there()
             {
-                // (The older one may have been filled a moment ago, in this list.)
-                let b = [D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                }];
-                list.Barrier(&[D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
-                }]);
+                // Only emit an intra-list copy barrier if `old` was actually written earlier
+                // in this same command list; resources filled in earlier lists are already synchronized.
+                if written_in_list.contains(&old.resource.as_raw()) {
+                    let b = [D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    }];
+                    list.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
+                    }]);
+                    written_in_list.clear();
+                }
                 for &(from, to) in parts {
                     list.CopyTextureRegion(&of_part(&into.resource, to), 0, 0, 0, &of_part(&old.resource, from), None);
                 }
@@ -1133,6 +1141,9 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                 }
                 c.parts.fetch_add(u.parts.len() as u64, Relaxed);
                 c.uploaded.fetch_add(u.bytes, Relaxed);
+            }
+            if job.kept.is_some() || !job.uploads.is_empty() {
+                written_in_list.push(into.resource.as_raw());
             }
         }
         held.push(into);

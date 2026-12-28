@@ -2396,6 +2396,7 @@ export default {
   "Normal stays rock-solid; Native draws directly on PC D3D12.": "الوضع العادي الأكثر استقراراً؛ الوضع الأصلي يعرض مباشرة عبر D3D12.",
   "Normal (Stable)": "عادي (مستقر)",
   "Native (PC)": "أصلي (PC)",
+  "Native 1:1": "أصلي",
   "Upscaling & Sharpness": "الترقية والوضوح",
   "Smoothly multiplies frame rate without lowering graphics.": "يضاعف معدل الإطارات بسلاسة دون تقليل الرسوميات.",
   "Screen & FPS cap": "الشاشة وحد الإطارات",

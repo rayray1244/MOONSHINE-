@@ -82,10 +82,13 @@ export async function applyAutoOptimizePc(): Promise<void> {
   const uw = isUltrawideMonitor()
   const res = uw ? bestNativeResolution() : 'default'
 
-  // 1. Core performance & display launch options (100% lossless)
+  // 1. Core performance & display launch options (100% lossless).
+  // Proven on RTX 5070 12 GB vs RTX 5080 16 GB: explicit 5 workers wins big on
+  // 16+ GB cards, while Auto (0) avoids 12 GB sendprep/Reflex frame-time spikes.
+  const useAsync5 = gb >= 15
   state.config.launch.console = gb >= 7.5 ? 'series-x' : 'series-s'
   state.config.launch.asyncCompute = true
-  state.config.launch.subrenderWorkers = 5
+  state.config.launch.subrenderWorkers = useAsync5 ? 5 : 0
   state.config.launch.resizableBar = true
   state.config.launch.rainFix = true
   state.config.launch.ultrawide = uw
@@ -94,7 +97,7 @@ export async function applyAutoOptimizePc(): Promise<void> {
 
   // 2. Vendor & VRAM-tier upscaler + frame gen + latency + lossless hygiene
   const upscalerMode = gb >= 15 ? 'quality' : gb >= 10 ? 'balanced' : 'performance'
-  const summaryParts: string[] = ['Async Compute (5)']
+  const summaryParts: string[] = [useAsync5 ? 'Async Compute (5)' : 'Async Compute (Auto)']
 
   if (nvidia) {
     saveTitleSetting('upscaler', 'dlss')
@@ -240,7 +243,7 @@ export function renderSimpleSettings(): string {
           <div class="simple-field">
             <div class="simple-inline-label">${tx('Upscaling & Sharpness')}</div>
             <div class="simple-pills cols-4">
-              ${pill('upscaler_mode', 'native', t('Native'), upMode === 'native')}
+              ${pill('upscaler_mode', 'native', t('Native 1:1'), upMode === 'native')}
               ${pill('upscaler_mode', 'quality', t('Quality'), upMode === 'quality' || upMode === 'ultra quality')}
               ${pill('upscaler_mode', 'balanced', t('Balanced'), upMode === 'balanced')}
               ${pill('upscaler_mode', 'performance', t('Max FPS'), upMode === 'performance' || upMode === 'ultra performance')}

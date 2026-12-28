@@ -2629,6 +2629,7 @@ export default {
   "Normal stays rock-solid; Native draws directly on PC D3D12.": "Обычный — максимальная стабильность; Native — прямой ПК-рендер D3D12.",
   "Normal (Stable)": "Обычный (Стабильный)",
   "Native (PC)": "Native (ПК-рендер)",
+  "Native 1:1": "Родное",
   "Upscaling & Sharpness": "Апскейл и чёткость",
   "Smoothly multiplies frame rate without lowering graphics.": "Плавно умножает ФПС без ухудшения картинки.",
   "Screen & FPS cap": "Экран и лимит ФПС",

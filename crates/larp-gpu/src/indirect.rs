@@ -587,7 +587,7 @@ const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
 pub(crate) fn adaptive_split_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").is_ok_and(|s| s.trim() == "1"))
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_INDIRECT_ADAPTIVE_SPLIT"))
 }
 
 /// Only one-dimensional lists with a known entry layout. A texture by

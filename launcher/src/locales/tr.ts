@@ -2396,6 +2396,7 @@ export default {
   "Normal stays rock-solid; Native draws directly on PC D3D12.": "Normal en kararlı seçenektir; Native doğrudan PC D3D12 üzerinde çizer.",
   "Normal (Stable)": "Normal (Kararlı)",
   "Native (PC)": "Native (PC)",
+  "Native 1:1": "Doğal",
   "Upscaling & Sharpness": "Ölçekleme ve keskinlik",
   "Smoothly multiplies frame rate without lowering graphics.": "Grafikleri düşürmeden kare hızını akıcı biçimde artırır.",
   "Screen & FPS cap": "Ekran ve FPS sınırı",

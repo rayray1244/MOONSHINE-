@@ -2621,6 +2621,7 @@ export default {
   "Normal stays rock-solid; Native draws directly on PC D3D12.": "Normal 最穩定；Native 直接以 PC D3D12 算繪。",
   "Normal (Stable)": "Normal（穩定）",
   "Native (PC)": "Native（PC 原生）",
+  "Native 1:1": "原生",
   "Upscaling & Sharpness": "超取樣與清晰度",
   "Smoothly multiplies frame rate without lowering graphics.": "在不降低畫質的前提下流暢倍增影格率。",
   "Screen & FPS cap": "螢幕與影格率上限",

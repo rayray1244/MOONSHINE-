@@ -25,41 +25,40 @@
 
 - **100% Lossless Performance Architecture**
   - Full **`Fat-LTO + codegen-units=1 + x86-64-v3`** (AVX2, FMA, BMI1, BMI2, POPCNT) builds across the core runtime, launcher, RP server, and Native Renderer.
-  - Persistent 3-thread **`DetilePool`** for large texture streaming (eliminates Windows Loader Lock micro-stutters).
-  - RAM-aware **`mimalloc`** tuning (`1500 ms` purge delay on `> 16 GB` RAM systems to prevent periodic page re-fault spikes).
+  - Persistent 3-thread **`DetilePool`** for large texture streaming (eliminates Windows Loader Lock micro-stutters) + low-jitter `mimalloc` (`200 ms` purge delay, preventing 1.5s `VirtualFree`/TLB-shootdown bursts during fast driving).
   - High-resolution **`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`** frame pacing (`250 µs` spin tail instead of coarse OS sleeps).
-  - **VRAM & GPU stability:** `BIND_SPARE_FLOOR = 16 MiB` buffer-thrash protection, 10-phase staggered `sweep()`, AMD Anti-Lag 2 `MARKING` mutex decoupling, Resizable BAR support, and AMD 20 GB VRAM leak / startup stability fixes.
-  - **Lossless DXIL Shader Optimizer** (validated by `dxil.dll` with **0 errors across all 188,835 shaders**): dataflow gen/kill GPU barrier narrowing + merge, 128-bit memory load widening (`IMad`/`UMad` + CBuffer lane 0), provably-finite fast `fdiv`/RCP outside strict FP cones, pure-ALU branch flattening, and non-adjacent RGB/RGBA `Select` wave-skip gating.
+  - **D3D12 Runtime & VRAM efficiency:** `RT Prebuild Memo`, `Indirect Adaptive Split`, and `Upload Tails` enabled by default; `HIGH` residency priority preserved for writable render targets on 12 GB+ GPUs; `BIND_SPARE_FLOOR = 16 MiB` buffer-thrash protection; 10-phase staggered `sweep()`; AMD Anti-Lag 2 `MARKING` mutex decoupling; and Resizable BAR support.
+  - **Lossless DXIL Shader Optimizer (Normal + Native)** — validated by `dxil.dll` with **0 errors across all 25,758 GTA VI programs** (and 5-profile deterministic manifest for instant shader-cache reuse across updates): precision FP bounds (`depth=6`), precision memory domains (RayQuery / material / buffer split), dataflow gen/kill GPU barrier narrowing, guarded-loop LICM + write-free load hoisting, `CrossBlockAndRemat` register-pressure relief for Compute & Mesh shaders, 128-bit load widening, and wave-skip `Select` gating.
 - **Built-in Native PC Renderer (`native/`)**
-  - Direct PC D3D12 rendering path (RTX 30/40/50, RX 9000, Windows 10 22H2 / Windows 11) with DLSS, Ray Reconstruction, FSR, XeSS, and HDR — compiled with `Fat-LTO + CGU=1 + x86-64-v3` and MOONSHINE runtime optimizations.
-  - Switchable directly inside the launcher: **Settings → Graphics → Experimental → Renderer (`Normal` / `Native`)**.
+  - Direct PC D3D12 rendering path (RTX 30/40/50, RX 9000, Windows 10 22H2 / Windows 11) with DLSS, Ray Reconstruction, FSR, XeSS, and HDR — compiled with `Fat-LTO + CGU=1 + x86-64-v3`, Phase 5 DXIL shader optimizations, lockless `CreateHeap`, `RwLock + FastMap` pipeline/RT lookups, and targeted RT/copy barriers.
+  - Switchable in 1 click directly inside Simple Settings (**Render engine → `Normal (Stable)` / `Native (PC)`**).
 - **MOONSHINE RP — Private RP Servers & Modding Studio**
   - Dedicated **`moonshine-server.exe`**: 20 Hz `MSRP` UDP sync + built-in HTTP resource host with automatic SHA-256 verification and live admin console (`reload`, `time`, `weather`, `traffic`, `crowd`, `say`, `announce`, `kick`, `players`).
-  - **1-Click RP Server & Modding Studio** inside the **RP Servers** launcher tab + localhost IPC bridge (`127.0.0.1:27777`) for client `.dll` / `.asi` / Luau scripts.
+  - **1-Click RP Server & Modding Studio** tucked cleanly under the globe icon in the top bar + localhost IPC bridge (`127.0.0.1:27777`) for client `.dll` / `.asi` / Luau scripts.
   - Completely dormant in single-player (strict `127.0.0.1` loopback isolation).
-- **Portable & Self-Contained**
-  - `moonshine-portable.txt` keeps saves, shader caches, and settings cleanly isolated inside the installation folder.
-  - **Leonida Midnight Crescent Bay** launcher redesign with 6 themes and built-in telemetry collector (`Collect-Perf-Report.bat`).
+- **Minimal Launcher, Auto-Updater & Portable Design**
+  - Clean 3-tab navigation (**Play · Settings · Saves**) with **Simple Mode** on one screen, **1-Click Auto-Optimize PC** (VRAM-aware Async Compute & upscaling), and strictly **2 themes** (**Dark** / **Light**).
+  - Built-in **GitHub Releases Auto-Updater** with HTTPS allowlist and SHA-256 verification against `SHA256SUMS.txt` (preserves saves, configs, caches, and mods).
+  - `moonshine-portable.txt` keeps everything isolated inside the installation folder, plus `Collect-Perf-Report.bat` for privacy-redacted FPS/VRAM telemetry.
 
 ### Verified Benchmarks (Identical Settings, 100% Lossless)
 
-> **VIrage 0.7.3 Reference (All 6 Zones):** RTX 5070 + Ryzen 7 9800X3D · 4K `3840×2160` · Series X · DLSS Performance · Hardware RT + Ray Reconstruction + Full Reflections · **Frame Generation OFF**.
+> **VIrage 0.7.3 (RTX 5070 12 GB + Ryzen 7 9800X3D):** 4K `3840×2160` · Series X · DLSS Performance · Hardware RT + Ray Reconstruction + Full Reflections · **Frame Generation OFF**, **VSync OFF**.
 
-| Metric (All 6 Zones) | Unoptimized Baseline | **MOONSHINE** | Improvement |
+| Benchmark & Metric | Unoptimized Baseline | **MOONSHINE v0.9** | Improvement |
 |---|---:|---:|---:|
-| **1% Low FPS** | 19.31 FPS | **20.55 FPS** | **+6.4%** *(Port Gellhorn **+57.7%**)* |
-| **0.1% Low FPS** | 11.36 FPS | **16.23 FPS** | **+42.9%** |
-| **Worst Frame (`Max ms`)** | 466.0 ms | **74.2 ms** | **-84.1% (6.3× smoother)** |
-| **Hitches ≥ 50 ms / min** | 6.8 / min | **5.1 / min** | **-25.0%** |
-| **Hitches ≥ 100 ms / min** | 0.13 / min | **0.00 / min** | **-100% (zero)** |
-| **Cold Startup + 6-Zone Runtime** | 12m 56s | **9m 36s** | **-3m 20s faster boot** |
+| **Vice City Downtown — 1% Low FPS** | 22.18 FPS | **29.16 FPS** | **+31.5%** |
+| **Vice City Downtown — 0.1% Low FPS** | 17.41 FPS | **21.53 FPS** | **+23.7%** |
+| **Vice City Downtown — p99 / Max ms** | 39.21 / 59.7 ms | **31.86 / 48.1 ms** | **-18.7% p99 · 0 hitches ≥50 ms** |
+| **Fast Drive Streaming — Mean / 0.1% Low** | 34.00 / 19.03 FPS | **34.03 / 19.12 FPS** | **Max 54.7 vs 56.1 ms (-91% hitches vs v0.8)** |
+| **6-Zone Reference — 0.1% Low / Max ms** | 11.36 FPS / 466.0 ms | **16.23 FPS / 74.2 ms** | **+42.9% · 6.3× lower worst spike** |
 
 ### Quick Start (Portable)
 
 1. **NVIDIA RTX 20/30/40/50:** Run `Apply-NVIDIA-Profile-Admin.bat` once as Administrator.
 2. Launch `moonshine-launcher.exe` and select your GTA VI folder (`game_scarlett_master.exe`).
-3. **Recommended for maximum FPS in Normal mode:** Open **Settings → Advanced → Performance → Rendering threads = `5`** (enables true Async Compute).
-4. Click **Prepare Shaders** → **Play** (or switch to **Native Renderer** under **Settings → Graphics → Experimental**).
+3. Click **Auto-Optimize PC** once — automatically configures console profile, VRAM-optimal Async Compute threads, upscaling, ultrawide, and clean shadows with 0% visual downgrade.
+4. Click **Play** (or switch between **Normal** and **Native PC** renderer anytime in Simple Settings).
 5. Run `Collect-Perf-Report.bat` anytime to generate a privacy-redacted FPS/VRAM telemetry archive (works even while the game is running).
 
 ### Building from Source
@@ -96,41 +95,40 @@ cargo build --release --locked --target x86_64-pc-windows-msvc `
 
 - **Оптимизации без потери графики (Normal + Native)**
   - Сборка **`Fat-LTO + codegen-units=1 + x86-64-v3`** (AVX2, FMA, BMI1, BMI2, POPCNT) для ядра, лаунчера, RP-сервера и Native Renderer.
-  - Постоянный 3-поточный пул **`DetilePool`** для стриминга текстур (убирает микрофризы Windows Loader Lock).
-  - Умная настройка **`mimalloc`** (`1500 мс` задержка возврата страниц на ПК с `> 16 ГБ` ОЗУ — без периодических просадок на page-fault).
+  - Постоянный 3-поточный пул **`DetilePool`** для стриминга текстур (убирает микрофризы Windows Loader Lock) + быстрый **`mimalloc`** (`200 мс` — без 1.5-секундных залпов `VirtualFree`/TLB-shootdown при быстрой езде).
   - Высокоточный таймер кадров **`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`** (`250 мкс` spin-tail вместо грубого системного сна).
-  - **Стабильность VRAM и GPU:** защита `BIND_SPARE_FLOOR = 16 MiB` от лишних пересозданий буферов, разнесение `sweep()` на 10 фаз без 1 Гц пиков, развязка `MARKING` в AMD Anti-Lag 2, поддержка Resizable BAR и исправления утечек VRAM на AMD.
-  - **Lossless-ускоритель DXIL-шейдеров** (проверен `dxil.dll`: **0 ошибок на всех 188 835 шейдерах**): dataflow-сужение глобальных L1/L2 барьеров GPU, 128-битная склейка чтений памяти (`IMad`/`UMad` + CBuffer lane 0), быстрый `fdiv`/RCP вне strict FP конусов, схлопывание мелких pure-ALU ветвлений и группировка RGB/RGBA `Select` для пропуска тяжёлых текстур волной.
+  - **D3D12 Runtime и VRAM:** включены по умолчанию проверенные ускорители (`RT Prebuild Memo`, `Indirect Adaptive Split`, `Upload Tails`), сохранён `HIGH`-приоритет рендер-таргетов на 12+ ГБ картах, защита `BIND_SPARE_FLOOR = 16 MiB`, разнесение `sweep()` на 10 фаз, развязка `MARKING` в AMD Anti-Lag 2 и Resizable BAR.
+  - **Lossless-ускоритель DXIL-шейдеров (Обычный + Native)** — проверен `dxil.dll`: **0 ошибок на всех 25 758 шейдерах GTA VI** + встроенный 5-профильный манифест (мгновенное переиспользование кэша при обновлениях): точные FP-границы (`depth=6`), разделение доменов памяти (RayQuery / материалы / буферы), dataflow-сужение UAV-барьеров, вынос чтений из циклов (LICM), `CrossBlockAndRemat` для Compute/Mesh, 128-битная склейка чтений и wave-skip `Select`.
 - **Встроенный Native PC Renderer (`native/`)**
-  - Прямой D3D12-рендер для ПК (RTX 30/40/50, RX 9000, Windows 10 22H2 / Windows 11) с поддержкой DLSS, Ray Reconstruction, FSR, XeSS и HDR — собран с `Fat-LTO + CGU=1 + x86-64-v3` и рантайм-оптимизациями MOONSHINE.
-  - Переключается прямо в лаунчере: **Настройки → Графика → Экспериментальные → Рендерер (`Normal` / `Native`)**.
+  - Прямой D3D12-рендер для ПК (RTX 30/40/50, RX 9000, Windows 10 22H2 / Windows 11) с поддержкой DLSS, Ray Reconstruction, FSR, XeSS и HDR — собран с `Fat-LTO + CGU=1 + x86-64-v3`, DXIL-оптимизациями Фазы 5, неблокирующим `CreateHeap`, `RwLock + FastMap` в Rays/Pipelines и точечными RT/copy барьерами.
+  - Переключается в 1 клик прямо в Простых настройках (**Движок рендера → `Обычный (Стабильный)` / `Native (ПК-рендер)`**).
 - **MOONSHINE RP — Приватные RP-серверы и моддинг в стиле FiveM**
   - Выделенный сервер **`moonshine-server.exe`**: 20 Гц UDP-протокол `MSRP` + встроенный HTTP-раздатчик модов с автопроверкой SHA-256 и живой консолью (`reload`, `time`, `weather`, `traffic`, `crowd`, `say`, `announce`, `kick`, `players`).
-  - **1-Click RP Server & Modding Studio** во вкладке **«RP Серверы»** + локальный IPC-мост `127.0.0.1:27777` для `.dll` / `.asi` / Luau-модов.
+  - **1-Click RP Server & Modding Studio** аккуратно убрана под иконку глобуса в правом верхнем углу + локальный IPC-мост `127.0.0.1:27777` для `.dll` / `.asi` / Luau-модов.
   - В одиночной игре сетевой слой полностью неактивен (строгий loopback `127.0.0.1`).
-- **Портативность и дизайн**
-  - Файл `moonshine-portable.txt` полностью изолирует сохранения, конфиги и кэш шейдеров внутри папки сборки.
-  - Фирменный дизайн лаунчера **Leonida Midnight Crescent Bay** (6 тем) и встроенный сборщик телеметрии `Collect-Perf-Report.bat`.
+- **Минималистичный лаунчер, автообновление и портативность**
+  - Чистое верхнее меню из 3 пунктов (**Играть · Настройки · Сохранения**), **Простой режим** на одном экране, кнопка **«Авто-настройка под ПК»** (умный выбор потоков под 12 ГБ vs 16+ ГБ VRAM) и ровно **2 темы** (**Чёрная** / **Белая**).
+  - Встроенное **автообновление с GitHub Releases** с проверкой контрольной суммы `SHA256SUMS.txt` (сохраняет сейвы, конфиги, кэш и моды).
+  - Файл `moonshine-portable.txt` полностью изолирует папку сборки + встроенный сборщик телеметрии `Collect-Perf-Report.bat`.
 
 ### Проверенные замеры (идентичные настройки, 100% lossless)
 
-> **VIrage 0.7.3 Reference (все 6 зон):** RTX 5070 + Ryzen 7 9800X3D · 4K `3840×2160` · Series X · DLSS Performance · Hardware RT + Ray Reconstruction + Full Reflections · **Frame Generation ВЫКЛ**.
+> **VIrage 0.7.3 (RTX 5070 12 ГБ + Ryzen 7 9800X3D):** 4K `3840×2160` · Series X · DLSS Performance · Hardware RT + Ray Reconstruction + Full Reflections · **Frame Generation ВЫКЛ**, **VSync ВЫКЛ**.
 
-| Метрика (все 6 зон) | Без оптимизаций | **MOONSHINE** | Прирост |
+| Тест и метрика | Без оптимизаций | **MOONSHINE v0.9** | Прирост |
 |---|---:|---:|---:|
-| **1% Low FPS** | 19.31 FPS | **20.55 FPS** | **+6.4%** *(Port Gellhorn **+57.7%**)* |
-| **0.1% Low FPS** | 11.36 FPS | **16.23 FPS** | **+42.9%** |
-| **Худший кадр (`Max ms`)** | 466.0 мс | **74.2 мс** | **-84.1% (в 6.3× ровнее)** |
-| **Фризы ≥ 50 мс / мин** | 6.8 / мин | **5.1 / мин** | **-25.0%** |
-| **Фризы ≥ 100 мс / мин** | 0.13 / мин | **0.00 / мин** | **-100% (ноль!)** |
-| **Старт + прогон 6 зон** | 12м 56с | **9м 36с** | **-3м 20с быстрее запуск** |
+| **Vice City Downtown — 1% Low FPS** | 22.18 FPS | **29.16 FPS** | **+31.5%** |
+| **Vice City Downtown — 0.1% Low FPS** | 17.41 FPS | **21.53 FPS** | **+23.7%** |
+| **Vice City Downtown — p99 / Макс. кадр** | 39.21 / 59.7 мс | **31.86 / 48.1 мс** | **-18.7% p99 · 0 фризов ≥50 мс** |
+| **Fast Drive (езда) — Средний / 0.1% Low** | 34.00 / 19.03 FPS | **34.03 / 19.12 FPS** | **Макс 54.7 vs 56.1 мс (-91% спайков к v0.8)** |
+| **Все 6 зон — 0.1% Low / Макс. кадр** | 11.36 FPS / 466.0 мс | **16.23 FPS / 74.2 мс** | **+42.9% · худший спайк в 6.3× ниже** |
 
 ### Быстрый старт (Portable)
 
 1. На видеокартах **NVIDIA (RTX 20/30/40/50)** один раз запустите от имени администратора `Apply-NVIDIA-Profile-Admin.bat`.
 2. Откройте `moonshine-launcher.exe` и укажите папку с GTA VI (`game_scarlett_master.exe`).
-3. **Для максимума ФПС в обычном режиме:** **Настройки → Дополнительно → Производительность → «Потоки рендеринга» = `5`** (включает настоящий Async Compute).
-4. Нажмите **«Подготовить шейдеры»** → **«Играть»** (или переключитесь на **Native Renderer** в настройках графики).
+3. Нажмите **«Авто-настройка под ПК»** — сама подберёт профиль консоли, потоки Async Compute под ваш объём VRAM, апскейл, 21:9 и чистые тени без потери графики.
+4. Нажмите **«Играть»** (переключаться между **Обычным** и **Native ПК-рендером** можно в 1 клик в Настройках).
 5. Для снятия чистой телеметрии запустите `Collect-Perf-Report.bat` — соберёт ZIP с FPS/VRAM без личных данных (работает даже при запущенной игре).
 
 ---

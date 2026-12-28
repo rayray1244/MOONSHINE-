@@ -267,6 +267,7 @@ pub(crate) struct Usage {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     BufferRead(usize, u32, Vec<V>),
+    MaterialRead(usize, u32, Vec<V>),
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -1039,10 +1040,98 @@ impl Module {
                         | "emitIndices"
                         | "setMeshOutputCounts"
                         | "discard"
-                )
+                        | "allocateRayQuery"
+                ) && !name.starts_with("rayQuery_")
             }
             _ => true,
         }
+    }
+
+    /// Whether write `i` can change what an explicit-LOD SRV texture or typed
+    /// buffer read ([`Self::material_read`]) observes.
+    fn may_change_material_reads(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                let name = name.split('.').next().unwrap_or(name);
+                !matches!(
+                    name,
+                    "rawBufferStore"
+                        | "storeOutput"
+                        | "storeVertexOutput"
+                        | "storePrimitiveOutput"
+                        | "emitIndices"
+                        | "setMeshOutputCounts"
+                        | "discard"
+                        | "allocateRayQuery"
+                ) && !name.starts_with("rayQuery_")
+            }
+            _ => true,
+        }
+    }
+
+    fn is_speculatable_pure_call(&self, name: &str, args: &[V]) -> bool {
+        let opcode = match args.first() {
+            Some(&V::Const(c)) => match self.consts.get(c as usize) {
+                Some((_, Const::Int(op))) => Some(*op),
+                _ => None,
+            },
+            _ => None,
+        };
+        match name.split('.').next().unwrap_or(name) {
+            "unary" => matches!(opcode, Some(6..=30)),
+            "binary" => matches!(opcode, Some(35..=40)),
+            "unaryBits" | "tertiary" | "quaternary" | "isSpecialFloat" | "legacyF16ToF32"
+            | "legacyF32ToF16" | "bitcastI16toF16" | "bitcastF16toI16" | "makeDouble"
+            | "splitDouble" | "dot2AddHalf" | "dot2" | "dot3" | "dot4" => true,
+            _ => false,
+        }
+    }
+
+    fn reads_own_lane(&self, f: u32, args: &[V]) -> bool {
+        let Some(name) = self.funcs[f as usize].name.strip_prefix("dx.op.") else {
+            return false;
+        };
+        if self.is_speculatable_pure_call(name, args) {
+            return true;
+        }
+        let base = name.split('.').next().unwrap_or(name);
+        matches!(
+            base,
+            "bufferLoad"
+                | "bufferStore"
+                | "rawBufferLoad"
+                | "rawBufferStore"
+                | "textureLoad"
+                | "textureStore"
+                | "textureGather"
+                | "textureGatherCmp"
+                | "sampleLevel"
+                | "sampleGrad"
+                | "sampleCmpLevelZero"
+                | "sampleCmpLevel"
+                | "getDimensions"
+                | "cbufferLoadLegacy"
+                | "createHandle"
+                | "createHandleFromHeap"
+                | "createHandleFromBinding"
+                | "annotateHandle"
+                | "atomicBinOp"
+                | "atomicCompareExchange"
+                | "waveReadLaneFirst"
+                | "waveActiveOp"
+                | "waveActiveBit"
+                | "waveActiveAllEqual"
+                | "waveActiveBallot"
+                | "waveAllTrue"
+                | "waveAnyTrue"
+                | "waveAllOp"
+                | "wavePrefixOp"
+                | "allocateRayQuery"
+                | "barrier"
+        ) || base.starts_with("rayQuery_")
     }
 
     fn is_counted_scalar(&self, id: u32) -> bool {
@@ -1408,8 +1497,26 @@ impl Module {
         if initial_peak < SINK_THRESHOLD {
             return;
         }
+        let saved_for_rollback = (!self.pixel_stage).then(|| (self.insts.clone(), self.blocks.clone()));
         let loop_depth = self.loop_depths(&tree);
         let effects = self.effects();
+
+        // Values consumed by cross-lane ops must never be sunk or rematerialized
+        // into a more-divergent block where inactive lanes could be read.
+        let mut cross_lane_used = vec![false; self.insts.len()];
+        for &b in &tree.order {
+            for &id in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && !self.reads_own_lane(*f, args)
+                {
+                    for &v in args {
+                        if let V::Inst(u) = v {
+                            cross_lane_used[u as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
 
         // Phase 1: Cross-block zero-cost code sinking (up to 4 passes for chains).
         for _ in 0..4 {
@@ -1452,6 +1559,7 @@ impl Module {
                     if dst == usize::MAX
                         || dst == b
                         || !Self::dominates(&tree.idom, b, dst)
+                        || cross_lane_used.get(id as usize).copied().unwrap_or(false)
                         || !self.is_sinkable_pure(&effects, id)
                     {
                         continue;
@@ -1558,7 +1666,10 @@ impl Module {
             let mut per_blk_repl: FxHashMap<(usize, u32), V> = FxHashMap::default();
             for &b in &tree.order {
                 for &id in &self.blocks[b].body {
-                    if used_in_phi[id as usize] || !self.is_remat_cheap(&effects, id) {
+                    if used_in_phi[id as usize]
+                        || cross_lane_used.get(id as usize).copied().unwrap_or(false)
+                        || !self.is_remat_cheap(&effects, id)
+                    {
                         continue;
                     }
                     let uci = cross_idx[id as usize];
@@ -1656,6 +1767,13 @@ impl Module {
 
         // Phase 3: Zero-cost intra-block sink-to-first-use across large blocks.
         if mode != SinkRematMode::CrossBlockRematAndIntraBlock {
+            if let Some((saved_insts, saved_blocks)) = saved_for_rollback {
+                let (_, _, _, _, _, after_peak) = self.compute_liveness_info(&tree);
+                if after_peak > initial_peak {
+                    self.insts = saved_insts;
+                    self.blocks = saved_blocks;
+                }
+            }
             return;
         }
         let (cross_idx, words, _, live_out, _, _) = self.compute_liveness_info(&tree);
@@ -1885,7 +2003,10 @@ impl Module {
             }
             other => other,
         };
-        if profile == OptProfile::Auto && resolved == OptProfile::Balanced && self.gfx_reg() {
+        if profile == OptProfile::Auto
+            && resolved == OptProfile::Balanced
+            && self.gfx_reg.unwrap_or_else(gfx_reg_opt)
+        {
             return OptConfig {
                 sink_remat: SinkRematMode::CrossBlockAndRemat,
                 ..self.opt_config_of(resolved)
@@ -2462,8 +2583,23 @@ impl Module {
             let Op::Call(f, _) = self.insts[inst_idx as usize].op else {
                 return false;
             };
-            effects[f as usize] == Effect::Writes
-                && self.funcs[f as usize].name != "dx.op.barrier"
+            if effects[f as usize] != Effect::Writes {
+                return false;
+            }
+            let name = self.funcs[f as usize].name.as_str();
+            let short = name.strip_prefix("dx.op.").unwrap_or(name);
+            let base = short.split('.').next().unwrap_or(short);
+            !matches!(
+                base,
+                "barrier"
+                    | "storeOutput"
+                    | "storeVertexOutput"
+                    | "storePrimitiveOutput"
+                    | "emitIndices"
+                    | "setMeshOutputCounts"
+                    | "discard"
+                    | "allocateRayQuery"
+            ) && !base.starts_with("rayQuery_")
         };
 
         let mut has_any_uav_barrier = false;
@@ -2514,7 +2650,7 @@ impl Module {
                 if let Some(mode) = self.barrier_mode(inst_idx) {
                     if !dirty && (mode & 6) != 0 {
                         let narrowed = mode & !6;
-                        if narrowed != 0 {
+                        if (narrowed & 14) != 0 {
                             to_narrow.push((inst_idx, narrowed));
                         }
                     } else if dirty && (mode & 3) == 3 {
@@ -6286,7 +6422,35 @@ impl Module {
                     .body
                     .iter()
                     .rev()
-                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .find(|&&i| {
+                        self.class(effects, i) == Effect::Writes && self.may_change_buffers(i)
+                    })
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    fn material_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<_> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| {
+                        self.class(effects, i) == Effect::Writes
+                            && self.may_change_material_reads(i)
+                    })
                     .map_or(entry[b], |&i| n + i as usize),
             );
         }
@@ -6297,6 +6461,11 @@ impl Module {
         let (f, args, _) = self.raw_srv_load(i)?;
         // Handle, offset, mask and alignment must all match the dominating load.
         Some(Key::BufferRead(region, f, args.to_vec()))
+    }
+
+    fn material_read_key(&self, i: u32, region: usize) -> Option<Key> {
+        let (f, args) = self.material_read(i)?;
+        Some(Key::MaterialRead(region, f, args.to_vec()))
     }
 
     fn op_of(&self, v: V) -> Option<&Op> {
@@ -7005,9 +7174,13 @@ impl Module {
                             width = 0;
                         }
                     }
-                } else if direct || self.class(&effects, i) == Effect::Writes {
-                    // Even an SRV may alias a writable view. Stop at writes
-                    // and barriers without needing an alias analysis.
+                } else if direct
+                    || (self.class(&effects, i) == Effect::Writes
+                        && (!matches!(self.insts[i as usize].op, Op::Call(..))
+                            || self.may_change_buffers(i)))
+                {
+                    // Even an SRV may alias a writable view. Stop at buffer writes,
+                    // stores/atomics, and barriers without needing an alias analysis.
                     self.widen_raw_reads(&mut pending, &mut lanes);
                     width = 0;
                 }
@@ -7099,6 +7272,8 @@ impl Module {
         let fixed = (passes & FIXED != 0).then_some(immutable_reads);
         let regions = (passes & DOM_LOADS != 0 && cfg.dom_loads)
             .then(|| self.memory_regions(&tree, &effects));
+        let mat_regions = (passes & DOM_LOADS != 0 && cfg.dom_loads)
+            .then(|| self.material_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         let mut changed = false;
@@ -7201,6 +7376,7 @@ impl Module {
                 _ => v,
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
+            let mut mat_region = mat_regions.as_ref().map_or(0, |r| r[b]);
             local_known.clear();
             read.clear();
             // Two joins of the same values from the same blocks are one.
@@ -7344,7 +7520,9 @@ impl Module {
                     }
                 } else if regions.is_some()
                     && class == Effect::Reads
-                    && let Some(key) = self.raw_srv_key(i, region)
+                    && let Some(key) = self
+                        .raw_srv_key(i, region)
+                        .or_else(|| self.material_read_key(i, mat_region))
                 {
                     if let Some(&first) = known_dom_loads.get(&key) {
                         repl[i as usize] = Some(first);
@@ -7376,7 +7554,12 @@ impl Module {
                     }
                 }
                 if class == Effect::Writes {
-                    region = self.blocks.len() + i as usize;
+                    if self.may_change_buffers(i) {
+                        region = self.blocks.len() + i as usize;
+                    }
+                    if self.may_change_material_reads(i) {
+                        mat_region = self.blocks.len() + i as usize;
+                    }
                     read.clear();
                 }
                 kept.push(i);
@@ -8757,7 +8940,9 @@ impl Module {
             }
             seen.clear();
             for (dist, &id) in self.blocks[parent].body.iter().rev().take(32).enumerate() {
-                if self.class(&effects, id) == Effect::Writes {
+                if self.class(&effects, id) == Effect::Writes
+                    && self.may_change_material_reads(id)
+                {
                     break;
                 }
                 if let Some((f, args)) = self.material_read(id) {
@@ -8768,7 +8953,9 @@ impl Module {
                 continue;
             }
             for (pos, &id) in self.blocks[b].body.iter().take(32).enumerate() {
-                if self.class(&effects, id) == Effect::Writes {
+                if self.class(&effects, id) == Effect::Writes
+                    && self.may_change_material_reads(id)
+                {
                     break;
                 }
                 if let Some((f, args)) = self.material_read(id)
@@ -8794,7 +8981,7 @@ impl Module {
         for block in &self.blocks {
             lanes.clear();
             for (pos, &id) in block.body.iter().enumerate() {
-                if self.class(&effects, id) == Effect::Writes {
+                if self.class(&effects, id) == Effect::Writes && self.may_change_buffers(id) {
                     lanes.clear();
                     continue;
                 }
@@ -11036,42 +11223,48 @@ impl Module {
             return false;
         }
         let high_pressure = mode == LicmMode::CappedHeader12;
-        let tree = self.dominator_tree();
         let effects = self.effects();
-        let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-        for &h in &tree.order {
-            for &p in &tree.preds[h] {
-                if Self::dominates(&tree.idom, h, p) {
-                    headers.entry(h).or_default().push(p);
+        let mut any_changed = false;
+        // Recompute dominator tree if lazy guarded-loop preheader splitting added a block.
+        for _outer in 0..8 {
+            let n = self.blocks.len();
+            let tree = self.dominator_tree();
+            let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+            for &h in &tree.order {
+                for &p in &tree.preds[h] {
+                    if Self::dominates(&tree.idom, h, p) {
+                        headers.entry(h).or_default().push(p);
+                    }
                 }
             }
-        }
-        if headers.is_empty() {
-            return false;
-        }
-        let mut def_block = vec![usize::MAX; self.insts.len()];
-        for (b, blk) in self.blocks.iter().enumerate() {
-            for &p in &blk.phis {
-                def_block[p as usize] = b;
+            if headers.is_empty() {
+                break;
             }
-            for &id in &blk.body {
-                def_block[id as usize] = b;
+            let mut def_block = vec![usize::MAX; self.insts.len()];
+            for (b, blk) in self.blocks.iter().enumerate() {
+                for &p in &blk.phis {
+                    def_block[p as usize] = b;
+                }
+                for &id in &blk.body {
+                    def_block[id as usize] = b;
+                }
             }
-        }
-        let mut any_changed = false;
-        // Innermost headers appear latest in reverse postorder; outer loops may
-        // still inherit newly hoisted instructions, so iterate while progress holds.
-        loop {
             let mut round_changed = false;
+            let mut split_block = false;
             for &h in tree.order.iter().rev() {
                 let Some(tails) = headers.get(&h) else {
                     continue;
                 };
                 let preheader = tree.idom[h];
-                if preheader == h
-                    || preheader >= n
-                    || !matches!(self.blocks[preheader].term, Some(Term::Br(t)) if t == h)
-                {
+                if preheader == h || preheader >= n {
+                    continue;
+                }
+                let direct_br = matches!(self.blocks[preheader].term, Some(Term::Br(t)) if t == h);
+                let guarded_br = matches!(
+                    self.blocks[preheader].term,
+                    Some(Term::CondBr(_, t, f)) if t != f && (t == h || f == h)
+                );
+                if !direct_br && !guarded_br {
                     continue;
                 }
                 let mut in_loop = vec![false; n];
@@ -11100,17 +11293,41 @@ impl Module {
                     .copied()
                     .filter(|&b| in_loop[b])
                     .collect();
+                let mut loop_changes_buffers = false;
+                let mut loop_changes_material = false;
+                if !high_pressure {
+                    for &b in &loop_blocks {
+                        for &id in &self.blocks[b].body {
+                            if self.class(&effects, id) == Effect::Writes {
+                                if self.may_change_buffers(id) {
+                                    loop_changes_buffers = true;
+                                }
+                                if self.may_change_material_reads(id) {
+                                    loop_changes_material = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut hoisted = Vec::new();
+                let mut hoisted_loads = 0usize;
                 const MAX_HIGH_PRESSURE_HOIST: usize = 12;
+                const MAX_LOOP_LOAD_HOIST: usize = 6;
                 for &b in &loop_blocks {
                     let in_header = b == h;
+                    let mut header_seen_write = false;
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
+                        let class = self.class(&effects, id);
+                        if in_header && class == Effect::Writes {
+                            header_seen_write = true;
+                        }
+                        let mut is_load_hoist = false;
                         let allow = if high_pressure {
                             if !in_header || hoisted.len() >= MAX_HIGH_PRESSURE_HOIST {
                                 false
-                            } else if self.class(&effects, id) != Effect::Pure {
+                            } else if class != Effect::Pure {
                                 false
                             } else {
                                 match &self.insts[id as usize].op {
@@ -11124,8 +11341,19 @@ impl Module {
                                     _ => false,
                                 }
                             }
+                        } else if self.is_hoistable_pure(&effects, id, in_header) {
+                            true
+                        } else if in_header
+                            && !header_seen_write
+                            && class == Effect::Reads
+                            && hoisted_loads < MAX_LOOP_LOAD_HOIST
+                            && ((!loop_changes_buffers && self.raw_srv_load(id).is_some())
+                                || (!loop_changes_material && self.material_read(id).is_some()))
+                        {
+                            is_load_hoist = true;
+                            true
                         } else {
-                            self.is_hoistable_pure(&effects, id, in_header)
+                            false
                         };
                         if allow
                             && self.operands_outside_loop(
@@ -11136,6 +11364,9 @@ impl Module {
                         {
                             def_block[id as usize] = preheader;
                             hoisted.push(id);
+                            if is_load_hoist {
+                                hoisted_loads += 1;
+                            }
                             round_changed = true;
                             any_changed = true;
                         } else {
@@ -11145,10 +11376,36 @@ impl Module {
                     self.blocks[b].body = keep;
                 }
                 if !hoisted.is_empty() {
-                    self.blocks[preheader].body.extend(hoisted);
+                    if direct_br {
+                        self.blocks[preheader].body.extend(hoisted);
+                    } else if let Some(Term::CondBr(c, t, f)) = self.blocks[preheader].term {
+                        let new_ph = self.blocks.len();
+                        self.blocks.push(super::Block {
+                            phis: Vec::new(),
+                            body: hoisted,
+                            term: Some(Term::Br(h)),
+                        });
+                        let new_term = if t == h {
+                            Term::CondBr(c, new_ph, f)
+                        } else {
+                            Term::CondBr(c, t, new_ph)
+                        };
+                        self.blocks[preheader].term = Some(new_term);
+                        for &phi_id in &self.blocks[h].phis {
+                            if let Op::Phi(ref mut incoming) = self.insts[phi_id as usize].op {
+                                for (_, from) in incoming.iter_mut() {
+                                    if *from == preheader {
+                                        *from = new_ph;
+                                    }
+                                }
+                            }
+                        }
+                        split_block = true;
+                        break;
+                    }
                 }
             }
-            if !round_changed {
+            if !round_changed && !split_block {
                 break;
             }
         }

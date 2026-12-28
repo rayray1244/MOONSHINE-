@@ -169,11 +169,11 @@ fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> 
     budget.is_some_and(|b| b != 0) && !sharing()
 }
 
-/// Follow the same run-wide choice as the shared heap, including an
-/// explicit sharing override. A later budget dip cannot change the backing.
-/// Until the first valid sample, share_pool's false is only provisional.
+/// Keep writable render targets and depth buffers at HIGH priority on 12 GB+
+/// GPUs (e.g. RTX 5070), only skipping on truly tight (< 10 GiB) budgets where
+/// every committed target would crowd AliasPool/TitleHeap.
 pub(crate) fn committed_target(device: &ID3D12Device, texture: &ID3D12Resource) {
-    if prioritize_committed(crate::cardmem::figures().map(|f| f.budget), crate::cardmem::share_pool) {
+    if prioritize_committed(crate::cardmem::figures().map(|f| f.budget), crate::cardmem::tight_budget) {
         static FIRST: std::sync::Once = std::sync::Once::new();
         priority(device, texture, "Textures/writable", committed_class(), &FIRST);
     }

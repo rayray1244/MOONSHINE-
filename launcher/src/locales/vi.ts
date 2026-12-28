@@ -2567,6 +2567,7 @@ export default {
   "Normal stays rock-solid; Native draws directly on PC D3D12.": "Normal ổn định nhất; Native vẽ trực tiếp trên PC D3D12.",
   "Normal (Stable)": "Normal (Ổn định)",
   "Native (PC)": "Native (PC)",
+  "Native 1:1": "Gốc",
   "Upscaling & Sharpness": "Nâng phân giải & Độ nét",
   "Smoothly multiplies frame rate without lowering graphics.": "Tăng mượt FPS mà không hạ chất lượng đồ họa.",
   "Screen & FPS cap": "Màn hình & Giới hạn FPS",

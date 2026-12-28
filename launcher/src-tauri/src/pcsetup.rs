@@ -144,7 +144,13 @@ pub(crate) fn core_mismatch(selected: &Path) -> Option<CoreMismatch> {
         return None;
     }
     let launcher = std::env::current_exe().ok()?;
-    compare_cores(selected, &launcher.with_file_name("vodka-continued.exe"), env!("VODKA_BUILD_ID"))
+    let moonshine = launcher.with_file_name("moonshine.exe");
+    let sibling = if moonshine.is_file() {
+        moonshine
+    } else {
+        launcher.with_file_name("vodka-continued.exe")
+    };
+    compare_cores(selected, &sibling, env!("VODKA_BUILD_ID"))
 }
 
 fn compare_cores(selected: &Path, sibling: &Path, launcher_build: &'static str) -> Option<CoreMismatch> {
