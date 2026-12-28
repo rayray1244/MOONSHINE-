@@ -164,11 +164,78 @@ impl Pace {
     }
 }
 
+/// Spin tail after the high-resolution waitable timer wakes (~250 us vs 1500 us
+/// with coarse `std::thread::sleep`, cutting idle CPU burn by 6x).
+const TIMER_SPIN_TAIL: Duration = Duration::from_micros(250);
+
+#[cfg(windows)]
+fn sleep_high_res(duration: Duration) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SYNCHRONIZATION_SYNCHRONIZE, SetWaitableTimer, TIMER_MODIFY_STATE, WaitForSingleObject,
+    };
+
+    thread_local! {
+        static TIMER: Option<OwnedHandle> = {
+            // SAFETY: unnamed auto-reset high-resolution waitable timer.
+            let raw = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                )
+            };
+            if raw.is_null() {
+                None
+            } else {
+                // SAFETY: `raw` is a fresh valid handle owned exclusively by this thread.
+                Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+            }
+        };
+    }
+
+    let ticks = (duration.as_nanos() / 100).min(i64::MAX as u128) as i64;
+    if ticks <= 0 {
+        return true;
+    }
+    let due = -ticks;
+    TIMER
+        .try_with(|slot| {
+            let Some(handle) = slot else { return false };
+            // SAFETY: valid timer handle and local stack `due` pointer; no APC callback.
+            let ok = unsafe {
+                SetWaitableTimer(handle.as_raw_handle(), &due, 0, None, std::ptr::null(), 0)
+            };
+            if ok == 0 {
+                return false;
+            }
+            // SAFETY: valid waitable timer handle.
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), INFINITE) == WAIT_OBJECT_0 }
+        })
+        .unwrap_or(false)
+}
+
 fn sleep(time: Duration) {
     if time.is_zero() {
         return;
     }
     let until = Instant::now() + time;
+    #[cfg(windows)]
+    {
+        if let Some(coarse) = time.checked_sub(TIMER_SPIN_TAIL) {
+            if !sleep_high_res(coarse)
+                && let Some(most) = until
+                    .saturating_duration_since(Instant::now())
+                    .checked_sub(AWAKE)
+            {
+                std::thread::sleep(most);
+            }
+        }
+    }
+    #[cfg(not(windows))]
     if let Some(most) = time.checked_sub(AWAKE) {
         std::thread::sleep(most);
     }

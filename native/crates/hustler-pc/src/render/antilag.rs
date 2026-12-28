@@ -334,13 +334,17 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
     Ok(Api(out))
 }
 
+/// Separate lock for `end_of_frame()` markers so Present never stalls behind a
+/// blocking `tick_start()` Anti-Lag 2 pace sleep holding `GIVING`.
+static MARKING: Mutex<()> = Mutex::new(());
+
 /// Mark the end of submitted rendering immediately before the swapchain present.
 pub(crate) fn end_of_frame() {
     if !wanted() || GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
     let Some(api) = api(false) else { return };
-    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _one = MARKING.lock().unwrap_or_else(PoisonError::into_inner);
     if !wanted() || GIVEN.load(Relaxed) != MODE_ON || fg_enabled() {
         return;
     }

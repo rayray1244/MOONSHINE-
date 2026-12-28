@@ -2291,8 +2291,8 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
-            self.dedup_barriers();
             self.narrow_barrier_modes();
+            self.dedup_barriers();
             if passes & REUSE != 0
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
@@ -2379,7 +2379,8 @@ impl Module {
     }
 
     /// Drops redundant back-to-back `dx.op.barrier` calls within a block when no
-    /// memory read or write stands between them and one barrier's fence flags cover the other.
+    /// memory read or write stands between them, merging disjoint fence flags
+    /// into a single barrier call.
     fn dedup_barriers(&mut self) {
         let effects = self.effects();
         for b in 0..self.blocks.len() {
@@ -2388,6 +2389,7 @@ impl Module {
             }
             let mut body = std::mem::take(&mut self.blocks[b].body);
             let mut keep = vec![true; body.len()];
+            let mut rewrite: Vec<(u32, u32)> = Vec::new();
             let mut last: Option<(usize, u32)> = None;
             let mut changed = false;
             for (pos, &inst_idx) in body.iter().enumerate() {
@@ -2401,7 +2403,11 @@ impl Module {
                             last = Some((pos, mode));
                             changed = true;
                         } else {
-                            last = Some((pos, mode));
+                            let merged = prev_mode | mode;
+                            rewrite.push((body[prev_pos], merged));
+                            keep[pos] = false;
+                            last = Some((prev_pos, merged));
+                            changed = true;
                         }
                     } else {
                         last = Some((pos, mode));
@@ -2432,11 +2438,20 @@ impl Module {
                 });
             }
             self.blocks[b].body = body;
+            for (inst_idx, merged) in rewrite {
+                let mode_v = self.i32(merged);
+                if let Op::Call(_, ref mut args) = self.insts[inst_idx as usize].op
+                    && args.len() > 1
+                {
+                    args[1] = mode_v;
+                }
+            }
         }
     }
 
     /// Strips `UAVFenceGlobal` (`2`) / `UAVFenceThreadGroup` (`4`) from `dx.op.barrier`
-    /// calls that no global UAV write/atomic can reach along any CFG path.
+    /// calls that no global UAV write/atomic can reach along any CFG path since entry
+    /// or the last threadgroup-synchronized global UAV fence (`mode & 3 == 3`).
     fn narrow_barrier_modes(&mut self) {
         let nb = self.blocks.len();
         if nb == 0 {
@@ -2452,30 +2467,39 @@ impl Module {
         };
 
         let mut has_any_uav_barrier = false;
-        let mut block_writes = vec![false; nb];
+        let mut block_gen = vec![false; nb];
+        let mut block_kill = vec![false; nb];
         for (b, blk) in self.blocks.iter().enumerate() {
+            let mut generates = false;
+            let mut kill = false;
             for &inst_idx in &blk.body {
                 if let Some(mode) = self.barrier_mode(inst_idx) {
                     if mode & 6 != 0 {
                         has_any_uav_barrier = true;
                     }
+                    if (mode & 3) == 3 {
+                        kill = true;
+                        generates = false;
+                    }
                 } else if is_uav_write(inst_idx) {
-                    block_writes[b] = true;
+                    generates = true;
                 }
             }
+            block_gen[b] = generates;
+            block_kill[b] = kill;
         }
         if !has_any_uav_barrier {
             return;
         }
 
         let mut in_dirty = vec![false; nb];
-        let mut out_dirty = block_writes.clone();
+        let mut out_dirty = block_gen.clone();
         let mut queue: Vec<usize> = (0..nb).filter(|&b| out_dirty[b]).collect();
         while let Some(b) = queue.pop() {
             for &s in &*successors(self.blocks[b].term) {
                 if s < nb && !in_dirty[s] {
                     in_dirty[s] = true;
-                    if !out_dirty[s] {
+                    if !block_kill[s] && !out_dirty[s] {
                         out_dirty[s] = true;
                         queue.push(s);
                     }
@@ -2493,6 +2517,8 @@ impl Module {
                         if narrowed != 0 {
                             to_narrow.push((inst_idx, narrowed));
                         }
+                    } else if dirty && (mode & 3) == 3 {
+                        dirty = false;
                     }
                 } else if is_uav_write(inst_idx) {
                     dirty = true;
@@ -4542,6 +4568,33 @@ impl Module {
             .is_some_and(|max| max <= mask(bits))
     }
 
+    fn mul_low_bits_zero(&self, a: V, b: V, count: u32, depth: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if let Some((_, k)) = self.int_k(a) {
+            k == 0 || self.low_bits_zero(b, count.saturating_sub(k.trailing_zeros()), depth)
+        } else if let Some((_, k)) = self.int_k(b) {
+            k == 0 || self.low_bits_zero(a, count.saturating_sub(k.trailing_zeros()), depth)
+        } else {
+            self.low_bits_zero(a, count, depth) || self.low_bits_zero(b, count, depth)
+        }
+    }
+
+    fn i32_mad_operands(&self, v: V) -> Option<(V, V, V)> {
+        let Some(Op::Call(f, args)) = self.op_of(v) else {
+            return None;
+        };
+        if self.funcs[*f as usize].name == "dx.op.tertiary.i32"
+            && let &[opcode, a, b, c] = args.as_slice()
+            && matches!(self.int_k(opcode), Some((32, 48 | 49)))
+        {
+            Some((a, b, c))
+        } else {
+            None
+        }
+    }
+
     fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
         if count == 0 {
             return true;
@@ -4558,15 +4611,12 @@ impl Module {
                 s < u64::from(bits)
                     && self.low_bits_zero(x, count.saturating_sub(s as u32), depth - 1)
             }),
-            Some(&Op::Bin(Bin::Mul, a, b)) => {
-                if let Some((_, k)) = self.int_k(a) {
-                    k == 0
-                        || self.low_bits_zero(b, count.saturating_sub(k.trailing_zeros()), depth - 1)
-                } else if let Some((_, k)) = self.int_k(b) {
-                    k == 0
-                        || self.low_bits_zero(a, count.saturating_sub(k.trailing_zeros()), depth - 1)
+            Some(&Op::Bin(Bin::Mul, a, b)) => self.mul_low_bits_zero(a, b, count, depth - 1),
+            Some(Op::Call(..)) => {
+                if let Some((a, b, c)) = self.i32_mad_operands(v) {
+                    self.mul_low_bits_zero(a, b, count, depth - 1) && aligned(c)
                 } else {
-                    aligned(a) || aligned(b)
+                    false
                 }
             }
             Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b))

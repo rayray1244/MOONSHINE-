@@ -868,7 +868,9 @@ fn can_fetch_native_version(version: &str) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn can_fetch_native() -> bool {
-    can_fetch_native_version(CURRENT_VERSION)
+    // MOONSHINE bundles its own optimized native renderer and never downloads
+    // upstream Vodka Continued releases.
+    false
 }
 
 /// Fetches the native renderer of this very version. Launchers up to 1.1.1 did

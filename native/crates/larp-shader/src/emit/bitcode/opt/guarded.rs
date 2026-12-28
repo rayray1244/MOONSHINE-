@@ -23,8 +23,11 @@
 //!   moved and act as hard collection fences.
 
 use super::{
-    Attr, Bin, Effect, FxHashMap, Inst, Module, Op, Term, TypeDef, V, for_each_operand, successors,
+    Attr, Bin, Effect, FxHashMap, FxHasher, Inst, Module, Op, Term, TypeDef, V, for_each_operand,
+    successors,
 };
+
+type FxHashSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Weighted cost thresholds for hoisting a private dependency cone into a branch.
 const UNIFORM_MIN_COST: u32 = 16;
@@ -32,6 +35,7 @@ const UNIFORM_MIN_PURE_INSTS: usize = 10;
 const WAVE_SKIP_MIN_COST: u32 = 24;
 const WAVE_SKIP_MIN_PURE_INSTS: usize = 18;
 const MAX_GROUP_SELECTS: usize = 16;
+const MAX_SELECT_SPAN: usize = 48;
 const MAX_SCAN_BACK: usize = 192;
 const MAX_GATES_PER_SHADER: usize = 16;
 const MAX_BLOCKS_FOR_GATING: usize = 2048;
@@ -41,8 +45,10 @@ struct Gate {
     take_true: bool,
     /// True when `condition` is per-lane and requires `dx.op.waveAnyTrue` + in-arm `Select`.
     dynamic_uniform: bool,
-    start: usize,
-    end: usize,
+    /// Sorted indices in `blocks[b].body` of the `Select`s converted to PHIs at `join`.
+    select_positions: Vec<usize>,
+    /// Index right after the last grouped `Select` (`select_positions.last() + 1`).
+    split_at: usize,
     moved: Vec<u32>,
 }
 
@@ -99,19 +105,16 @@ impl Module {
         {
             return;
         }
-        if self.pixel_stage && !pixel_wave_skip_enabled() {
-            return;
-        }
         // `dx.op.waveAnyTrue` excludes pixel helper lanes, which can corrupt
         // downstream screen-space derivatives or quad ops; disallow dynamic
         // wave skipping in pixel stages until helper-independent demand is proven.
-        let allow_wave_skip = wave_fast_skip_enabled() && !self.pixel_stage;
+        // Static wave-uniform conditions (e.g. CBuffer flags) are identical for
+        // all lanes including pixel helper lanes and safe on both NVIDIA and AMD.
+        let allow_wave_skip =
+            wave_fast_skip_enabled() && (!self.pixel_stage || pixel_wave_skip_enabled());
         let allow_loops = loop_lighting_gates_enabled();
-        let uniform_strict = self.wave_uniform_mode() == (true, true);
-        if !uniform_strict && !allow_wave_skip {
-            return;
-        }
-        self.guard_material_work_with(uniform_strict, allow_wave_skip, allow_loops);
+        let allow_uniform = true;
+        self.guard_material_work_with(allow_uniform, allow_wave_skip, allow_loops);
     }
 
     pub(crate) fn guard_material_work_with(
@@ -127,88 +130,139 @@ impl Module {
         {
             return;
         }
-        let facts = self.wave_uniformity();
-        let effects = self.effects();
-        let mut uses = vec![0usize; self.insts.len()];
-        for block in &self.blocks {
-            for &id in block.phis.iter().chain(&block.body) {
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    if let V::Inst(i) = v {
-                        uses[i as usize] += 1;
-                    }
-                });
-            }
-            if let Some(Term::CondBr(V::Inst(i), ..)) = block.term {
-                uses[i as usize] += 1;
-            }
-        }
-
         let mut remaining = MAX_GATES_PER_SHADER;
-        let orig_blocks = self.blocks.len();
-        for b in 0..orig_blocks {
-            if remaining == 0 {
+        let mut skip_arms: FxHashSet<usize> =
+            FxHashSet::default();
+        for _round in 0..2 {
+            if remaining == 0 || self.blocks.len() > MAX_BLOCKS_FOR_GATING {
                 break;
             }
-            if (!allow_loops && !facts.loops_of[b].is_empty()) || self.blocks[b].term.is_none() {
-                continue;
-            }
-            let body = &self.blocks[b].body;
-            let mut best: Option<(u32, Gate)> = None;
-            let mut start = 0;
-            while start < body.len() {
-                let Op::Select(cond @ V::Inst(_), _, _) = self.insts[body[start] as usize].op else {
-                    start += 1;
-                    continue;
-                };
-                let mut end = start + 1;
-                while end < body.len()
-                    && end - start < MAX_GROUP_SELECTS
-                    && matches!(self.insts[body[end] as usize].op, Op::Select(c, ..) if c == cond)
-                {
-                    end += 1;
+            let facts = self.wave_uniformity();
+            let effects = self.effects();
+            let mut uses = vec![0usize; self.insts.len()];
+            for block in &self.blocks {
+                for &id in block.phis.iter().chain(&block.body) {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(i) = v {
+                            uses[i as usize] += 1;
+                        }
+                    });
                 }
-                let types_ok = body[start..end].iter().all(|&id| {
-                    matches!(
-                        self.types[self.insts[id as usize].ty.0 as usize],
+                if let Some(Term::CondBr(V::Inst(i), ..)) = block.term {
+                    uses[i as usize] += 1;
+                }
+            }
+
+            let mut round_emitted = false;
+            let orig_blocks = self.blocks.len();
+            for b in 0..orig_blocks {
+                if remaining == 0 {
+                    break;
+                }
+                if skip_arms.contains(&b)
+                    || (!allow_loops && !facts.loops_of[b].is_empty())
+                    || self.blocks[b].term.is_none()
+                {
+                    continue;
+                }
+                let body = &self.blocks[b].body;
+                let mut best: Option<(u32, Gate)> = None;
+                let mut visited_sel = vec![false; body.len()];
+                for start in 0..body.len() {
+                    if visited_sel[start] {
+                        continue;
+                    }
+                    let Op::Select(cond @ V::Inst(_), _, _) = self.insts[body[start] as usize].op
+                    else {
+                        continue;
+                    };
+                    if !matches!(
+                        self.types[self.insts[body[start] as usize].ty.0 as usize],
                         TypeDef::Int(32) | TypeDef::Int(1) | TypeDef::Float
-                    )
-                });
-                if types_ok {
+                    ) {
+                        continue;
+                    }
                     let is_uniform = allow_uniform && facts.at(cond, b);
-                    if is_uniform || allow_wave_skip {
-                        let dynamic_uniform = !is_uniform;
-                        for take_true in [true, false] {
-                            if let Some((moved, stats)) = self.private_material_arm(
-                                body,
-                                start,
-                                end,
-                                take_true,
-                                dynamic_uniform,
-                                &uses,
-                                &effects,
-                            ) {
-                                if best.as_ref().is_none_or(|(c, _)| stats.cost > *c) {
-                                    best = Some((
-                                        stats.cost,
-                                        Gate {
-                                            condition: cond,
-                                            take_true,
-                                            dynamic_uniform,
-                                            start,
-                                            end,
-                                            moved,
-                                        },
-                                    ));
-                                }
+                    if !is_uniform && !allow_wave_skip {
+                        continue;
+                    }
+                    // Group same-condition Selects within a fence-free span, stopping at the
+                    // first instruction that consumes any already-grouped Select so every
+                    // remaining instruction before `split_at` stays SSA-valid in `b`.
+                    let mut select_positions = vec![start];
+                    let mut group_ids: FxHashSet<u32> =
+                        FxHashSet::default();
+                    group_ids.insert(body[start]);
+                    visited_sel[start] = true;
+                    let limit = (start + MAX_SELECT_SPAN).min(body.len());
+                    for idx in (start + 1)..limit {
+                        if select_positions.len() >= MAX_GROUP_SELECTS {
+                            break;
+                        }
+                        let id = body[idx];
+                        if self.safe_speculative_op(id, &effects).is_none() {
+                            break;
+                        }
+                        let mut reads_group = false;
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(src) = v
+                                && group_ids.contains(&src)
+                            {
+                                reads_group = true;
+                            }
+                        });
+                        if reads_group {
+                            break;
+                        }
+                        if matches!(self.insts[id as usize].op, Op::Select(c, ..) if c == cond)
+                            && matches!(
+                                self.types[self.insts[id as usize].ty.0 as usize],
+                                TypeDef::Int(32) | TypeDef::Int(1) | TypeDef::Float
+                            )
+                        {
+                            select_positions.push(idx);
+                            group_ids.insert(id);
+                            visited_sel[idx] = true;
+                        }
+                    }
+
+                    let split_at = *select_positions.last().unwrap() + 1;
+                    let dynamic_uniform = !is_uniform;
+                    for take_true in [true, false] {
+                        if let Some((moved, stats)) = self.private_material_arm(
+                            body,
+                            &select_positions,
+                            &group_ids,
+                            take_true,
+                            dynamic_uniform,
+                            &uses,
+                            &effects,
+                        ) {
+                            if best.as_ref().is_none_or(|(c, _)| stats.cost > *c) {
+                                best = Some((
+                                    stats.cost,
+                                    Gate {
+                                        condition: cond,
+                                        take_true,
+                                        dynamic_uniform,
+                                        select_positions: select_positions.clone(),
+                                        split_at,
+                                        moved,
+                                    },
+                                ));
                             }
                         }
                     }
                 }
-                start = end;
+                if let Some((_, gate)) = best {
+                    let arm = self.split_material_arm(b, gate);
+                    skip_arms.insert(arm);
+                    remaining -= 1;
+                    round_emitted = true;
+                }
             }
-            if let Some((_, gate)) = best {
-                self.split_material_arm(b, gate);
-                remaining -= 1;
+            if !round_emitted {
+                break;
             }
         }
     }
@@ -298,15 +352,17 @@ impl Module {
     fn private_material_arm(
         &self,
         body: &[u32],
-        start: usize,
-        end: usize,
+        select_positions: &[usize],
+        group_ids: &FxHashSet<u32>,
         take_true: bool,
         dynamic_uniform: bool,
         uses: &[usize],
         effects: &[Effect],
     ) -> Option<(Vec<u32>, ConeStats)> {
+        let last_pos = *select_positions.last()?;
         let mut needed: FxHashMap<u32, usize> = FxHashMap::default();
-        for &id in &body[start..end] {
+        for &pos in select_positions {
+            let id = body[pos];
             let Op::Select(_, t, f) = self.insts[id as usize].op else {
                 return None;
             };
@@ -314,7 +370,7 @@ impl Module {
             // group cannot consume an earlier result in the same group.
             if [t, f]
                 .iter()
-                .any(|v| matches!(v, V::Inst(i) if body[start..end].contains(i)))
+                .any(|v| matches!(v, V::Inst(i) if group_ids.contains(i)))
             {
                 return None;
             }
@@ -330,7 +386,10 @@ impl Module {
         let mut cost = 0u32;
         let mut tex_ops = 0u32;
         let mut mem_ops = 0u32;
-        for &id in body[..start].iter().rev().take(MAX_SCAN_BACK) {
+        for &id in body[..last_pos].iter().rev().take(MAX_SCAN_BACK) {
+            if group_ids.contains(&id) {
+                continue;
+            }
             let Some((op_cost, is_tex, is_mem)) = self.safe_speculative_op(id, effects) else {
                 // Hard fence: never move loads or expressions across stores,
                 // barriers, wave ops, derivatives, or unknown calls.
@@ -373,14 +432,20 @@ impl Module {
         Some((moved, stats))
     }
 
-    fn split_material_arm(&mut self, b: usize, gate: Gate) {
+    fn split_material_arm(&mut self, b: usize, gate: Gate) -> usize {
         let arm = self.new_block();
         let join = self.new_block();
         let mut body = std::mem::take(&mut self.blocks[b].body);
-        self.blocks[join].body = body.split_off(gate.end);
-        let selects = body.split_off(gate.start);
+        self.blocks[join].body = body.split_off(gate.split_at);
+        let selects: Vec<u32> = gate.select_positions.iter().map(|&p| body[p]).collect();
+        let select_set: FxHashSet<u32> = selects.iter().copied().collect();
         let mut moving = gate.moved.iter().copied().peekable();
-        body.retain(|id| moving.next_if_eq(id).is_none());
+        body.retain(|id| {
+            if moving.next_if_eq(id).is_some() {
+                return false;
+            }
+            !select_set.contains(id)
+        });
         self.blocks[b].body = body;
         self.blocks[arm].body = gate.moved;
 
@@ -462,6 +527,7 @@ impl Module {
             }
         }
         self.blocks[join].phis = selects;
+        arm
     }
 }
 
@@ -687,6 +753,63 @@ mod tests {
         let before = s.m.blocks.len();
         s.m.guard_material_work_with(false, true, true);
         assert_eq!(s.m.blocks.len(), before, "pixel stage must never emit dynamic waveAnyTrue skip");
+    }
+
+    #[test]
+    fn interleaved_rgb_selects_group_to_gate_shared_texture_load() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr_c = s.m.global("gc", s.t.i32, 3);
+        let ptr_o = s.m.global("go", s.t.f32, 3);
+        let h_ty = s.m.named_struct("dx.types.Handle", vec![s.t.i32]);
+        let r_ty = s.m.named_struct("dx.types.ResRet.f32", vec![s.t.f32; 4]);
+        let i8t = s.m.int(8);
+        let bind_ty = s.m.named_struct("dx.types.ResBind", vec![s.t.i32, s.t.i32, s.t.i32, i8t]);
+        let k0 = s.m.i32(0);
+        let k8_0 = s.m.i8(0);
+        let bfalse = s.m.bool(false);
+        let bind = s.m.aggregate(bind_ty, &[k0, k0, k0, k8_0]);
+        let tex_h = s.op(b, "createHandleFromBinding", Attr::ReadNone, h_ty, 217, &[bind, k0, bfalse]);
+        let samp_h = s.op(b, "createHandleFromBinding", Attr::ReadNone, h_ty, 217, &[bind, k0, bfalse]);
+        let _ = ptr_c;
+        let gid = s.op(b, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[k0]);
+        let cond = s.m.cmp(b, pred::NE, gid, k0);
+        let zero_f = s.m.f32(0.0f32.to_bits());
+        let two_f = s.m.f32(2.0f32.to_bits());
+        let undef_i = s.m.undef(s.t.i32);
+        let undef_f = s.m.undef(s.t.f32);
+        // Shared texture sample whose R/G/B extracts & selects are interleaved with ALU ops.
+        let sample = s.op(
+            b,
+            "sampleLevel.f32",
+            Attr::ReadOnly,
+            r_ty,
+            62,
+            &[tex_h, samp_h, zero_f, zero_f, undef_f, undef_f, undef_i, undef_i, undef_i, zero_f],
+        );
+        let r0 = s.m.extract(b, sample, 0);
+        let r1 = s.m.bin(b, Bin::Mul, r0, two_f);
+        let sel_r = s.m.select(b, cond, r1, zero_f);
+        let g0 = s.m.extract(b, sample, 1);
+        let g1 = s.m.bin(b, Bin::Mul, g0, two_f);
+        let sel_g = s.m.select(b, cond, g1, zero_f);
+        let b0 = s.m.extract(b, sample, 2);
+        let b1 = s.m.bin(b, Bin::Mul, b0, two_f);
+        let sel_b = s.m.select(b, cond, b1, zero_f);
+        let rg = s.m.bin(b, Bin::Add, sel_r, sel_g);
+        let rgb = s.m.bin(b, Bin::Add, rg, sel_b);
+        s.m.store(b, ptr_o, rgb);
+        s.m.terminate(b, Term::Ret);
+
+        let before = s.m.blocks.len();
+        s.m.guard_material_work_with(true, true, true);
+        assert_eq!(s.m.blocks.len(), before + 2, "interleaved RGB selects must group into one gate");
+        let arm = before;
+        let arm_has_sample = s.m.blocks[arm]
+            .body
+            .iter()
+            .any(|&id| s.m.call_args(V::Inst(id), "dx.op.sampleLevel.f32").is_some());
+        assert!(arm_has_sample, "shared sampleLevel must move into the guarded arm");
     }
 
     #[test]

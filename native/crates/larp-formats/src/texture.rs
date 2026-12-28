@@ -934,8 +934,7 @@ impl Layout {
         let total = depth as usize * m.height as usize * bytes;
         // The pitch checks above guarantee that consecutive slices do not overlap.
         let wanted = if DETILE && units >= 8 && total >= PARALLEL_MIN_BYTES {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
+            cached_parallelism()
                 .min(4)
                 .min(total / (2 << 20))
                 .min(units)
@@ -953,33 +952,174 @@ impl Layout {
         let per_band = units.div_ceil(workers);
         let end = need;
         let tile_row = &tile_row;
-        std::thread::scope(|scope| {
-            let mut rest = &mut dst[..end];
-            let mut at = 0usize;
-            let mut u0 = 0usize;
-            while u0 < units {
-                let u1 = (u0 + per_band).min(units);
-                let band_end = if u1 < units { unit_at(u1) } else { end };
-                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
-                rest = tail;
-                let band_start = at;
-                at = band_end;
-                let mut run = move || {
-                    for u in u0..u1 {
-                        tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
-                    }
-                };
-                if u1 < units {
-                    scope.spawn(run);
-                } else {
-                    run();
-                }
-                u0 = u1;
+        let mut bands: [(usize, usize, usize, usize, usize); 4] = [(0, 0, 0, 0, 0); 4];
+        let mut band_count = 0usize;
+        let mut rest = &mut dst[..end];
+        let mut at = 0usize;
+        let mut u0 = 0usize;
+        while u0 < units {
+            let u1 = (u0 + per_band).min(units);
+            let band_end = if u1 < units { unit_at(u1) } else { end };
+            let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+            rest = tail;
+            bands[band_count] = (u0, u1, at, band.as_mut_ptr() as usize, band.len());
+            band_count += 1;
+            at = band_end;
+            u0 = u1;
+        }
+        let run_band = |idx: usize| {
+            let (bu0, bu1, band_start, ptr, len) = bands[idx];
+            // SAFETY: each band owns a disjoint subslice of `dst[..end]` and
+            // `detile_pool().run_batch` waits for all workers before returning.
+            let band = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+            for u in bu0..bu1 {
+                tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
             }
-        });
+        };
+        detile_pool().run_batch(band_count - 1, &run_band);
         drop(helpers);
         Ok(())
     }
+}
+
+fn cached_parallelism() -> usize {
+    static PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+struct DetileJob {
+    func: unsafe fn(*const (), usize),
+    env: *const (),
+    idx: usize,
+    done: *const DetileCompletion,
+}
+
+// SAFETY: `env` points to a `Sync` closure on the caller's stack and the
+// caller blocks on `DetileCompletion` (including on panic via Drop guard)
+// until every dispatched job finishes.
+unsafe impl Send for DetileJob {}
+
+struct DetileCompletion {
+    remaining: AtomicUsize,
+    panicked: std::sync::atomic::AtomicBool,
+    lock: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl DetileCompletion {
+    fn finish_one(&self, panicked: bool) {
+        if panicked {
+            self.panicked.store(true, Ordering::Release);
+        }
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_one();
+        }
+    }
+
+    fn wait(&self) {
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.remaining.load(Ordering::Acquire) != 0 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct DetilePool {
+    queue: std::sync::Mutex<std::collections::VecDeque<DetileJob>>,
+    cv: std::sync::Condvar,
+}
+
+impl DetilePool {
+    fn new() -> Self {
+        DetilePool {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn run_batch<F: Fn(usize) + Sync>(&self, worker_bands: usize, f: &F) {
+        unsafe fn invoke<F: Fn(usize) + Sync>(env: *const (), idx: usize) {
+            // SAFETY: `env` is a valid `&F` for the duration of `run_batch`.
+            let f = unsafe { &*(env as *const F) };
+            f(idx);
+        }
+
+        if worker_bands == 0 {
+            f(0);
+            return;
+        }
+        let completion = DetileCompletion {
+            remaining: AtomicUsize::new(worker_bands),
+            panicked: std::sync::atomic::AtomicBool::new(false),
+            lock: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        };
+        struct WaitGuard<'a>(&'a DetileCompletion);
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in 0..worker_bands {
+                q.push_back(DetileJob {
+                    func: invoke::<F>,
+                    env: f as *const F as *const (),
+                    idx,
+                    done: &completion as *const DetileCompletion,
+                });
+            }
+        }
+        if worker_bands == 1 {
+            self.cv.notify_one();
+        } else {
+            self.cv.notify_all();
+        }
+        let guard = WaitGuard(&completion);
+        f(worker_bands);
+        drop(guard);
+        assert!(
+            !completion.panicked.load(Ordering::Acquire),
+            "detile worker panicked"
+        );
+    }
+}
+
+fn detile_pool() -> &'static DetilePool {
+    static POOL: std::sync::OnceLock<DetilePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = DetilePool::new();
+        for i in 0..DETILE_HELPERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("larp-detile-{i}"))
+                .spawn(move || {
+                    let pool = detile_pool();
+                    loop {
+                        let job = {
+                            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(job) = q.pop_front() {
+                                    break job;
+                                }
+                                q = pool.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            // SAFETY: caller blocks on `job.done` until `finish_one` runs.
+                            unsafe { (job.func)(job.env, job.idx) };
+                        }));
+                        // SAFETY: `job.done` stays alive until `remaining` reaches 0.
+                        unsafe { (*job.done).finish_one(res.is_err()) };
+                    }
+                });
+        }
+        pool
+    })
 }
 
 /// Process-wide budget of helper threads across concurrent large detiles.
