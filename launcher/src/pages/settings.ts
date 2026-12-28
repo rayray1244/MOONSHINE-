@@ -26,7 +26,9 @@ import { renderDlssRuntimeCallouts } from './settings/presets'
 import { renderSection } from './settings/rows'
 import { filterRow, highlighted, searchTerms } from './settings/search'
 import { changedSettings } from './settings/defaults'
+import { isSimpleSettingsActive, renderModeBar, renderSimpleSettings } from './settings/simple'
 import './settings/settings.css'
+import './settings/simple.css'
 
 export { resetActiveSettingsTab, resetSetting } from './settings/defaults'
 
@@ -122,6 +124,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 
 function renderSettings(): string {
   return `<div class="settings-shell">
+    <div class="moonshine-mode-bar" id="settings-mode-bar"></div>
     <div class="tabs">
       <div class="tab-track" role="tablist" aria-label="${tx('Settings categories')}">
         <span class="ul"></span>
@@ -142,6 +145,7 @@ function renderSettings(): string {
       <div popover id="settings-profile-bar">${renderProfileControls()}</div>
     </div>
     <div class="settings-scroll" id="settings-scroll">
+    <div id="simple-settings" class="simple-settings" hidden></div>
     <div id="breadcrumb"></div>
     <div id="topbar-meta" class="settings-note"></div>
     <div id="graphics-top" hidden></div>
@@ -224,6 +228,10 @@ export function toggleVramDetails(): void {
 
 /** Open the setting behind a VRAM contributor, even from another tab or a filtered list. */
 export function revealSetting(key: string): void {
+  if (!state.proSettings) {
+    state.proSettings = true
+    drawSettingsTabContent()
+  }
   if (!el('row-' + key)) {
     const section = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : []).find(item => item.keys.includes(key))
     if (!section) return
@@ -303,6 +311,21 @@ function renderInspectorNotes(filtering: boolean, host: HTMLElement): string {
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
+  const modeBar = el('settings-mode-bar')
+  const simpleHost = el('simple-settings')
+  if (typeof isSimpleSettingsActive === 'function' && typeof replaceContent === 'function' && modeBar && simpleHost) {
+    replaceContent(modeBar, renderModeBar())
+    const shell = host.closest?.('.settings-shell')
+    const simpleOn = isSimpleSettingsActive()
+    shell?.classList?.toggle('is-simple-mode', simpleOn)
+    simpleHost.hidden = !simpleOn
+    if (simpleOn) {
+      replaceContent(simpleHost, renderSimpleSettings())
+      updateSyncPill()
+      views.updateChrome()
+      return
+    }
+  }
   const scroller = el('canvas') ?? host
   const viewKey = `${state.settingsTab}|${state.changedOnly ? '1' : '0'}|${state.search.trim()}`
   const sameView = host.dataset.viewKey === viewKey
@@ -428,6 +451,7 @@ export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Se
   state.capturingBind = null
   state.search = ''
   state.changedOnly = false
+  if (path || section !== 'graphics') state.proSettings = true
   state.settingsTab = path ? 'launcher' : section
   el('settings-content')?.querySelector('.focused')?.classList.remove('focused')
   drawSettingsTabContent()

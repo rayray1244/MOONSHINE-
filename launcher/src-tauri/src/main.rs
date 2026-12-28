@@ -11,6 +11,7 @@ mod first_run;
 mod hardware;
 mod instance;
 mod memory;
+mod moonshine_updater;
 mod mods;
 mod pcsetup;
 mod platform;
@@ -180,7 +181,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
             .and_then(|exe| native_helper(&exe)).is_some(),
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
-        app_version: updater::CURRENT_VERSION.to_owned(),
+        app_version: moonshine_updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
         config,
         config_path,
@@ -780,44 +781,43 @@ async fn import_runtime(
 
 #[tauri::command]
 async fn check_update() -> Reply<updater::UpdateInfo> {
-    // MOONSHINE is detached from upstream Vodka Continued releases so the
-    // launcher never prompts users to overwrite MOONSHINE with upstream builds.
-    let current = updater::CURRENT_VERSION.to_owned();
-    Ok(updater::UpdateInfo {
-        current_version: current.clone(),
-        latest_version: current.clone(),
-        update_available: false,
-        release_name: format!("MOONSHINE v0.5 ({current})"),
-        release_url: String::new(),
-        notes: "MOONSHINE is an independent fork; upstream Vodka Continued auto-updates are disabled.".to_owned(),
-        asset_url: None,
-        asset_size: None,
-        checksums_url: None,
-        source: "moonshine-local".to_owned(),
-    })
+    platform::authorize_update()?;
+    async_runtime::spawn_blocking(|| reply(moonshine_updater::check()))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
-    // Detached from upstream Vodka Continued history.
-    Ok(Vec::new())
+    platform::authorize_update()?;
+    async_runtime::spawn_blocking(|| reply(moonshine_updater::previous_releases()))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn install_update(
-    _app: AppHandle,
-    _state: State<'_, Launcher>,
+    app: AppHandle,
+    state: State<'_, Launcher>,
     _larp_exe: PathBuf,
-    _version: Option<String>,
+    version: Option<String>,
 ) -> Reply<updater::UpdateInfo> {
-    Err("Upstream Vodka Continued auto-update is disabled in MOONSHINE builds to protect your fork.".to_owned())
+    platform::authorize_update()?;
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(freeze_for_update(&state, || {
+            moonshine_updater::install_and_restart(&app, &state.base, version.as_deref())
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Pages the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("project", "https://git.gtahub.st/ClemEsBot1/vodka-continued"),
-    ("releases", "https://git.gtahub.st/ClemEsBot1/vodka-continued/releases"),
+    ("project", "https://github.com/rayray1244/MOONSHINE-"),
+    ("releases", "https://github.com/rayray1244/MOONSHINE-/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("virage", "https://github.com/VIrage-bench/VIrage"),
@@ -1081,7 +1081,10 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
     let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
     app.manage(Launcher::new(base));
     instance::enter(app)?;
-    if platform::UPDATES { updater::cleanup_old_launcher(); }
+    if platform::UPDATES {
+        updater::cleanup_old_launcher();
+        moonshine_updater::cleanup_stale_launcher_backup();
+    }
     let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
     quick_play::start(app, play)
 }

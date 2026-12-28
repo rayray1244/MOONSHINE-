@@ -120,7 +120,7 @@ function drawUpdateUi(): void {
       <div class="update-banner-head">
         ${icons.download}
         <div class="update-banner-copy">
-          <strong>${tx('Vodka Continued {0} is available', available.latestVersion)}</strong>
+          <strong>${tx('MOONSHINE {0} is available', available.latestVersion)}</strong>
           <small>${esc(releaseSummary(available))}</small>
         </div>
         <div class="update-banner-actions">
@@ -177,7 +177,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
       try { state.dismissedVersion = localStorage.getItem(laterKey) ?? '' } catch { /* session only */ }
     }
     if (manual) showCheckResult(info.updateAvailable
-      ? t('Vodka Continued {0} is available', info.latestVersion)
+      ? t('MOONSHINE {0} is available', info.latestVersion)
       : t("You're up to date"))
   } catch (error) {
     if (manual) showCheckResult(backendText(String(error)), true)
@@ -200,9 +200,9 @@ function showUpdate(): void {
   dialog.setAttribute('aria-labelledby', 'version-title')
   const size = info.assetSize ? ` · ${formatBytes(info.assetSize)}` : ''
   dialog.innerHTML = `
-    <h2 id="version-title">${tx('Vodka Continued {0} is available', info.latestVersion)}${esc(size)}</h2>
+    <h2 id="version-title">${tx('MOONSHINE {0} is available', info.latestVersion)}${esc(size)}</h2>
     <p>${tx('Installed v{0}', info.currentVersion)}</p>
-    <p>${tx('VODKA will verify the download against the SHA-256 checksum from {0}.', info.source ?? 'git.gtahub.st')}</p>
+    <p>${tx('MOONSHINE will verify the download against the SHA-256 checksum from {0}.', info.source ?? 'github.com/rayray1244/MOONSHINE-')}</p>
     <div class="release-notes" tabindex="0" dir="auto">${esc(info.notes.trim() || info.releaseName)}</div>
     <p>${tx('Your settings, saves and shader cache are kept.')}</p>
     <div class="version-actions">

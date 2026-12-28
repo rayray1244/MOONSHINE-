@@ -33,6 +33,7 @@ import {
   settingsPage,
   toggleVramDetails,
 } from './pages/settings'
+import { applyAutoOptimizePc, setProSettings } from './pages/settings/simple'
 import {
   installRuntimeIds,
   refreshPcChecks,
@@ -1082,6 +1083,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-update':
       dismissUpdate()
       break
+    case 'simple-auto-optimize':
+      await applyAutoOptimizePc()
+      break
+    case 'settings-mode-simple':
+      setProSettings(false)
+      break
+    case 'settings-mode-pro':
+      setProSettings(true)
+      break
   }
 }
 
@@ -1150,7 +1160,7 @@ function mountShell(): void {
   listenForClose()
   window.addEventListener('resize', fitShell)
   void document.fonts.ready.then(fitShell)
-  const hubTitle = tx('Open the project page on GTA Hub')
+  const hubTitle = tx('Open MOONSHINE on GitHub')
   closeDropdown(app)
   app.innerHTML = `
     <div class="app-frame" id="app-frame" data-home="false">
@@ -1173,7 +1183,7 @@ function mountShell(): void {
         </nav>
         <div class="grow" data-tauri-drag-region></div>
         <button type="button" class="hub-link" data-action="open-link" data-link="project" aria-label="${hubTitle}" title="${hubTitle}">
-          <span dir="ltr">GTA Hub</span>${icons.external}
+          <span dir="ltr">GitHub</span>${icons.external}
         </button>
       </header>
       <div class="notices" id="notices">

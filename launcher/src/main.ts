@@ -71,6 +71,7 @@ import {
   app,
   applyTokenColorChange,
   changeLanguage,
+  checkForUpdates,
   drawPaletteDrawer,
   drawUpdateUi,
   launchProcess,
@@ -115,6 +116,7 @@ import './shell.css'
 import './redesign.css'
 import './splash.css'
 import { showRow, stepRow } from './pages/settings/selector'
+import { handleSimpleSettingsChange, handleSimpleSettingsClick, setProSettings } from './pages/settings/simple'
 
 function wireEvents(): void {
   app.addEventListener('click', async event => {
@@ -142,6 +144,21 @@ function wireEvents(): void {
     if (!button || (state.updateInstalling && !button.closest('.win-controls'))) return
 
     try {
+      if (button.closest('#simple-settings')) {
+        const handled = await handleSimpleSettingsClick(button, {
+          changeLanguage: async lang => { await changeLanguage(lang) },
+          pickGameDir: async () => { await pickPath('gameDir') },
+          openControls: () => {
+            setProSettings(true)
+            selectSettingsSection('controls', selectTab)
+          },
+          onThemeChanged: () => {
+            drawPaletteDrawer()
+            updatePaletteTrigger()
+          },
+        })
+        if (handled) return
+      }
       if (button.dataset.rowReset !== undefined) document.querySelector<HTMLButtonElement>('.focused .revert-btn, .focused [data-clear-path]')?.click()
       else if (button.dataset.sub) selectSub(button.dataset.sub)
       else if (button.dataset.use) revealSetting(button.dataset.use)
@@ -274,6 +291,21 @@ function wireEvents(): void {
   app.addEventListener('change', event => {
     if (state.updateInstalling) return
     const target = event.target as HTMLInputElement | HTMLSelectElement
+    if (target.closest('#simple-settings')) {
+      void handleSimpleSettingsChange(target, {
+        changeLanguage: async lang => { await changeLanguage(lang) },
+        pickGameDir: async () => { await pickPath('gameDir') },
+        openControls: () => {
+          setProSettings(true)
+          selectSettingsSection('controls', selectTab)
+        },
+        onThemeChanged: () => {
+          drawPaletteDrawer()
+          updatePaletteTrigger()
+        },
+      }).catch(error => setNotice(error, true))
+      return
+    }
     if (target.dataset.profileSelect !== undefined) {
       const form = el('new-profile')
       if (target.value) {
@@ -464,6 +496,10 @@ function wireEvents(): void {
       if (handleSettingsShortcut(event)) return
       if ((event.ctrlKey || event.metaKey) && ['k', 'f'].includes(event.key.toLowerCase())) {
         event.preventDefault()
+        if (!state.proSettings) {
+          state.proSettings = true
+          try { localStorage.setItem('moonshine-pro-settings', '1') } catch { /* ignore */ }
+        }
         if (state.tab !== 'Settings') selectTab('Settings')
         else drawSettingsTabContent()
         el<HTMLInputElement>('setting-search')?.focus()
@@ -734,7 +770,9 @@ async function main(): Promise<void> {
   void refreshBindings()
   const runtimes = state.config.paths.larpExe ? refreshRuntimes(false) : undefined
   drawUpdateUi()
-  // MOONSHINE is detached from upstream Vodka Continued auto-updates.
+  if (state.boot.platform?.updateMode !== 'manual') window.setTimeout(() => {
+    void checkForUpdates(false)
+  }, 1500)
 
   void refreshMods()
   // Keep the Play checklist visible while recommendations load in the background.

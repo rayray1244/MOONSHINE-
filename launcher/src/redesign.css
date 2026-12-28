@@ -2108,3 +2108,30 @@
     transition: none;
   }
 }
+
+/* MOONSHINE clean nav hierarchy: Play · RP Servers · Settings lead;
+ * utility tabs (Saves · Mods · System) sit calmly behind a hairline divider. */
+.app-frame .nav #tab-Saves {
+  position: relative;
+  margin-inline-start: 10px;
+}
+.app-frame .nav #tab-Saves::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: -6px;
+  top: 24%;
+  bottom: 24%;
+  width: 1px;
+  background: color-mix(in srgb, var(--day) 22%, transparent);
+  pointer-events: none;
+}
+.app-frame .nav #tab-Saves[aria-selected='false'],
+.app-frame .nav #tab-Mods[aria-selected='false'],
+.app-frame .nav #tab-System[aria-selected='false'] {
+  opacity: 0.72;
+}
+.app-frame .nav #tab-Saves:hover,
+.app-frame .nav #tab-Mods:hover,
+.app-frame .nav #tab-System:hover {
+  opacity: 1;
+}

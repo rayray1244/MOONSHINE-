@@ -67,6 +67,9 @@ function home(): string {
     <dl class="home-facts" id="home-facts"></dl>
     <div class="home-foot">
       <button type="button" class="rail-update-btn" id="home-version" popovertarget="update-menu"></button>
+      <button type="button" class="btn sm ghost home-auto-btn" id="home-auto-optimize" data-action="simple-auto-optimize">
+        ${icons.shaders}<span>${tx('Auto-Optimize PC')}</span>
+      </button>
       <span class="home-hint" id="home-hint"></span>
     </div>
   </div>`

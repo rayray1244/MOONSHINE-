@@ -96,6 +96,14 @@ class LauncherState {
   search = ''
   settingsTab: SettingsTab = 'graphics'
   changedOnly = false
+  /** Simple mode is default for everyday players; Pro mode reveals all 150+ controls. */
+  proSettings = (() => {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem('moonshine-pro-settings') === '1'
+    } catch {
+      return false
+    }
+  })()
   paletteOpen = false
   tokensOpen = false
   colorSaveTimer: number | undefined
