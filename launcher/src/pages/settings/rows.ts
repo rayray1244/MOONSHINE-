@@ -6,7 +6,7 @@ import { groups } from './sections'
 import { settingValue, unlockerRelevant } from '../../render'
 import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
-  PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
+  MOONSHINE_THEMES, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
 } from '../../palette'
 import { isNvidiaGpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
 import { renderUiScaleControl } from '../../scale'
@@ -24,15 +24,15 @@ function renderAppearanceSection(): string {
   const custom = hasCustomTokenOverrides(state.config.theme)
   const preset = getPreset(active)
   const resolved = resolveEffectiveTokens(state.config.theme)
-  const chips = PALETTE_PRESETS.map(p => {
-    const pressed = p.id === active && !custom
-    return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${tx(p.name)} · ${tx(p.tagline)}">
+  const chips = MOONSHINE_THEMES.map(({ id, label, preset: p }) => {
+    const pressed = id === active && !custom
+    return `<button type="button" class="theme-chip" data-preset="${id}" aria-pressed="${pressed}" title="${tx(label)}">
       <span class="theme-chip-dots" aria-hidden="true">
         <span style="background:${p.tokens.bg}"></span>
         <span style="background:${p.tokens.surface}"></span>
         <span style="background:${p.tokens.accent}"></span>
       </span>
-      <span class="theme-chip-name">${tx(p.name)}</span>
+      <span class="theme-chip-name">${tx(label)}</span>
     </button>`
   }).join('')
 

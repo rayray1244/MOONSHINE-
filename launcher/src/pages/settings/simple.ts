@@ -8,8 +8,9 @@ import {
 } from '../../controls'
 import { setNotice } from '../../feedback'
 import { flushPendingWrites } from '../../flush'
+import { activeConsoleProfile, applyConsoleProfile } from '../../graphics-presets'
 import { LAUNCHER_LANGUAGES, t } from '../../i18n'
-import { PALETTE_PRESETS, applyThemeToDocument, buildThemeForPreset, detectActivePreset } from '../../palette'
+import { MOONSHINE_THEMES, applyThemeToDocument, buildThemeForPreset, detectActivePreset } from '../../palette'
 import { saveConfig, saveTitleSetting } from '../../persistence'
 import {
   compactGpuName,
@@ -93,7 +94,7 @@ export async function applyAutoOptimizePc(): Promise<void> {
 
   // 2. Vendor & VRAM-tier upscaler + frame gen + latency + lossless hygiene
   const upscalerMode = gb >= 15 ? 'quality' : gb >= 10 ? 'balanced' : 'performance'
-  let summaryParts: string[] = ['Async Compute (5)']
+  const summaryParts: string[] = ['Async Compute (5)']
 
   if (nvidia) {
     saveTitleSetting('upscaler', 'dlss')
@@ -119,7 +120,6 @@ export async function applyAutoOptimizePc(): Promise<void> {
     summaryParts.push('XeSS Balanced')
   }
 
-  // Clean shadows & free VRS boost (prevents low-SPP RT shadow artifacts)
   saveTitleSetting('rt_directional_shadows', 'default')
   saveTitleSetting('vrs_enabled', 'on')
   saveTitleSetting('frame_pacing', 'on')
@@ -169,7 +169,7 @@ export function renderSimpleSettings(): string {
   const fit = currentFit()
   const vramText = fit.budget_gb ? fitRange(fit) : vram
 
-  // Current active values
+  const consoleProfile = activeConsoleProfile()
   const renderer = state.config.launch.renderer === 'native' ? 'native' : 'normal'
   const nativeReason = nativeBlocked(hw, state.config.launch.customEnv)
   const nativeAvailable = !!state.boot?.nativePlay && !nativeReason
@@ -198,6 +198,7 @@ export function renderSimpleSettings(): string {
   const hudVal = hudRaw === 'default' ? 'off' : hudRaw
 
   const activePreset = detectActivePreset(state.config.theme)
+  const isLightTheme = activePreset === 'paper' || activePreset === 'chalk'
   const resChoices = resolutionChoices(state.definitions)
   const resGroups = resolutionGroups(resChoices)
   const curRes = state.config.launch.resolution || 'default'
@@ -213,7 +214,6 @@ export function renderSimpleSettings(): string {
             <span class="simple-hw-pill">${esc(formatChoiceLabel(out))}</span>
             ${vramText ? `<span class="simple-hw-pill is-${esc(fit.verdict || 'ok')}">VRAM: ${esc(vramText)}</span>` : ''}
           </div>
-          <h2>${tx('Auto-Optimize PC')}</h2>
           <p>${tx('One click tunes GPU, Async Compute (5 threads), upscaling, display, and clean shadows — 0% visual downgrade.')}</p>
         </div>
         <button type="button" class="btn primary simple-hero-cta" data-action="simple-auto-optimize">
@@ -224,43 +224,46 @@ export function renderSimpleSettings(): string {
       <div class="simple-grid">
         <section class="simple-card">
           <div class="simple-card-head">
-            <h3>${tx('Render engine')}</h3>
-            <span class="simple-tag">${renderer === 'native' ? 'Native D3D12' : 'MOONSHINE'}</span>
-          </div>
-          <p class="simple-card-desc">${tx('Normal stays rock-solid; Native draws directly on PC D3D12.')}</p>
-          <div class="simple-pills cols-2">
-            ${pill('renderer', 'normal', t('Normal (Stable)'), renderer === 'normal')}
-            ${pill('renderer', 'native', t('Native (PC)'), renderer === 'native', !nativeAvailable && renderer !== 'native')}
-          </div>
-          ${nativeReason ? `<p class="simple-card-warn">${esc(t(nativeReason))}</p>` : ''}
-        </section>
-
-        <section class="simple-card">
-          <div class="simple-card-head">
-            <h3>${tx('Upscaling & Sharpness')}</h3>
+            <h3>${tx('Graphics & FPS')}</h3>
             <span class="simple-tag">${esc(upProvider.toUpperCase())}</span>
           </div>
-          <p class="simple-card-desc">${isNvidiaGpu() ? 'DLSS + Ray Reconstruction' : isAmdGpu() ? 'AMD FSR' : 'XeSS'}</p>
-          <div class="simple-pills cols-5">
-            ${pill('upscaler_mode', 'native', t('Native'), upMode === 'native')}
-            ${pill('upscaler_mode', 'ultra quality', t('Ultra'), upMode === 'ultra quality')}
-            ${pill('upscaler_mode', 'quality', t('Quality'), upMode === 'quality')}
-            ${pill('upscaler_mode', 'balanced', t('Balanced'), upMode === 'balanced')}
-            ${pill('upscaler_mode', 'performance', t('Max FPS'), upMode === 'performance')}
-          </div>
-        </section>
 
-        <section class="simple-card">
-          <div class="simple-card-head">
-            <h3>${tx('Frame generation')}</h3>
-            <span class="simple-tag">${fgMode === 'off' ? tx('Off') : esc(fgMode.toUpperCase())}</span>
+          <div class="simple-field">
+            <div class="simple-inline-label">${tx('Console profile')}</div>
+            <div class="simple-pills cols-3">
+              ${pill('console', 'series-s', 'Series S', consoleProfile === 'series-s')}
+              ${pill('console', 'series-x', 'Series X', consoleProfile === 'series-x')}
+              ${pill('console', 'ps5-pro', 'PS5 Pro', consoleProfile === 'ps5-pro')}
+            </div>
           </div>
-          <p class="simple-card-desc">${tx('Smoothly multiplies frame rate without lowering graphics.')}</p>
-          <div class="simple-pills cols-4">
-            ${pill('frame_generation', 'off', t('Off'), fgMode === 'off')}
-            ${pill('frame_generation', '2x', '2×', fgMode === '2x', fgOpts.get('2x'))}
-            ${pill('frame_generation', '3x', '3×', fgMode === '3x', fgOpts.get('3x'))}
-            ${pill('frame_generation', '4x', '4×', fgMode === '4x', fgOpts.get('4x'))}
+
+          <div class="simple-field">
+            <div class="simple-inline-label">${tx('Upscaling & Sharpness')}</div>
+            <div class="simple-pills cols-4">
+              ${pill('upscaler_mode', 'native', t('Native'), upMode === 'native')}
+              ${pill('upscaler_mode', 'quality', t('Quality'), upMode === 'quality' || upMode === 'ultra quality')}
+              ${pill('upscaler_mode', 'balanced', t('Balanced'), upMode === 'balanced')}
+              ${pill('upscaler_mode', 'performance', t('Max FPS'), upMode === 'performance' || upMode === 'ultra performance')}
+            </div>
+          </div>
+
+          <div class="simple-field">
+            <div class="simple-inline-label">${tx('Frame generation')}</div>
+            <div class="simple-pills cols-4">
+              ${pill('frame_generation', 'off', t('Off'), fgMode === 'off')}
+              ${pill('frame_generation', '2x', '2×', fgMode === '2x', fgOpts.get('2x'))}
+              ${pill('frame_generation', '3x', '3×', fgMode === '3x', fgOpts.get('3x'))}
+              ${pill('frame_generation', '4x', '4×', fgMode === '4x', fgOpts.get('4x'))}
+            </div>
+          </div>
+
+          <div class="simple-field">
+            <div class="simple-inline-label">${tx('Render engine')}</div>
+            <div class="simple-pills cols-2">
+              ${pill('renderer', 'normal', t('Normal (Stable)'), renderer === 'normal')}
+              ${pill('renderer', 'native', t('Native (PC)'), renderer === 'native', !nativeAvailable && renderer !== 'native')}
+            </div>
+            ${nativeReason ? `<p class="simple-card-warn">${esc(t(nativeReason))}</p>` : ''}
           </div>
         </section>
 
@@ -269,6 +272,7 @@ export function renderSimpleSettings(): string {
             <h3>${tx('Screen & FPS cap')}</h3>
             <span class="simple-tag">${esc(fpsVal)} FPS</span>
           </div>
+
           <div class="simple-inline-row">
             <label for="simple-resolution">${tx('Resolution')}</label>
             <select id="simple-resolution" class="input simple-select" data-simple-select="resolution">
@@ -278,57 +282,24 @@ export function renderSimpleSettings(): string {
               ).join('')}</optgroup>`).join('')}
             </select>
           </div>
+
           <label class="simple-toggle-row">
             <span>${tx('Ultrawide')} (21:9)</span>
             <input type="checkbox" class="switch" data-simple-toggle="ultrawide"${state.config.launch.ultrawide ? ' checked' : ''}>
           </label>
-          <div class="simple-pills cols-4">
-            ${pill('frame_rate', '30', '30', fpsVal === '30')}
-            ${pill('frame_rate', '40', '40', fpsVal === '40')}
-            ${pill('frame_rate', '60', '60', fpsVal === '60')}
-            ${pill('frame_rate', '120', '120', fpsVal === '120')}
-          </div>
-        </section>
 
-        <section class="simple-card">
-          <div class="simple-card-head">
-            <h3>${tx('Speed & Overlay')}</h3>
-            <span class="simple-tag">${async5On ? 'Async ON' : 'Auto'}</span>
-          </div>
-          <label class="simple-toggle-row" title="${tx('Keeps GPU pipelines running in parallel for higher native FPS.')}">
-            <div>
-              <strong>${tx('Async Compute (5 threads)')}</strong>
-              <small>${tx('Keeps GPU pipelines running in parallel for higher native FPS.')}</small>
+          <div class="simple-field">
+            <div class="simple-inline-label">${tx('Frame rate cap')}</div>
+            <div class="simple-pills cols-4">
+              ${pill('frame_rate', '30', '30', fpsVal === '30')}
+              ${pill('frame_rate', '40', '40', fpsVal === '40')}
+              ${pill('frame_rate', '60', '60', fpsVal === '60')}
+              ${pill('frame_rate', '120', '120', fpsVal === '120')}
             </div>
-            <input type="checkbox" class="switch" data-simple-toggle="async5"${async5On ? ' checked' : ''}>
-          </label>
-          <label class="simple-toggle-row">
-            <span>${tx('Low Latency')} (${isAmdGpu() ? 'Anti-Lag 2' : 'NVIDIA Reflex'})</span>
-            <input type="checkbox" class="switch" data-simple-toggle="low_latency"${lowLatOn ? ' checked' : ''}>
-          </label>
-          <div class="simple-inline-label">${tx('FPS Counter')}</div>
-          <div class="simple-pills cols-3">
-            ${pill('perf_overlay', 'off', t('Off'), hudVal === 'off')}
-            ${pill('perf_overlay', 'simple', t('Simple'), hudVal === 'simple')}
-            ${pill('perf_overlay', 'full', t('Full'), hudVal === 'full')}
           </div>
-        </section>
 
-        <section class="simple-card">
-          <div class="simple-card-head">
-            <h3>${tx('Look & Setup')}</h3>
-          </div>
-          <div class="simple-swatches" role="group" aria-label="${tx('Theme')}">
-            ${PALETTE_PRESETS.map(p => `
-              <button type="button" class="simple-swatch${activePreset === p.id ? ' is-active' : ''}"
-                data-simple-theme="${esc(p.id)}" title="${esc(p.name)}" aria-pressed="${activePreset === p.id}">
-                <span class="simple-swatch-dot" style="background:${esc(p.tokens.bg)};border-color:${esc(p.tokens.accent)}">
-                  <i style="background:${esc(p.tokens.accent)}"></i>
-                </span>
-                <span>${esc(p.name)}</span>
-              </button>
-            `).join('')}
-          </div>
+          <div class="simple-divider"></div>
+
           <div class="simple-inline-row">
             <label for="simple-lang">${tx('Language')}</label>
             <select id="simple-lang" class="input simple-select" data-simple-select="language">
@@ -337,19 +308,67 @@ export function renderSimpleSettings(): string {
               ).join('')}
             </select>
           </div>
+        </section>
+
+        <section class="simple-card">
+          <div class="simple-card-head">
+            <h3>${tx('Speed & Overlay')}</h3>
+            <span class="simple-tag">${async5On ? 'Async ON' : 'Auto'}</span>
+          </div>
+
+          <label class="simple-toggle-row" title="${tx('Keeps GPU pipelines running in parallel for higher native FPS.')}">
+            <div>
+              <strong>${tx('Async Compute (5 threads)')}</strong>
+              <small>${tx('Keeps GPU pipelines running in parallel for higher native FPS.')}</small>
+            </div>
+            <input type="checkbox" class="switch" data-simple-toggle="async5"${async5On ? ' checked' : ''}>
+          </label>
+
+          <label class="simple-toggle-row">
+            <span>${tx('Low Latency')} (${isAmdGpu() ? 'Anti-Lag 2' : 'NVIDIA Reflex'})</span>
+            <input type="checkbox" class="switch" data-simple-toggle="low_latency"${lowLatOn ? ' checked' : ''}>
+          </label>
+
+          <div class="simple-field">
+            <div class="simple-inline-label">${tx('FPS Counter')}</div>
+            <div class="simple-pills cols-3">
+              ${pill('perf_overlay', 'off', t('Off'), hudVal === 'off')}
+              ${pill('perf_overlay', 'simple', t('Simple'), hudVal === 'simple')}
+              ${pill('perf_overlay', 'full', t('Full'), hudVal === 'full')}
+            </div>
+          </div>
+        </section>
+
+        <section class="simple-card">
+          <div class="simple-card-head">
+            <h3>${tx('Launcher')}</h3>
+          </div>
+
+          <div class="simple-field">
+            <div class="simple-inline-label">${tx('Theme')}</div>
+            <div class="simple-swatches cols-2" role="group" aria-label="${tx('Theme')}">
+              ${MOONSHINE_THEMES.map(({ id, label, preset }) => {
+                const active = id === 'paper' ? isLightTheme : !isLightTheme
+                return `
+                  <button type="button" class="simple-swatch${active ? ' is-active' : ''}"
+                    data-simple-theme="${esc(id)}" aria-pressed="${active}">
+                    <span class="simple-swatch-dot" style="background:${esc(preset.tokens.bg)};border-color:${esc(preset.tokens.fg)}"></span>
+                    <span>${tx(label)}</span>
+                  </button>`
+              }).join('')}
+            </div>
+          </div>
+
           <div class="simple-path-row">
             <span class="simple-path-text" title="${esc(gameDir)}">${tx('Game folder')}: <b><bdi>${esc(gameDir)}</bdi></b></span>
             <button type="button" class="btn sm ghost" data-simple-action="pick-game">${tx('Change')}</button>
           </div>
+
           <button type="button" class="btn sm ghost simple-controls-link" data-simple-action="open-controls">
             ${tx('Controls & Keybinds')} →
           </button>
         </section>
       </div>
-
-      <p class="simple-footnote">
-        ${tx('Switch to Pro mode to access all 150+ advanced and experimental settings.')}
-      </p>
     </div>
   `
 }
@@ -369,7 +388,9 @@ export async function handleSimpleSettingsClick(
   if (pillBtn && !pillBtn.disabled) {
     const key = pillBtn.dataset.simpleSet!
     const val = pillBtn.dataset.simpleVal!
-    if (key === 'renderer') {
+    if (key === 'console') {
+      applyConsoleProfile(val)
+    } else if (key === 'renderer') {
       state.config.launch.renderer = val === 'native' ? 'native' : 'normal'
       await saveConfig(t('Render engine'))
     } else if (key === 'upscaler_mode') {

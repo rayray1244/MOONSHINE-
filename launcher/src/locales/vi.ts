@@ -2582,4 +2582,9 @@ export default {
   "Switch to Pro mode to access all 150+ advanced and experimental settings.": "Chuyển sang Chế độ Pro để mở toàn bộ 150+ tùy chỉnh nâng cao.",
   "MOONSHINE {0} is available": "Đã có MOONSHINE {0}",
   "MOONSHINE will verify the download against the SHA-256 checksum from {0}.": "MOONSHINE sẽ tải xuống và cài đặt từ {0}.",
+  "Dark": "Tối",
+  "Light": "Sáng",
+  "Graphics & FPS": "Đồ họa & FPS",
+  "Frame rate cap": "Giới hạn FPS",
+  "Tools": "Công cụ",
 } satisfies Record<string, string>

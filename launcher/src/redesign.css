@@ -2109,29 +2109,56 @@
   }
 }
 
-/* MOONSHINE clean nav hierarchy: Play · RP Servers · Settings lead;
- * utility tabs (Saves · Mods · System) sit calmly behind a hairline divider. */
-.app-frame .nav #tab-Saves {
+/* MOONSHINE minimal nav: Play · Settings · Saves center pill;
+ * RP Servers, Mods, System & GitHub sit cleanly as compact right-side icons. */
+.nav-tools {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.app-frame .nv-icon {
   position: relative;
-  margin-inline-start: 10px;
+  display: inline-grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 19px;
+  background: color-mix(in srgb, var(--night) 80%, transparent);
+  color: color-mix(in srgb, var(--day) 78%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--day) 14%, transparent);
+  cursor: pointer;
+  transition: background-color 0.16s, color 0.16s, transform 0.16s var(--ease);
 }
-.app-frame .nav #tab-Saves::before {
-  content: '';
+.app-frame .nv-icon svg {
+  width: 17px;
+  height: 17px;
+}
+.app-frame .nv-icon:hover {
+  background: var(--nearer);
+  color: var(--day);
+  transform: translateY(-1px);
+}
+.app-frame .nv-icon[aria-selected='true'] {
+  background: var(--day);
+  color: var(--night);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--night) 35%, transparent);
+}
+.app-frame .nv-icon .badge {
   position: absolute;
-  inset-inline-start: -6px;
-  top: 24%;
-  bottom: 24%;
-  width: 1px;
-  background: color-mix(in srgb, var(--day) 22%, transparent);
-  pointer-events: none;
+  top: -3px;
+  right: -3px;
+  min-width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0 4px;
+  font-size: 10px;
 }
-.app-frame .nav #tab-Saves[aria-selected='false'],
-.app-frame .nav #tab-Mods[aria-selected='false'],
-.app-frame .nav #tab-System[aria-selected='false'] {
-  opacity: 0.72;
-}
-.app-frame .nav #tab-Saves:hover,
-.app-frame .nav #tab-Mods:hover,
-.app-frame .nav #tab-System:hover {
-  opacity: 1;
+.app-frame .hub-link.nv-icon-link {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 19px;
 }

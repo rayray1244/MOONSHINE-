@@ -74,7 +74,7 @@ fn empty_config_has_the_windows_wire_defaults() {
         "rainFixDefaultV090": true,
         "language": "auto",
         "rememberWindowState": true,
-        "theme": {"preset": "ember", "colors": {}},
+        "theme": {"preset": "obsidian", "colors": {}},
         "paths": {
             "gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",
             "bindings": "", "shaderReplace": "", "modsDir": ""

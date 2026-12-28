@@ -2636,4 +2636,9 @@ export default {
   "Switch to Pro mode to access all 150+ advanced and experimental settings.": "切換至專業模式即可存取全部 150+ 進階與實驗性設定。",
   "MOONSHINE {0} is available": "MOONSHINE {0} 現已推出",
   "MOONSHINE will verify the download against the SHA-256 checksum from {0}.": "MOONSHINE 將從 {0} 下載並安裝更新。",
+  "Dark": "深色",
+  "Light": "淺色",
+  "Graphics & FPS": "畫面與幀率",
+  "Frame rate cap": "幀率上限",
+  "Tools": "工具",
 } satisfies Record<string, string>

@@ -117,6 +117,9 @@ import './redesign.css'
 import './splash.css'
 import { showRow, stepRow } from './pages/settings/selector'
 import { handleSimpleSettingsChange, handleSimpleSettingsClick, setProSettings } from './pages/settings/simple'
+import { enableMoonshineBrand } from './i18n'
+
+enableMoonshineBrand()
 
 function wireEvents(): void {
   app.addEventListener('click', async event => {

@@ -2611,4 +2611,9 @@ export default {
   "Switch to Pro mode to access all 150+ advanced and experimental settings.": "150개 이상의 고급 및 실험적 설정을 보려면 프로 모드로 전환하세요.",
   "MOONSHINE {0} is available": "MOONSHINE {0} 업데이트 가능",
   "MOONSHINE will verify the download against the SHA-256 checksum from {0}.": "MOONSHINE이 {0}에서 다운로드하여 설치합니다.",
+  "Dark": "다크",
+  "Light": "라이트",
+  "Graphics & FPS": "그래픽 및 FPS",
+  "Frame rate cap": "FPS 제한",
+  "Tools": "도구",
 } satisfies Record<string, string>

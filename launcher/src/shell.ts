@@ -43,7 +43,7 @@ import {
 } from './pages/system'
 import {
   CORE_TOKEN_KEYS,
-  PALETTE_PRESETS,
+  MOONSHINE_THEMES,
   THEME_TOKENS,
   applyThemeToDocument,
   buildThemeForPreset,
@@ -307,10 +307,10 @@ function drawPaletteDrawer(): void {
   const custom = hasCustomTokenOverrides(state.config.theme)
   const resolved = resolveEffectiveTokens(state.config.theme)
 
-  const presetsHtml = PALETTE_PRESETS.map(preset => {
-    const isPressed = preset.id === activePreset && !custom
+  const presetsHtml = MOONSHINE_THEMES.map(({ id, label, preset }) => {
+    const isPressed = id === activePreset && !custom
     return `
-      <button type="button" class="preset-card" id="preset-${preset.id}" data-preset="${preset.id}" aria-pressed="${isPressed}">
+      <button type="button" class="preset-card" id="preset-${id}" data-preset="${id}" aria-pressed="${isPressed}">
         <span class="preset-card-left">
           <span class="preset-chip" aria-hidden="true">
             <span style="background:${preset.tokens.bg}"></span>
@@ -318,8 +318,7 @@ function drawPaletteDrawer(): void {
             <span style="background:${preset.tokens.accent}"></span>
           </span>
           <span>
-            <span class="preset-name">${tx(preset.name)}</span><br>
-            <span class="preset-tagline">${tx(preset.tagline)}</span>
+            <span class="preset-name">${tx(label)}</span>
           </span>
         </span>
         <span class="preset-check">${icons.check}</span>
@@ -368,7 +367,7 @@ function drawPaletteDrawer(): void {
 
   if (resetBtn) {
     resetBtn.textContent = custom ? t('Reset Overrides') : t('Reset Default')
-    resetBtn.disabled = !custom && activePreset === 'ember'
+    resetBtn.disabled = !custom && activePreset === 'obsidian'
   }
 }
 
@@ -412,7 +411,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   const resetBtn = el<HTMLButtonElement>('palette-reset-btn')
   if (resetBtn) {
     resetBtn.textContent = custom ? t('Reset Overrides') : t('Reset Default')
-    resetBtn.disabled = !custom && activePreset === 'ember'
+    resetBtn.disabled = !custom && activePreset === 'obsidian'
   }
 
   scheduleColorSave()
@@ -476,7 +475,7 @@ export function positionMarks(): void {
 function markPlace(): void {
   const canvas = el('canvas')
   if (canvas) canvas.dataset.screen = state.tab
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.nav [role="tab"][data-tab]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.top [role="tab"][data-tab]')) {
     const selected = btn.dataset.tab === primaryTab()
     btn.setAttribute('aria-selected', String(selected))
     btn.tabIndex = selected ? 0 : -1
@@ -927,7 +926,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'palette-reset': {
       const activePreset = detectActivePreset(state.config.theme)
       const custom = hasCustomTokenOverrides(state.config.theme)
-      state.config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('ember')
+      state.config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('obsidian')
       applyThemeToDocument(state.config.theme)
       drawPaletteDrawer()
       updatePaletteTrigger()
@@ -1173,18 +1172,22 @@ function mountShell(): void {
       </div>
 
       <header class="top" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region><img class="brand-mark" src="/brand/icon.svg" alt="" width="36" height="36" draggable="false"><b data-tauri-drag-region>MOONSHINE</b><span class="brand-tag" data-tauri-drag-region>VI</span></div>
+        <div class="brand" data-tauri-drag-region><img class="brand-mark" src="/brand/icon.svg" alt="" width="34" height="34" draggable="false"><b data-tauri-drag-region>MOONSHINE</b></div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
-          ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="page-${id}"
-            aria-selected="${id === primaryTab()}">${tx(pages[id].label)}
-            ${id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>' : ''}
-          </button>`).join('')}
+          ${(['Play', 'Settings', 'Saves'] as Tab[]).map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="page-${id}"
+            aria-selected="${id === primaryTab()}">${tx(pages[id].label)}</button>`).join('')}
         </nav>
         <div class="grow" data-tauri-drag-region></div>
-        <button type="button" class="hub-link" data-action="open-link" data-link="project" aria-label="${hubTitle}" title="${hubTitle}">
-          <span dir="ltr">GitHub</span>${icons.external}
-        </button>
+        <div class="nav-tools" role="group" aria-label="${tx('Tools')}">
+          ${(['Servers', 'Mods', 'System'] as Tab[]).map(id => `<button type="button" class="nv-icon" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="page-${id}"
+            aria-selected="${id === primaryTab()}" aria-label="${tx(pages[id].label)}" title="${tx(pages[id].label)}">${pages[id].icon}${
+              id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>' : ''
+            }</button>`).join('')}
+          <button type="button" class="hub-link nv-icon-link" data-action="open-link" data-link="project" aria-label="${hubTitle}" title="${hubTitle}">
+            ${icons.external}
+          </button>
+        </div>
       </header>
       <div class="notices" id="notices">
         <div class="notice error" id="core-mismatch" role="alert" hidden></div>

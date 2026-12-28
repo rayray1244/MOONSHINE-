@@ -1,5 +1,26 @@
 import type { Language } from './types'
 
+let moonshineBrandActive = false
+
+export function enableMoonshineBrand(): void {
+  moonshineBrandActive = true
+}
+
+export function brandDisplay(text: string): string {
+  if (!text) return text
+  return text
+    .replace(/(?<![\\/])\bvodka-continued-win64\.zip\b/gi, 'MOONSHINE-Portable.zip')
+    .replace(/(?<![\\/])\bvodka-continued-launcher\.exe\b/gi, 'moonshine-launcher.exe')
+    .replace(/(?<![\\/])\bvodka-continued\.exe\b/gi, 'moonshine.exe')
+    .replace(/\bVodka Continued\b/gi, 'MOONSHINE')
+    .replace(/(?<![\\/])\bVODKA\b(?![\\/])/g, 'MOONSHINE')
+    .replace(/(?<![\\/])Водк[аиеуой](?![\p{L}\p{N}_\\/])/gu, 'MOONSHINE')
+}
+
+export function applyMoonshineBrand(text: string): string {
+  return moonshineBrandActive ? brandDisplay(text) : text
+}
+
 export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
   ['auto', 'Follow system language'],
   ['en', 'English'],
@@ -85,8 +106,9 @@ export function listSeparator(): string {
 }
 
 export function t(source: string, ...args: (string | number)[]): string {
+  const brand = (s: string) => (typeof applyMoonshineBrand === 'function' ? applyMoonshineBrand(s) : s)
   const text = Object.hasOwn(messages, source) ? messages[source] : source
-  if (!args.length) return text
+  if (!args.length) return brand(text)
   // Keep the two operands together in an RTL sentence. The inner isolates
   // still protect each operand (including Arabic digits and localized units).
   const template = language === 'ar'
@@ -100,6 +122,6 @@ export function t(source: string, ...args: (string | number)[]): string {
   })
   // Runtime downloads also join two separately formatted sizes with a slash.
   // Keep each value with its unit and the separator between two LTR runs.
-  if (language === 'ar' && /^\{0\} (?:[KMG]i?)?B$/.test(source)) return '\u200e\u2066' + formatted + '\u2069\u200e'
-  return formatted
+  if (language === 'ar' && /^\{0\} (?:[KMG]i?)?B$/.test(source)) return brand('\u200e\u2066' + formatted + '\u2069\u200e')
+  return brand(formatted)
 }

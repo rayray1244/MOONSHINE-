@@ -249,6 +249,12 @@ const LEGACY_PRESETS: PalettePreset[] = [
 ]
 
 const ALL_PRESETS = [...PALETTE_PRESETS, ...LEGACY_PRESETS]
+
+/** Minimal 2-theme picker exposed in MOONSHINE: Dark (Black) and Light (White). */
+export const MOONSHINE_THEMES: readonly { id: 'obsidian' | 'paper'; label: string; preset: PalettePreset }[] = [
+  { id: 'obsidian', label: 'Dark', preset: PALETTE_PRESETS.find(p => p.id === 'obsidian')! },
+  { id: 'paper', label: 'Light', preset: PALETTE_PRESETS.find(p => p.id === 'paper')! },
+]
 const HEX_RE = /^#[\da-f]{6}$/i
 
 export function isValidHex(value: string): boolean {
@@ -279,7 +285,7 @@ export function detectActivePreset(theme: Theme): PresetId {
   const found = ALL_PRESETS.find(
     preset => preset.id !== 'ink' && preset.backendPreset === theme.preset,
   )
-  return found ? found.id : 'ember'
+  return found ? found.id : 'obsidian'
 }
 
 export function hasCustomTokenOverrides(theme: Theme): boolean {
