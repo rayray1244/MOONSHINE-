@@ -1,0 +1,1099 @@
+// VODKA Continued, 2026-12-28. Check standalone generation choices against the installed SDK.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// VODKA Continued, 2026-12-27. Report only the current standalone play log.
+// VODKA Continued, 2026-12-27. Identify the Normal renderer setting on startup failure.
+// VODKA Continued, 2026-12-27. Opt into the saved desktop bindings (main 8b3fad8e).
+// VODKA Continued, 2026-12-27. Port the desktop controller-only switch (main 91e3fde5).
+// VODKA Continued, 2026-12-27. Supervise replacements and report their actual exit status.
+// VODKA Continued, 2026-12-27. Pass the desktop stop event to native play alone.
+// VODKA Continued, 2026-12-27. Keep the play lock through native restarts.
+// VODKA Continued, 2026-12-27. Read selected launch values from an explicit desktop configuration.
+// VODKA Continued, 2026-12-27. Accept the DirectStorage texture cache limit for native play.
+// VODKA Continued, 2026-12-27. Forward the original launcher's memory budgets to native play.
+// VODKA Continued, 2026-12-26. Opt in to GPU crash diagnostics for one launch.
+// VODKA Continued, 2026-12-26. Adapted ClemEsBot1's drive path fix for the runtime alone.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/29fe57ff60d60de6b1627ae02db7b678573e9566
+// VODKA Continued, 2026-12-26. Learned pipeline warmup inspired by Nyutt, Hustler PR 2 (GPL-3.0-or-later).
+// https://git.gtahub.st/skodar/CoinTosser/pulls/2 at 5bf114b3874421cdaf37449dabb40c0758f8686b
+// VODKA Continued, 2026-12-26. Remember the NVIDIA choice per prepared generation.
+//! Opt-in Windows launcher. It never starts the default renderer or writes into the installation.
+use std::env;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+mod family;
+#[path = "../../../restart.rs"]
+pub mod restart;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const PROGRAM: &str = "game_scarlett_master.exe";
+const DEFAULT_DSTORAGE_GB: u64 = 15;
+#[path = "../../../dlss_int8.rs"]
+mod int8;
+
+const USAGE: &str = "vodka-native plan|prepare|play <game folder> [--nvidia | --no-nvidia] [--mfg | --dlss-int8 MODE [--dlss-int8-fg]] [--resolution auto|WIDTHxHEIGHT] [--mods] [--fetch] [--allow-nvidia-profile] [--warmup-learned] [--dred off|faults|full] [--controller-only[=auto|xbox|playstation] | --bindings FILE] [--shader-progress shown|hidden] [--launcher-config FILE] [--card-budget MB] [--stream-budget MB] [--dstorage-cache-gb GiB]\nUse --launcher-config with plan or play to read desktop resolution, budgets, texture cache, shader progress and manual GPU diagnostics. Native stays on Series X.\nUse --dstorage-cache-gb only with plan or play. Use 0 to bypass the texture disk cache.\nUse memory budgets only with plan or play. Each takes at least 512 MB.\nUse --bindings with standalone plan or play for an existing absolute .ini file. In-game edits write to this file.\nUse --controller-only only with plan or play. Omit the icon style to keep native prompts.\nUse --dred only with plan or play. Full diagnostics can slow the game.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.\nFor standalone plan or play only, --mfg or --dlss-int8 requires NVIDIA preparation and the matching verified SDK package. Modes are auto-precision, auto-performance, m-int8, m-perf, l-int8 and l-perf. Add --dlss-int8-fg for INT8 frame generation.\nPrepare with --nvidia to remember NVIDIA support. Plan or play with --no-nvidia to skip it once.\nStandalone play loads DLL and ASI mods beside the generated program only with --mods. Use a launcher resolution preset.";
+const TOOLS: [&str; 4] = [
+    "hustler.exe",
+    "hustler_game.dll",
+    "shadermaker.exe",
+    "packtool.exe",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Plan,
+    Prepare,
+    Play,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Helper {
+    Mfg,
+    Int8 { mode: String, generation: bool },
+}
+
+impl Helper {
+    fn package(&self) -> &'static str {
+        match self {
+            Self::Mfg => "mfg",
+            Self::Int8 { .. } => "dlss-int8",
+        }
+    }
+
+    fn configure(&self, cmd: &mut Command, sdk: &Path) {
+        let dir = sdk.join(self.package());
+        match self {
+            Self::Mfg => {
+                cmd.env("LARP_MFG_UNLOCKER", dir.join("MFGUnlocker.dll"));
+            }
+            Self::Int8 { mode, generation } => {
+                cmd.env("LARP_DLSS_INT8", mode)
+                    .env("LARP_DLSS_INT8_DIR", dir)
+                    .env("LARP_DLSS_INT8_FG", if *generation { "1" } else { "0" });
+            }
+        }
+    }
+}
+
+// VODKA Continued, 2026-12-27. Carry the saved shader progress choice from main (8c65543e).
+struct Session {
+    action: Action,
+    bin: PathBuf,
+    game: PathBuf,
+    root: PathBuf,
+    resolution: String,
+    // Package selection is part of the preparation key. A one-run opt-out
+    // must still validate every file in the prepared generation.
+    nvidia: bool,
+    skip_nvidia: bool,
+    helper: Option<Helper>,
+    optional: Vec<&'static str>,
+    fetch: bool,
+    profile: bool,
+    warmup: bool,
+    mods: bool,
+    /// Started by VODKA's launcher, with the player's settings in its variables.
+    hosted: bool,
+    desktop_stop: Option<String>,
+    bindings: Option<PathBuf>,
+    controller_only: Option<&'static str>,
+    dred: Option<&'static str>,
+    hide_pipeline_banner: bool,
+    card_budget: Option<u64>,
+    stream_budget: Option<u64>,
+    dstorage_gb: u64,
+    /// Windows' own Direct3D is too old to ask the card and to make the shaders with.
+    windows_10: bool,
+}
+
+/// Windows before 11 24H2 (build 26100), whose own Direct3D has no enhanced barriers. The pull request that brought this tried it on Windows 10.
+#[cfg(windows)]
+fn windows_10() -> bool {
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    let mut version = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    // SAFETY: a structure of ours with its size in it.
+    let status = unsafe { windows_sys::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+    status >= 0 && version.dwBuildNumber < 26100
+}
+
+#[cfg(not(windows))]
+fn windows_10() -> bool {
+    false
+}
+
+// The active profile lives in launch. The profiles map only holds inactive
+// snapshots. Never take paths, arbitrary environment variables or permissions
+// from the desktop configuration.
+#[derive(serde::Deserialize)]
+struct Desktop<'a> {
+    #[serde(borrow)]
+    launch: &'a serde_json::value::RawValue,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Launch {
+    resolution: String,
+    card_budget: Option<u64>,
+    stream_budget: Option<u64>,
+    dstorage_cache_gb: Option<u64>,
+    gpu_crash_diagnostics: bool,
+    hide_pipeline_banner: bool,
+}
+
+impl Default for Launch {
+    fn default() -> Self {
+        Self {
+            resolution: "default".into(),
+            card_budget: None,
+            stream_budget: None,
+            dstorage_cache_gb: None,
+            gpu_crash_diagnostics: false,
+            hide_pipeline_banner: false,
+        }
+    }
+}
+
+fn desktop_launch(path: &str) -> Result<Launch> {
+    const LIMIT: u64 = 8 << 20;
+    let file = File::open(path).map_err(|_| "Cannot open launcher-config.json.")?;
+    if !file.metadata()?.is_file() {
+        return Err("Choose a regular launcher-config.json file.".into());
+    }
+    let mut data = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > LIMIT {
+        return Err("Launcher configuration exceeds 8 MiB.".into());
+    }
+    // Accept the same Windows byte order marks as the desktop launcher.
+    // Require objects at both levels. Serde also accepts positional arrays
+    // for structs, which could give unrelated values a meaning here.
+    let invalid =
+        "Invalid launcher-config.json. Save the active profile in the desktop launcher first.";
+    let json = std::str::from_utf8(&data)
+        .map_err(|_| invalid)?
+        .trim_start_matches('\u{feff}');
+    if !json.trim_start().starts_with('{') {
+        return Err(invalid.into());
+    }
+    let desktop: Desktop = serde_json::from_str(json).map_err(|_| invalid)?;
+    if !desktop.launch.get().starts_with('{') {
+        return Err(invalid.into());
+    }
+    // Never echo the contents of a private configuration in a parse error.
+    serde_json::from_str(desktop.launch.get()).map_err(|_| invalid.into())
+}
+
+const BUDGET_ERROR: &str =
+    "Expected a memory budget in whole MB, at least 512 and small enough to fit in bytes.";
+const CACHE_ERROR: &str = "Expected a whole DirectStorage cache size in GiB from 0 to 17179869183.";
+
+fn number(text: Option<&str>, error: &'static str) -> Result<u64> {
+    text.and_then(|v| v.parse().ok())
+        .ok_or_else(|| error.into())
+}
+
+/// The launcher reads these two: until the second one it shows the preparation, not a running game (`native.rs` there).
+const PREPARING: &str = "Preparing now.";
+const STARTING: &str = "Starting the game.";
+
+/// What the runtime keeps in case the card stops. The full record costs speed, so it is only for a player or a launcher that asks for it (after
+/// a run that ended that way). Otherwise it is the address the card could not read, which costs next to nothing.
+fn card_record(hosted: bool, asked: Option<&str>) -> &'static str {
+    match asked.map(str::trim) {
+        Some("hw") if hosted => "hw",
+        Some(asked) if hosted && !["", "0", "off"].contains(&asked) => "1",
+        _ => "faults",
+    }
+}
+
+fn child(exe: &Path, cwd: &Path, hosted: bool) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(cwd);
+    for (key, _) in env::vars_os() {
+        if isolated(&key) && !(hosted && is_launchers(&key)) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
+/// What the player chose in VODKA's launcher. (Not what steers a renderer: those are other switches here.)
+fn is_launchers(key: &OsStr) -> bool {
+    let key = key.to_string_lossy().to_ascii_uppercase();
+    key.starts_with("LARP_")
+        && ![
+            "LARP_PC_",
+            "LARP_D3D12_",
+            "LARP_CACHE_DIR",
+            "LARP_GAME_DIR",
+        ]
+        .iter()
+        .any(|p| key.starts_with(p))
+}
+
+fn isolated(key: &OsStr) -> bool {
+    let key = key.to_string_lossy().to_ascii_uppercase();
+    ["LARP_", "HUSTLER_", "VODKA_NATIVE_"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+fn run(cmd: &mut Command) -> Result<()> {
+    let status = cmd
+        .status()
+        .map_err(|err| format!("Cannot start {:?}: {err}", cmd.get_program()))?;
+    if !status.success() {
+        return Err(format!("{:?} exited with {status}", cmd.get_program()).into());
+    }
+    Ok(())
+}
+
+// Windows can reuse a PID. Never truncate evidence from an earlier session.
+fn play_log(root: &Path) -> io::Result<(String, File)> {
+    let pid = std::process::id();
+    let name = format!("play-{pid}.log");
+    match File::create_new(root.join(&name)) {
+        Ok(file) => Ok((name, file)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let name = format!("play-{pid}-{stamp}.log");
+            let file = File::create_new(root.join(&name))?;
+            Ok((name, file))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// A matching runtime asks this helper to start the next game after the old
+// one exits. Keep one lock and log, but wait for every process in the chain.
+fn play(
+    command: impl FnMut(Option<&str>) -> Command,
+    mut log: Option<(String, File)>,
+    mut verify: impl FnMut() -> io::Result<()>,
+) -> Result<()> {
+    let mut log_error = None;
+    let status = restart::supervise(command, |mut cmd| {
+        // A replacement starts a new process against the same mutable SDK.
+        verify()?;
+        match log.as_mut() {
+            Some((_, log)) => play_once(cmd, log, &mut log_error),
+            None => cmd.status(),
+        }
+    });
+    // A failed game can still have useful output. Check the open file even
+    // on a supervision error, and never print the player's account path.
+    if let Some((name, file)) = log
+        && file.metadata().is_ok_and(|m| m.len() != 0)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            io::stderr(),
+            r"Play log for this launch: %LOCALAPPDATA%\VodkaContinued\Native\{name}"
+        );
+        if log_error.is_some() {
+            let _ = writeln!(io::stderr(), "The play log may be incomplete.");
+        }
+    }
+    let status = status?;
+    if !status.success() {
+        return Err(format!("Native game exited with {status}").into());
+    }
+    if let Some(error) = log_error {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn play_once(
+    mut cmd: Command,
+    log: &mut File,
+    log_error: &mut Option<io::Error>,
+) -> io::Result<std::process::ExitStatus> {
+    let (mut reader, writer) = io::pipe()?;
+    let mut game = cmd.stdout(writer.try_clone()?).stderr(writer).spawn()?;
+    // Drain descendants too, including games with the older restart path.
+    drop(cmd);
+    if log_error.is_none() {
+        *log_error = io::copy(&mut reader, log).err();
+    }
+    if log_error.is_some() {
+        // A full disk must not discard a restart or release the session lock.
+        let _ = io::copy(&mut reader, &mut io::sink());
+    }
+    game.wait()
+}
+
+fn digest(paths: &[PathBuf], extra: &[u8]) -> Result<String> {
+    let mut sum = blake3::Hasher::new();
+    sum.update(extra);
+    for path in paths {
+        let mut file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let size = file.metadata()?.len();
+        if size == 0 {
+            return Err(format!("{} is empty", path.display()).into());
+        }
+        sum.update(&size.to_le_bytes());
+        if io::copy(&mut file, &mut sum)? != size {
+            return Err("File changed during validation".into());
+        }
+    }
+    Ok(sum.finalize().to_hex().to_string())
+}
+
+fn lock(root: &Path) -> Result<File> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("session.lock"))?;
+    file.try_lock()
+        .map_err(|e| format!("Another native session may be running ({e})"))?;
+    Ok(file)
+}
+
+fn output_hash(dir: &Path) -> Result<String> {
+    digest(
+        &["larp.exe", "hustler_game.dll", "render.pack"].map(|f| dir.join(f)),
+        b"vodka-native-v1",
+    )
+}
+
+// Each preparation writes a new generation. This file is the only publication point.
+fn publish(root: &Path, id: &str, key: &str, output: &str, nvidia: bool) -> Result<()> {
+    let path = root.join("current.new");
+    let choice = if nvidia { "nvidia\n" } else { "" };
+    fs::write(&path, format!("{id}\n{key}\n{output}\n{choice}"))?;
+    File::options().write(true).open(&path)?.sync_all()?;
+    fs::rename(path, root.join("current"))?;
+    Ok(())
+}
+
+struct Generation {
+    dir: PathBuf,
+    key: String,
+    output: String,
+    nvidia: bool,
+}
+
+impl Generation {
+    // Read the choice and the hashes from the same atomic publication.
+    // Earlier three-line records still require an explicit --nvidia.
+    fn read(root: &Path) -> Result<Option<Self>> {
+        let note = match fs::read_to_string(root.join("current")) {
+            Ok(note) => note,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let invalid = "Invalid native generation. Run prepare again.";
+        let mut lines = note.lines();
+        let id = lines.next().ok_or(invalid)?;
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid.into());
+        }
+        let key = lines.next().ok_or(invalid)?.to_owned();
+        let output = lines.next().ok_or(invalid)?.to_owned();
+        let nvidia = match (lines.next(), lines.next()) {
+            (None, None) => false,
+            (Some("nvidia"), None) => true,
+            _ => return Err(invalid.into()),
+        };
+        Ok(Some(Self {
+            dir: root.join(id),
+            key,
+            output,
+            nvidia,
+        }))
+    }
+
+    fn selected(self, key: &str) -> Result<PathBuf> {
+        if self.key != key {
+            return Err("Native inputs or settings changed. Run prepare again. For NVIDIA support, use prepare --nvidia.".into());
+        }
+        if self.output != output_hash(&self.dir)? {
+            return Err("Native files are incomplete or damaged. Run prepare again.".into());
+        }
+        Ok(self.dir)
+    }
+}
+
+// The game's virtual drive expects ordinary Win32 paths. Keep the canonical
+// path for preparation and only shorten a drive path that still resolves
+// to exactly the same folder. UNC and volume prefixes have different rules.
+fn runtime_game_dir(game: &Path, resolve: impl FnOnce(&Path) -> io::Result<PathBuf>) -> &Path {
+    let Some(plain) = game.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return game;
+    };
+    if matches!(plain.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+        && plain.encode_utf16().count() < 260
+        && resolve(Path::new(plain)).is_ok_and(|p| p.as_os_str() == game.as_os_str())
+    {
+        return Path::new(plain);
+    }
+    game
+}
+
+impl Session {
+    fn parse(args: &[String], bin: PathBuf, root: PathBuf) -> Result<Self> {
+        let [action, game, options @ ..] = args else {
+            return Err(USAGE.into());
+        };
+        let action = match action.as_str() {
+            "plan" => Action::Plan,
+            "prepare" => Action::Prepare,
+            "play" => Action::Play,
+            _ => return Err(USAGE.into()),
+        };
+        let mut resolution = None;
+        let mut config = None;
+        let mut profile = false;
+        let mut skip_nvidia = false;
+        let mut helper = None;
+        let mut int8_fg = false;
+        let mut warmup = false;
+        let mut desktop_stop = None;
+        let mut bindings = None;
+        let mut controller_only = None;
+        let mut dred = None;
+        let mut hide_pipeline_banner = None;
+        let mut card_budget = None;
+        let mut stream_budget = None;
+        let mut dstorage_gb = None;
+        let mut mods = false;
+        let (mut nvidia, mut fetch, mut hosted) = (false, false, false);
+        let mut args = options.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            match arg {
+                "--desktop-stop" if action == Action::Play && desktop_stop.is_none() => {
+                    let id = args.next().ok_or(USAGE)?;
+                    if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        return Err(USAGE.into());
+                    }
+                    desktop_stop = Some(id.to_owned());
+                }
+                "--mods" if !mods && action != Action::Prepare => mods = true,
+                "--fetch" if !fetch && action == Action::Prepare => fetch = true,
+                "--warmup-learned" if !warmup && action != Action::Prepare => warmup = true,
+                "--launcher-config" if config.is_none() && action != Action::Prepare => {
+                    config = Some(args.next().ok_or(USAGE)?);
+                }
+                "--dstorage-cache-gb" if dstorage_gb.is_none() && action != Action::Prepare => {
+                    dstorage_gb = Some(number(args.next(), CACHE_ERROR)?);
+                }
+                "--card-budget" if card_budget.is_none() && action != Action::Prepare => {
+                    card_budget = Some(number(args.next(), BUDGET_ERROR)?);
+                }
+                "--stream-budget" if stream_budget.is_none() && action != Action::Prepare => {
+                    stream_budget = Some(number(args.next(), BUDGET_ERROR)?);
+                }
+                "--shader-progress"
+                    if hide_pipeline_banner.is_none() && action != Action::Prepare =>
+                {
+                    hide_pipeline_banner = Some(match args.next() {
+                        Some("shown") => false,
+                        Some("hidden") => true,
+                        _ => return Err(USAGE.into()),
+                    });
+                }
+                "--bindings" if bindings.is_none() && action != Action::Prepare => {
+                    let path = PathBuf::from(args.next().ok_or(USAGE)?);
+                    if !path.is_absolute()
+                        || !path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"))
+                        || !path.is_file()
+                    {
+                        return Err(
+                            "Use an absolute path to an existing .ini file for --bindings.".into(),
+                        );
+                    }
+                    bindings = Some(path);
+                }
+                value
+                    if value.starts_with("--controller-only")
+                        && controller_only.is_none()
+                        && action != Action::Prepare =>
+                {
+                    controller_only = Some(match value {
+                        "--controller-only" => "native",
+                        "--controller-only=auto" => "auto",
+                        "--controller-only=xbox" => "xbox",
+                        "--controller-only=playstation" => "playstation",
+                        _ => return Err(USAGE.into()),
+                    });
+                }
+                "--dred" if dred.is_none() && action != Action::Prepare => {
+                    dred = Some(match args.next() {
+                        Some("off") => None,
+                        Some("faults") => Some("faults"),
+                        Some("full") => Some("1"),
+                        _ => return Err(USAGE.into()),
+                    });
+                }
+                "--mfg" if helper.is_none() => helper = Some(Helper::Mfg),
+                "--dlss-int8" if helper.is_none() => {
+                    let mode = args.next().ok_or(USAGE)?;
+                    if !matches!(int8::dlss_int8_modes(mode), Ok(Some(_))) {
+                        return Err(USAGE.into());
+                    }
+                    helper = Some(Helper::Int8 { mode: mode.to_owned(), generation: false });
+                }
+                "--dlss-int8-fg" if !int8_fg => int8_fg = true,
+                "--nvidia" if !nvidia && !skip_nvidia => nvidia = true,
+                "--no-nvidia" if !nvidia && !skip_nvidia && action != Action::Prepare => {
+                    skip_nvidia = true
+                }
+                "--hosted" if !hosted => hosted = true,
+                "--allow-nvidia-profile" if !profile && action != Action::Prepare => profile = true,
+                "--resolution" if resolution.is_none() => match args.next() {
+                    Some(value) if value == "auto" || larp_game::settings::output_choice(value).is_some() => resolution = Some(value),
+                    _ => return Err(USAGE.into()),
+                },
+                _ => return Err(USAGE.into()),
+            }
+        }
+        if int8_fg {
+            let Some(Helper::Int8 { generation, .. }) = &mut helper else {
+                return Err(USAGE.into());
+            };
+            *generation = true;
+        }
+        if (helper.is_some() && (hosted || skip_nvidia || action == Action::Prepare))
+            || (profile && !nvidia)
+            || (hosted && (fetch || mods))
+            || (bindings.is_some() && (hosted || controller_only.is_some()))
+            || game.is_empty()
+            || !root.is_absolute()
+            || !bin.is_absolute()
+        {
+            return Err(USAGE.into());
+        }
+        // Merge once so explicit options always win, in either order. Apply
+        // the same native range checks to saved and command-line values.
+        let saved = config.map(desktop_launch).transpose()?.unwrap_or_default();
+        let resolution = resolution.unwrap_or(match saved.resolution.as_str() {
+            "default" => "auto",
+            other => other,
+        });
+        if resolution != "auto" && larp_game::settings::output_choice(resolution).is_none() {
+            return Err(
+                "Unsupported native resolution. Use --resolution auto or a listed size.".into(),
+            );
+        }
+        let card_budget = card_budget.or(saved.card_budget);
+        let stream_budget = stream_budget.or(saved.stream_budget);
+        if [card_budget, stream_budget]
+            .into_iter()
+            .flatten()
+            .any(|mb| !(512..=(u64::MAX >> 20)).contains(&mb))
+        {
+            return Err(BUDGET_ERROR.into());
+        }
+        let dstorage_gb = dstorage_gb
+            .or(saved.dstorage_cache_gb)
+            .unwrap_or(DEFAULT_DSTORAGE_GB);
+        if dstorage_gb > u64::MAX >> 30 {
+            return Err(CACHE_ERROR.into());
+        }
+        let dred = dred.unwrap_or_else(|| {
+            if saved.gpu_crash_diagnostics {
+                Some("1")
+            } else {
+                hosted.then(|| card_record(hosted, env::var("LARP_D3D12_DRED").ok().as_deref()))
+            }
+        });
+        let game = fs::canonicalize(game)?;
+        Ok(Self {
+            action,
+            bin,
+            root,
+            game,
+            resolution: resolution.into(),
+            nvidia,
+            skip_nvidia,
+            helper,
+            optional: Vec::new(),
+            profile,
+            warmup,
+            desktop_stop,
+            bindings,
+            controller_only,
+            dred,
+            hide_pipeline_banner: hide_pipeline_banner.unwrap_or(saved.hide_pipeline_banner),
+            card_budget,
+            stream_budget,
+            dstorage_gb,
+            mods,
+            fetch,
+            hosted,
+            windows_10: windows_10(),
+        })
+    }
+
+    // Only the installed launcher selects a shared cache. A standalone launch
+    // must ignore this variable even if an option value looks like a flag.
+    fn use_host_root(&mut self, root: Option<std::ffi::OsString>) -> Result<()> {
+        if self.hosted
+            && let Some(path) = root.filter(|p| !p.is_empty())
+        {
+            let root = PathBuf::from(path);
+            if !root.is_absolute() {
+                return Err("Expected an absolute native cache directory".into());
+            }
+            self.root = root;
+        }
+        Ok(())
+    }
+
+    fn packages(&self) -> Vec<&'static str> {
+        let mut packages = vec!["direct3d"];
+        if self.nvidia {
+            packages.push("nvidia");
+        }
+        packages.extend_from_slice(&self.optional);
+        packages
+    }
+
+    fn tool(&self, name: &str) -> Command {
+        let mut cmd = child(&self.bin.join(name), &self.root, false);
+        if self.hosted {
+            cmd.env("VODKA_NATIVE_PROGRESS", "1");
+        }
+        if self.windows_10 {
+            cmd.env("VODKA_NATIVE_D3D12", self.sdk().join("D3D12"));
+        }
+        cmd
+    }
+
+    /// Where the runtime files are: VODKA's own installation has them in the same folders.
+    fn sdk(&self) -> PathBuf {
+        match self.bin.parent() {
+            Some(installation) if self.hosted => installation.to_path_buf(),
+            _ => self.root.join("sdk"),
+        }
+    }
+
+    fn has(&self, folder: &Path, package: &str) -> bool {
+        self.tool("shadermaker.exe")
+            .arg("has")
+            .arg(folder)
+            .arg(package)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn ray_reconstruction_stage(&self, dir: &Path) -> Option<Command> {
+        const DLL: &str = "dlss/nvngx_dlssd.dll";
+        let sdk = self.sdk();
+        if !self.nvidia || dir.join(DLL).is_file() || !sdk.join(DLL).is_file() {
+            return None;
+        }
+        let mut cmd = self.tool("shadermaker.exe");
+        cmd.arg("stage").arg(sdk).arg(dir).arg("dlss-rr");
+        Some(cmd)
+    }
+
+    fn fetch_packages(&self) -> Result<()> {
+        for package in self.packages() {
+            if self.optional.contains(&package) {
+                continue;
+            }
+            run(self
+                .tool("shadermaker.exe")
+                .arg("fetch")
+                .arg(self.sdk())
+                .arg(package))?;
+        }
+        Ok(())
+    }
+
+    fn runtime(&self, dir: &Path, check: bool) -> Command {
+        let mut cmd = self.configured(dir, check);
+        cmd.arg("-skipToIIS");
+        cmd
+    }
+
+    fn configured(&self, dir: &Path, check: bool) -> Command {
+        let mut cmd = child(&dir.join("larp.exe"), &self.root, self.hosted);
+        let game = runtime_game_dir(&self.game, |p| fs::canonicalize(p));
+        cmd.env("LARP_GAME_DIR", game)
+            .env("LARP_CACHE_DIR", self.root.join("cache"));
+        // Standalone isolation strips LARP_* overrides. Keep an explicit
+        // request to disable third-party code even when --mods was passed.
+        let disabled = env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+        if check || (!self.hosted && (!self.mods || disabled)) {
+            cmd.env("LARP_NO_MODS", "1");
+        }
+        let installation = self.bin.parent().filter(|_| self.hosted);
+        cmd.env("VODKA_NATIVE_ULTRAWIDE_DIR", installation.unwrap_or(&self.root).join("ultrawide"));
+        if let Some(dir) = installation {
+            cmd.env("VODKA_NATIVE_INSTALL_DIR", dir);
+            if !check && env::var_os("VODKA_NATIVE_VISE").as_deref() == Some(OsStr::new("1")) {
+                cmd.env("VODKA_NATIVE_VISE", "1");
+            }
+        }
+        let limit = if check {
+            DEFAULT_DSTORAGE_GB
+        } else {
+            self.dstorage_gb
+        };
+        let defaults = [
+            ("LARP_DATA_DIR", self.root.join("data").into_os_string()),
+            ("LARP_DSTORAGE_CACHE_GB", limit.to_string().into()),
+            ("LARP_RESOLUTION", self.resolution.clone().into()),
+        ];
+        for (name, value) in defaults {
+            if !self.hosted || env::var_os(name).is_none_or(|v| v.is_empty()) {
+                cmd.env(name, value);
+            }
+        }
+        if self.nvidia && !self.skip_nvidia {
+            cmd.env("LARP_PC_DLSS", "1").env("LARP_PC_STREAMLINE", "1");
+            if !check && let Some(helper) = &self.helper {
+                helper.configure(&mut cmd, &self.sdk());
+            }
+        }
+        if let Some(id) = self.desktop_stop.as_ref().filter(|_| !check) {
+            cmd.env("VODKA_NATIVE_DESKTOP_STOP", id);
+        }
+        // A hosted launch must only load the verified copies in this generation.
+        for (name, switch, path, folder) in [
+            ("amd", "LARP_PC_FSR", "LARP_FSR_PATH", "fsr"),
+            ("intel", "LARP_PC_XESS", "LARP_XESS_PATH", "xess"),
+        ] {
+            cmd.env(switch, if self.optional.contains(&name) { "1" } else { "0" });
+            cmd.env(path, dir.join(folder));
+        }
+        if self.warmup && !check {
+            cmd.env("VODKA_NATIVE_WARMUP_LEARNED", "1");
+        }
+        if !check {
+            if let Some(icons) = self.controller_only {
+                cmd.env("VODKA_NATIVE_CONTROLLER_ONLY", "1")
+                    .env("LARP_MNK", "0");
+                if icons != "native" {
+                    cmd.env("LARP_PROMPTS", icons);
+                }
+            }
+            if let Some(path) = &self.bindings {
+                cmd.env("LARP_MNK_BINDINGS", path)
+                    .env("VODKA_NATIVE_SHARED_BINDINGS", "1");
+            }
+            if self.hide_pipeline_banner {
+                cmd.env("LARP_HIDE_PIPELINE_BANNER", "1");
+            }
+            for (key, budget) in [
+                ("LARP_CARD_BUDGET_MB", self.card_budget),
+                ("LARP_STREAM_BUDGET_MB", self.stream_budget),
+            ] {
+                if let Some(mb) = budget {
+                    cmd.env(key, mb.to_string());
+                }
+            }
+        }
+        if let Some(mode) = self.dred.filter(|_| !check) {
+            cmd.env("LARP_D3D12_DRED", mode);
+        }
+        if check {
+            cmd.env("VODKA_NATIVE_VALIDATE", "1");
+        } else if self.profile {
+            cmd.env("VODKA_NATIVE_ALLOW_PROFILE", "1");
+        }
+        cmd
+    }
+
+    fn key(&self) -> Result<(String, String)> {
+        let settings = self
+            .tool("shadermaker.exe")
+            .arg("settings")
+            .arg(&self.game)
+            .arg("render.pack")
+            .output()?;
+        if !settings.status.success() || settings.stdout.is_empty() {
+            return Err(format!(
+                "Cannot query graphics settings. {}",
+                String::from_utf8_lossy(&settings.stderr)
+            )
+            .into());
+        }
+        let mut inputs = vec![self.game.join(PROGRAM), self.game.join("shaders.rpf")];
+        inputs.extend(TOOLS.map(|name| self.bin.join(name)));
+        // The adapter LUID identifies one device on this boot. Pass it to
+        // every worker and game process, but key persistent files by settings.
+        let text = std::str::from_utf8(&settings.stdout)?.trim();
+        let (adapter, options) = text.split_once(' ').ok_or("Missing graphics adapter")?;
+        if adapter.len() != 16
+            || !adapter.bytes().all(|b| b.is_ascii_hexdigit())
+            || options.is_empty()
+        {
+            return Err("Invalid graphics adapter or shader settings".into());
+        }
+        let mut extra = options.as_bytes().to_vec();
+        extra.push(self.nvidia.into());
+        for package in &self.optional {
+            extra.extend_from_slice(package.as_bytes());
+        }
+        Ok((digest(&inputs, &extra)?, adapter.to_owned()))
+    }
+
+    fn prepare(&self, key: &str, adapter: &str) -> Result<()> {
+        let id = format!(
+            "{:032x}",
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        );
+        let dir = self.root.join(&id);
+        fs::create_dir(&dir)?;
+        let sdk = self.sdk();
+        run(self
+            .tool("hustler.exe")
+            .arg("pc-program")
+            .arg(self.game.join(PROGRAM))
+            .arg(dir.join("larp.exe"))
+            .arg("d137"))?;
+        fs::copy(
+            self.bin.join("hustler_game.dll"),
+            dir.join("hustler_game.dll"),
+        )?;
+        if self.fetch && !self.windows_10 {
+            self.fetch_packages()?;
+        }
+        for package in self.packages() {
+            run(self
+                .tool("shadermaker.exe")
+                .arg("stage")
+                .arg(&sdk)
+                .arg(&dir)
+                .arg(package))
+            .map_err(|e| format!("{e}. Install the pinned SDK files or use prepare --fetch."))?;
+        }
+        let pack = dir.join("render.pack");
+        run(self
+            .tool("shadermaker.exe")
+            .env("VODKA_NATIVE_ADAPTER", adapter)
+            .arg("make")
+            .arg(&self.game)
+            .arg(&pack)
+            .arg("--cache")
+            .arg(self.root.join("cache")))?;
+        // created.bin includes speculative pipelines with no usable plain shader.
+        // The native validator checks actual drawn.bin dependencies.
+        run(self.tool("packtool.exe").arg("check").arg(&pack))?;
+        run(self
+            .runtime(&dir, true)
+            .env("VODKA_NATIVE_ADAPTER", adapter))?;
+        let (new_key, new_adapter) = self.key()?;
+        if key != new_key || adapter != new_adapter {
+            return Err("Inputs changed during preparation. Retry prepare.".into());
+        }
+        publish(&self.root, &id, key, &output_hash(&dir)?, self.nvidia)
+    }
+
+    fn execute(mut self) -> Result<()> {
+        for path in [self.game.join(PROGRAM), self.game.join("shaders.rpf")]
+            .into_iter()
+            .chain(TOOLS.map(|f| self.bin.join(f)))
+        {
+            if !path.is_file() {
+                return Err(format!("Missing {}", path.display()).into());
+            }
+        }
+        let _held = if self.action == Action::Plan {
+            None
+        } else {
+            fs::create_dir_all(&self.root)?;
+            Some(lock(&self.root)?)
+        };
+        #[cfg(windows)]
+        if self.hosted && self.action != Action::Plan {
+            family::begin()?;
+        }
+        if self.hosted
+            && self.nvidia
+            && self.action != Action::Plan
+            && !self.has(&self.sdk(), "nvidia")
+        {
+            println!(
+                "DLSS is off: the installation does not have the versions of DLSS and Streamline that this renderer was tested with."
+            );
+            self.nvidia = false;
+        }
+        if self.action != Action::Plan {
+            let sdk = self.sdk();
+            self.optional = ["amd", "intel"].into_iter().filter(|name| self.has(&sdk, name)).collect();
+        }
+        if self.action == Action::Prepare {
+            // (On Windows 10 the card can only be asked with Microsoft's files.)
+            if self.fetch && self.windows_10 {
+                self.fetch_packages()?;
+            }
+            let (key, adapter) = self.key()?;
+            return self.prepare(&key, &adapter);
+        }
+        let current = Generation::read(&self.root);
+        // Hosted selection follows the current adapter and installed SDK. Standalone
+        // generation records retain the choice made during preparation.
+        if !self.hosted {
+            self.nvidia |= current
+                .as_ref()
+                .map_err(|e| e.to_string())?
+                .as_ref()
+                .is_some_and(|g| g.nvidia);
+        }
+        if let Some(helper) = &self.helper {
+            if !self.nvidia {
+                return Err("This option requires a generation prepared with --nvidia.".into());
+            }
+            let name = helper.package();
+            if self.action == Action::Plan {
+                println!("Optional NVIDIA runtime requested: {name}");
+            }
+        }
+        if self.action == Action::Plan {
+            println!("Native Series X resolution: {}", self.resolution);
+            if self.dstorage_gb == 0 {
+                println!("DirectStorage texture disk cache: off");
+            } else {
+                println!(
+                    "DirectStorage texture disk cache limit: {} GiB",
+                    self.dstorage_gb
+                );
+            }
+            if let Some(mb) = self.card_budget {
+                println!("VRAM budget cap requested: {mb} MB");
+            }
+            if let Some(mb) = self.stream_budget {
+                println!("Streaming target requested: {mb} MB");
+            }
+            let progress = if self.hide_pipeline_banner {
+                "hidden"
+            } else {
+                "shown"
+            };
+            println!("In-game shader progress: {progress}");
+            if let Some(icons) = self.controller_only {
+                println!("Controller only, prompts: {icons}");
+            }
+            if let Some(mode) = self.dred {
+                let details = if mode == "1" { "full" } else { mode };
+                println!("GPU crash diagnostics requested: {details}");
+            }
+            let mut preview = self.runtime(&self.root.join("<generation>"), false);
+            if self.bindings.is_some() {
+                preview.env("LARP_MNK_BINDINGS", "<shared bindings>");
+            }
+            println!(
+                "Game folder: {}\nIsolated files: {}\nPackages: {:?}\nNVIDIA features requested: {}\nPlay: {:?}",
+                self.game.display(),
+                self.root.display(),
+                self.packages(),
+                self.nvidia && !self.skip_nvidia,
+                preview
+            );
+            return Ok(());
+        }
+        let (key, adapter) = self.key()?;
+        let select = |current: Result<Option<Generation>>| {
+            current?.ok_or("Run native prepare first")?.selected(&key)
+        };
+        let dir = match select(current) {
+            Err(why) if self.hosted => {
+                println!("{why} {PREPARING}");
+                self.prepare(&key, &adapter)?;
+                select(Generation::read(&self.root))?
+            }
+            found => found?,
+        };
+        for package in self.packages() {
+            run(self
+                .tool("shadermaker.exe")
+                .arg("has")
+                .arg(&dir)
+                .arg(package))
+            .map_err(|_| format!("Missing or changed {package} runtime. Run prepare again."))?;
+        }
+        if let Some(mut stage) = self.ray_reconstruction_stage(&dir) {
+            if run(&mut stage).is_err() {
+                eprintln!("Warning: could not stage optional DLSS Ray Reconstruction.");
+            }
+        }
+        // The desktop reads the hosted output. Standalone launches keep one log across restarts.
+        let log = if self.hosted {
+            println!("{STARTING}");
+            None
+        } else {
+            Some(play_log(&self.root)?)
+        };
+        let played = play(
+            |arguments| {
+                let mut cmd = match arguments {
+                    None => self.runtime(&dir, false),
+                    Some(arguments) => {
+                        let mut cmd = self.configured(&dir, false);
+                        #[cfg(windows)]
+                        std::os::windows::process::CommandExt::raw_arg(&mut cmd, arguments);
+                        #[cfg(not(windows))]
+                        cmd.arg(arguments);
+                        cmd
+                    }
+                };
+                cmd.env("VODKA_NATIVE_ADAPTER", &adapter);
+                cmd
+            },
+            log,
+            || {
+                if let Some(helper) = &self.helper {
+                    let name = helper.package();
+                    if !self.has(&self.sdk(), name) {
+                        return Err(io::Error::other(format!(
+                            "Missing or changed {name} files. Install the matching package in the standalone sdk folder."
+                        )));
+                    }
+                }
+                Ok(())
+            },
+        );
+        #[cfg(windows)]
+        if let Some(family) = family::ours() {
+            family.until_alone();
+        }
+        played
+    }
+}
+
+fn start() -> Result<()> {
+    let bin = env::current_exe()?
+        .parent()
+        .ok_or("Missing executable directory")?
+        .to_path_buf();
+    let args: Vec<_> = env::args().skip(1).collect();
+    let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?)
+        .join("VodkaContinued")
+        .join("Native");
+    let mut session = Session::parse(&args, bin, root)?;
+    session.use_host_root(env::var_os("VODKA_NATIVE_ROOT"))?;
+    session.execute()
+}
+
+fn main() -> ExitCode {
+    match start() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!(
+                "{e}\nNative launch stopped. For the default renderer, select Normal under Settings > Graphics > Renderer in the desktop launcher."
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

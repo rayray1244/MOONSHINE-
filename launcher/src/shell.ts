@@ -2,13 +2,14 @@ import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { parents } from './pages/settings/sections'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, home, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
-import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
+import { applyGraphicsPreset, resetExperimental, startOnQuality, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, menuOpener, noteMenuOpener, placeMenu, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
-import { icons, pathsReady } from './controls'
+import { icons, nativeBlocked, pathsReady } from './controls'
 import { refreshDisplays } from './displays'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
+import { confirmAction } from './confirm'
 import { openReport } from './reports'
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
@@ -159,7 +160,7 @@ function getTopbarSubtitle(tab: Tab = 'Settings'): string {
     case 'Settings':
       // Launcher writes load at startup; only the in-game F10 menu applies changes live.
       if (state.process?.active && state.process.kind === 'play') {
-        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.').replace('F10', (state.values?.menu_key ?? 'f10').toUpperCase())
+        return playHeading()[1]
       }
       return state.settingsTab === 'advanced' && !state.search && !state.changedOnly
         ? t('For troubleshooting and testing. The defaults are best for most players.') : ''
@@ -225,7 +226,7 @@ function updateChrome(): void {
   updateSystemBadge()
   markPlace()
   const nextLaunch = el('next-launch')
-  if (nextLaunch) nextLaunch.hidden = !state.process?.active || state.process.kind !== 'play'
+  if (nextLaunch) nextLaunch.hidden = !state.process?.active || state.process.kind !== 'play' || !!state.process.native
   updateShaderDrawer()
 
   const consoleDot = el('nav-dot-console')
@@ -598,6 +599,8 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
       if (state.cacheEdit === edit) state.cacheEdit = undefined
       return
     }
+    // Play can come before the setup is finished.
+    if (kind === 'play') await startOnQuality()
     await flushPendingWrites()
     if (needsCache && edit !== state.cacheEdit) return
     if (revision !== state.updateRevision || state.updateInstalling || !pathsReady(kind, state.pathStates)) return
@@ -772,6 +775,59 @@ async function closeAfterSaving(): Promise<void> {
   }
 }
 
+async function launchNative(): Promise<void> {
+  const revision = state.updateRevision
+  const profile = state.config.activeProfile
+  const game = state.config.paths.gameDir
+  // A saved installation can be back in setup solely to repair the regular core.
+  const available = () => state.boot?.nativePlay && !nativeBlocked(state.hardware) && !state.boot.platform?.importPath &&
+    !(state.firstRunPending && state.boot.firstRun) && !state.pendingPaths?.size &&
+    !state.runtimeAuto?.active && !state.runtimeBusy && !state.setupBusy && !state.modsBusy &&
+    !state.process?.active && !state.benchmarkActive && !state.stopping && !state.editingProfile &&
+    !state.updateInstalling && revision === state.updateRevision && state.pathStates.gameDir.state === 'ok' &&
+    profile === state.config.activeProfile && game === state.config.paths.gameDir
+  // Blur checks the new game folder before it enters the config queue.
+  if (state.pendingPaths?.size && (await Promise.all(state.pendingPaths)).includes(false)) return
+  if (!available() || profileEditBlocked()) return
+  const detail = t('Requires a prepared Series X package. Native saves are separate. Resolution, memory budgets, texture cache and manual GPU diagnostics carry over. Native shortcut, overlay and controller settings override desktop defaults.')
+  // A queued first save can select a different bindings folder.
+  if (state.bindingsSaveTimer !== undefined || state.savingCount > 0) {
+    try {
+      await flushPendingWrites()
+    } catch (error) {
+      setNotice(error, true)
+      return
+    }
+    if (!available() || profileEditBlocked()) return
+  }
+  // F10 can edit the selected file. Only offer a saved, enabled map and
+  // keep the exact revision the player agreed to share for this launch.
+  const source = state.bindingsSource?.digest && state.bindingsState?.enabled && !state.bindingsLoading && !state.bindingsError
+    ? { ...state.bindingsSource } : undefined
+  const share = source ? { label: t('Use saved desktop key bindings this time. In-game edits also change the desktop file.'), checked: false } : undefined
+  if (!await confirmAction(t('Play native (Series X)'), `<p><bdi>${esc(profile)}</bdi></p><p>${esc(detail)}</p>`, t('Play'), undefined, share)) return
+  if (!available() || profileEditBlocked()) return
+  state.starting = true
+  updateChrome()
+  try {
+    await flushPendingWrites()
+    if (!available()) return
+    setNotice()
+    const sharedBindings = share?.checked ? source : undefined
+    if (sharedBindings && (sharedBindings.path !== state.bindingsSource?.path ||
+        sharedBindings.digest !== state.bindingsSource.digest || state.bindingsError || !state.bindingsState?.enabled)) {
+      return setNotice(t('Reload bindings.ini from disk'), true)
+    }
+    await invoke<void>('play_native', { config: state.config, sharedBindings })
+  } catch (error) {
+    setNotice(error === 'bindings-changed' ? t('Reload bindings.ini from disk') : error, true)
+  } finally {
+    state.starting = false
+    updateChrome()
+    state.runtimeAuto?.settled()
+  }
+}
+
 async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   if (name === 'manage-profiles') {
     selectTab('Settings')
@@ -825,6 +881,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'notice-open-graphics':
       selectSettingsSection('graphics', selectTab)
+      break
+    case 'native-play':
+      await launchNative()
       break
     case 'prepare-play':
       if (!state.ready || isBusyProcess()) return
@@ -970,6 +1029,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await invoke<void>('open_cache', { path: state.config.paths.cacheDir })
       break
     }
+    case 'open-native-logs':
+      if (!await invoke<boolean>('open_native_logs').catch(() => false)) {
+        setNotice(t('Could not open the native log folder. Check {0}.', '%LOCALAPPDATA%\\VodkaContinued\\Native'), true)
+      }
+      break
     case 'open-logs':
       await invoke<void>('open_logs')
       break

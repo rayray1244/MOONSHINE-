@@ -1,0 +1,1940 @@
+// VODKA Continued, 2026-12-27. Port twinsticks' touchpad controls via skuzadev (9cc2bd79).
+// VODKA Continued, 2026-12-27. Port twinsticks' DualSense Edge controls via skuzadev (8cb94504).
+// VODKA Continued, 2026-12-27. Port twinsticks' controller remaps via skuzadev (8cb94504).
+// VODKA Continued, 2026-12-27. Adapt 60un's controller response via skuzadev (75aada96).
+// VODKA Continued, 2026-12-27. Port the live performance advisor from main (f71bf6b6).
+// VODKA Continued, 2026-12-27. Apply desktop overlay preferences and preserve legacy corners.
+// VODKA Continued, 2026-12-27. Restore saved overlay modes from Jospeh, 839a5fd6.
+// VODKA Continued, 2026-12-27. Apply desktop shortcut defaults and report the live menu key.
+// VODKA Continued, 2026-12-27. Port the overlay and first-person shortcuts.
+// VODKA Continued, 2026-12-26. Report unavailable NVIDIA settings in the Picture menu.
+//! What the player set (`docs/PC_SYSTEM.md`, "Settings"): `settings.ini` beside the saves, and what comes of it.
+//!
+//! An option is one of three kinds. Most are the engine's: fields of its own settings, for which the console's version has no menu. They go into
+//! every block of settings the engine is about to make current ([`applying`]), so that already the first one has them. Some are ours, and who hears
+//! of those stands in [`tell`]. The rest are options of the program that ran this game before: there is nothing for them here yet. They stay in the
+//! file as they are, and the log names those that would change something. Some of its keys are no option here at all ([`before`]).
+//!
+//! The file is the player's: a key is only ever replaced in its line, when the player changes it here. An environment variable that says the same
+//! wins over it.
+mod before;
+pub(crate) mod controller;
+mod file;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use larp_core::patience::Patience;
+use larp_game::hooks::SettingsManager;
+use larp_game::settings::{
+    AUTO_RATE, BLOCK_SIZE, Kind, MIP_BIAS_AUTO, MIP_BIAS_AUTO_SOFT, SETTINGS, ScreenEffect, Setting, TITLE_SIZES, Target, When,
+    auto_frame_rate, size, size_of, title_lists,
+};
+
+use crate::engine;
+use crate::render::sharpen;
+use crate::start::desktop;
+use crate::start::desktop::shortcuts::{EDGE, KEYS, STICKS, TOUCH, UNSET};
+use crate::render::{GIVEN_UP, dlss, framegen, streamline};
+use crate::render::nr;
+
+/// An option, and what the player wants of it.
+struct Opt {
+    def: &'static Setting,
+    /// Which of its choices stands in the file; none: as the engine has it, or we.
+    pick: Option<usize>,
+    /// Desktop default for this launch. Never written as a native selection.
+    profile: Option<usize>,
+    /// A numeric mip offset from the file between the menu's choices.
+    custom: Option<f64>,
+    /// What an environment variable says.
+    env: Option<f64>,
+    /// The engine's own value, as its first settings have it.
+    own: Option<f64>,
+}
+
+impl Opt {
+    fn value(&self) -> Option<f64> {
+        self.env.or(self.custom).or_else(|| self.pick.or(self.profile).map(|i| self.def.choices[i].value))
+    }
+
+    fn usual(&self) -> String {
+        self.profile.map(|i| self.def.choices[i].text.to_owned())
+            .or_else(|| self.def.target.layer_default().map(str::to_owned))
+            .or_else(|| self.own.map(|v| self.text(v))).unwrap_or_default()
+    }
+
+    fn shortcut(&self, pick: Option<usize>) -> u8 {
+        let default = || self.def.choice_index(self.def.target.layer_default().unwrap()).unwrap();
+        self.env.unwrap_or_else(|| self.def.choices[pick.or(self.profile).unwrap_or_else(default)].value) as u8
+    }
+
+    /// The rate of frames is to be the screen's.
+    fn by_screen(&self) -> bool {
+        self.def.key == "frame_rate" && self.value() == Some(AUTO_RATE)
+    }
+
+    /// What of it goes into the engine's settings, on a screen that shows `refresh` pictures a second.
+    fn given(&self, refresh: Option<u32>) -> Option<f64> {
+        if self.by_screen() { Some(auto_frame_rate(refresh).into()) } else { self.value() }
+    }
+
+    /// A value as the file would have it.
+    fn text(&self, v: f64) -> String {
+        if self.def.target == Target::TextureBias {
+            return self.def.choices.iter().find(|c| c.value == v).map_or_else(|| v.to_string(), |c| c.text.into());
+        }
+        if self.def.target == Target::ColorFilter {
+            return format!("{}%", (v * 1000.0).round() / 1000.0);
+        }
+        match (self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4), self.def.target) {
+            (_, Target::VramLimit) => if v <= 0.0 { "off".into() } else { format!("{v:.0}") },
+            (Some(c), _) => c.text.into(),
+            (None, Target::PanelScale | Target::MenuScale | Target::OverlayOpacity) => format!("{}%", (v * 100.0).round()),
+            (None, Target::OutputSize { .. }) => {
+                let (w, h) = size_of(v);
+                format!("{w}x{h}")
+            }
+            _ => format!("{}", (v * 1000.0).round() / 1000.0),
+        }
+    }
+}
+
+struct State {
+    buttons: controller::Buttons,
+    path: PathBuf,
+    /// Why nothing of what stands in the file counts.
+    unread: Option<String>,
+    opts: Vec<Opt>,
+    /// The size of the pictures the engine makes, once its first settings are current.
+    output: Option<(u32, u32)>,
+    /// What of the engine's own the player changed, and the engine has not heard of.
+    changed: Vec<&'static str>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static SAVE: Mutex<()> = Mutex::new(());
+
+fn state() -> MutexGuard<'static, Option<State>> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---- The file and the environment ---------------------------------------------------------------------------------------------------------
+
+/// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
+fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
+    if text.eq_ignore_ascii_case("default") || (of.target == Target::FrameGenerator && text.eq_ignore_ascii_case("auto")) {
+        return Some(None);
+    }
+    // The old sharpness switch says "1" for sharp, and numeric offsets
+    // must neither round to a preset nor name an internal automatic mode.
+    if matches!(of.target, Target::TextureSharpness | Target::TextureBias) {
+        let value = meant(of, text)?;
+        return of.choices.iter().position(|c| c.value == value).map(Some);
+    }
+    let text = match of.target {
+        Target::AnisotropicFiltering if matches!(text.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1") => "16x",
+        Target::AnisotropicFiltering if matches!(text.to_ascii_lowercase().as_str(), "false" | "no") => "off",
+        Target::PanelSide if text.eq_ignore_ascii_case("top-left") => "left",
+        Target::PanelSide if text.eq_ignore_ascii_case("top-right") => "right",
+        Target::Upscaler if ["taa", "native"].iter().any(|s| text.eq_ignore_ascii_case(s)) => "off",
+        _ => text,
+    };
+    of.choice_index(text).map(Some)
+}
+
+/// A part of the whole: "75%", "0.75".
+fn part(text: &str, from: f64, to: f64) -> Option<f64> {
+    let part = match text.strip_suffix('%') {
+        Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
+        None => text.parse().ok()?,
+    };
+    (from..=to).contains(&part).then_some(part)
+}
+
+// Main accepts ratios, percentages and whole-number percentages.
+fn percent(text: &str, low: f64, high: f64) -> Option<f64> {
+    let fraction = part(text, low, high).or_else(|| {
+        let v = text.parse::<f64>().ok()? / 100.0;
+        (low..=high).contains(&v).then_some(v)
+    })?;
+    Some((fraction * 100.0).round() / 100.0)
+}
+
+/// A small bare number denotes GiB. Explicit units take precedence.
+fn vram_mib(word: &str) -> Option<f64> {
+    if matches!(word, "off" | "0" | "default" | "false" | "no") {
+        return Some(0.0);
+    }
+    let mib = if let Some(g) = word.strip_suffix("gb").or_else(|| word.strip_suffix('g')) {
+        g.trim().parse::<f64>().ok()? * 1024.0
+    } else if let Some(m) = word.strip_suffix("mib").or_else(|| word.strip_suffix("mb")).or_else(|| word.strip_suffix('m')) {
+        m.trim().parse().ok()?
+    } else {
+        let n = word.parse::<f64>().ok()?;
+        if n <= 128.0 { n * 1024.0 } else { n }
+    };
+    (512.0..=131072.0).contains(&mib).then(|| mib.round())
+}
+
+/// What the text of an option's environment variable means.
+fn meant(of: &Setting, text: &str) -> Option<f64> {
+    let text = text.trim();
+    let word = text.to_ascii_lowercase();
+    match of.target {
+        Target::FrameGenerator if word == "auto" => Some(0.0),
+        Target::Field { .. } if word == "auto" => choice(of, text).flatten().map(|i| of.choices[i].value),
+        // (Any rate, not only those of the menus.)
+        Target::Field { .. } => text.parse::<u32>().ok().filter(|n| (1..=1000).contains(n)).map(f64::from),
+        // The legacy environment switch uses 1 for Full, unlike the INI.
+        Target::PerfOverlay => match word.as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "mini" | "small" | "simple" => Some(1.0),
+            "1" | "on" | "true" | "yes" | "full" | "2" => Some(2.0),
+            _ => None,
+        },
+        Target::PanelPosition => of.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text)).map(|c| c.value),
+        Target::PanelScale => percent(text, 0.5, 2.5),
+        Target::MenuScale => percent(text, 0.75, 1.15),
+        Target::OverlayOpacity => percent(text, 0.4, 1.0),
+        Target::PanelKey(_) => of.choice_index(text).map(|i| of.choices[i].value),
+        Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
+        Target::AnisotropicFiltering if let Ok(n) = text.parse::<u32>() && n > 1 => Some(n.min(16) as f64),
+        Target::AnisotropicFiltering => choice(of, text).flatten().map(|i| of.choices[i].value),
+        Target::VramLimit => vram_mib(&word),
+        Target::Sharpening if word == "off" => Some(0.0),
+        Target::Sharpening => part(text, 0.0, 1.0),
+        Target::Sharpener => choice(of, text).flatten().map(|i| of.choices[i].value),
+        Target::FrameWarpReach => crate::render::framewarp::parse_reach_env(text).map(f64::from),
+        Target::DrawScale => part(text, 0.2, 1.5),
+        Target::TextureSharpness => crate::render::samplers::parse_texture_sharpness(text).map(f64::from),
+        Target::TextureBias => match word.as_str() {
+            "off" | "0" | "0.0" | "default" => Some(0.0),
+            "auto" => Some(MIP_BIAS_AUTO),
+            "auto-soft" | "auto_soft" => Some(MIP_BIAS_AUTO_SOFT),
+            _ => text.parse::<f64>().ok().filter(|v| (-16.0..=16.0).contains(v)),
+        },
+        Target::OutputSize { .. } if word == "auto" => crate::system::window::first_screen().map(|(w, h)| listed(w, h)).map(|(w, h)| size(w, h)),
+        Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
+        Target::ColorFilter | Target::Exposure if matches!(word.as_str(), "off" | "default") => Some(0.0),
+        Target::ColorFilter => {
+            // Bare fractions include 1 (full correction). An explicit 1% always means one percent.
+            let percent = match text.strip_suffix('%') {
+                Some(n) => n.trim().parse::<f64>().ok()?,
+                None => {
+                    let n = text.parse::<f64>().ok()?;
+                    if n <= 1.0 { n * 100.0 } else { n }
+                }
+            };
+            (0.0..=100.0).contains(&percent).then_some(percent)
+        }
+        Target::Exposure => text.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
+        Target::DisplayMode => match word.as_str() {
+            "windowed" | "window" | "0" => Some(0.0),
+            "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => Some(1.0),
+            _ => None,
+        },
+        _ => match (choice(of, text).flatten(), word.as_str()) {
+            (Some(i), _) => Some(of.choices[i].value),
+            (None, "off" | "false" | "no") => Some(0.0),
+            (None, "on" | "true" | "yes") => Some(1.0),
+            _ => None,
+        },
+    }
+}
+
+fn environment(of: &Setting) -> Option<f64> {
+    // Auto can resolve to an ini size even when no display mode was reported.
+    if of.at_launch() && let Some(target) = crate::mods::ultrawide_target() {
+        return Some(size(target.output.0, target.output.1));
+    }
+    let name = of.env?;
+    let text = if of.target == Target::AnisotropicFiltering {
+        if let Ok(text) = std::env::var("LARP_ANISO") {
+            // The old Native override is a minimum texel count, even for 1.
+            return text.trim().parse::<u32>().ok().map(|n| n.min(16) as f64).or_else(|| meant(of, &text));
+        }
+        std::env::var("LARP_ANISO_16").ok()?
+    } else {
+        std::env::var(name).ok()?
+    };
+    let value = meant(of, &text);
+    if value.is_none() {
+        tracing::warn!("settings: {name}={text} is nothing {} can be; the file counts", of.key);
+    }
+    value
+}
+
+fn native_key(key: &str) -> &str {
+    if key == "antilag2" { "anti_lag" } else if key == "rr_preset" { "ray_reconstruction_preset" } else { key }
+}
+
+/// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
+fn options(path: &Path, file: &file::File) -> Vec<Opt> {
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, custom: None, profile: None, env: environment(def), own: None }).collect();
+    for line in file.strays() {
+        tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
+    }
+    for e in file.entries() {
+        let at = format!("{} line {}", path.display(), e.line);
+        let key = native_key(e.key);
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
+            if controller::known(e.key) {
+                continue;
+            }
+            if before::says(e.key, e.value) == before::Says::Unknown {
+                tracing::warn!("settings: {at}: nobody knows `{}`", e.key);
+            }
+            continue;
+        };
+        if matches!(o.def.target, Target::FrameWarpReach | Target::VramLimit | Target::ColorFilter | Target::Exposure) {
+            if e.value.eq_ignore_ascii_case("default") {
+                o.pick = None;
+                o.custom = None;
+            } else if let Some(value) = meant(o.def, e.value) {
+                o.pick = o.def.choices.iter().position(|c| c.value == value);
+                o.custom = o.pick.is_none().then_some(value);
+            } else {
+                tracing::warn!("settings: {at}: invalid {} value `{}`", e.key, e.value);
+            }
+            continue;
+        }
+        match choice(o.def, e.value) {
+            // (The size of the picture is given at the start of the program.)
+            Some(pick) if o.def.at_launch() => {
+                if pick.is_some() {
+                    tracing::warn!("settings: {at}: {} is given by {}, not here", e.key, o.def.env.unwrap_or_default());
+                }
+            }
+            Some(pick) => (o.pick, o.custom) = (pick, None),
+            None if o.def.target == Target::TextureBias => {
+                if let Some(v) = meant(o.def, e.value) {
+                    (o.pick, o.custom) = (None, Some(v));
+                } else {
+                    tracing::warn!("settings: {at}: {} needs off, auto, auto-soft or a number from -16 to 16, got {}", e.key, e.value);
+                }
+            }
+            None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
+        }
+    }
+    opts
+}
+
+/// The desktop supplies defaults, never locked choices. Native settings.ini overrides
+/// them, and a direct LARP_PANEL_KEY still wins. Validate each code against its own list.
+fn shortcut_defaults(opts: &mut [Opt], defaults: [u8; 3]) {
+    for (key, vk) in KEYS.into_iter().zip(defaults) {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else { continue };
+        o.profile = o.def.choices.iter().position(|c| c.value == f64::from(vk));
+    }
+    // As on main (skuzadev, 274bf1a8), a duplicate must never lock the player out.
+    // Keep the file intact and make the menu show the same fallback that input uses.
+    let panel = opts.iter().find(|o| o.def.key == "panel_key").map(|o| o.shortcut(o.pick));
+    if let Some(menu) = opts.iter_mut().find(|o| o.def.key == "menu_key")
+        && Some(menu.shortcut(menu.pick)) == panel
+    {
+        // Recover for this run only. Default must still select the desktop
+        // key after the player moves the overlay away from it.
+        menu.pick = menu.def.choice_index("f10");
+        tracing::warn!("settings: overlay shortcut conflicts with settings, restoring F10");
+    }
+}
+
+fn check_shortcut(opts: &[Opt], o: &Opt, pick: Option<usize>) -> Result<(), String> {
+    let vk = o.shortcut(pick);
+    if vk == o.shortcut(o.pick) {
+        return Ok(());
+    }
+    let other = match o.def.key {
+        "panel_key" => "menu_key",
+        "menu_key" => "panel_key",
+        _ => return hustler_input::mnk::check_shortcut(vk),
+    };
+    if opts.iter().any(|other_opt| other_opt.def.key == other && other_opt.shortcut(other_opt.pick) == vk) {
+        return Err("The menu and overlay need different keys.".into());
+    }
+    hustler_input::mnk::check_shortcut(vk)
+}
+
+/// What `file` sets of the earlier program's options that there is nothing for here yet, as it has them.
+fn not_yet(file: &file::File) -> Vec<String> {
+    let set = file.entries().filter(|e| before::says(e.key, e.value) == before::Says::NotYet);
+    set.map(|e| format!("{} = {}", e.key, e.value)).collect()
+}
+
+/// How long somebody else may have the file for himself.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+fn read(path: &Path) -> std::io::Result<Option<String>> {
+    match Patience::of(PATIENCE).with(|| larp_core::text::read(path)) {
+        Ok(text) if text.contains('\0') => Err(std::io::Error::other("it has bytes that are no text")),
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Puts `text` in the place of the file, which still has to say `before` (nothing: there is none). Either all of it is there afterwards or nothing
+/// has changed.
+fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let new = path.with_extension(format!("ini.{}.{}.new", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+    let mut file = std::fs::File::create_new(&new)?;
+    let done = (|| {
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        Patience::of(PATIENCE).with(|| {
+            if read(path)?.as_deref() != before {
+                return Err(std::io::Error::other("somebody else changed it meanwhile"));
+            }
+            std::fs::rename(&new, path)
+        })
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    done
+}
+
+/// Writes what is chosen for one option into the file. One after the other, and each what is chosen by then: of two changes in quick succession the last
+/// one stands there.
+fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
+    let _one = SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+    let value = state().as_ref().and_then(|s| {
+        let o = s.opts.iter().find(|o| o.def.key == of.key)?;
+        o.custom.map(|v| o.text(v)).or_else(|| o.pick.map(|i| of.choices[i].text.to_owned()))
+    });
+    let kept = keep(path, of, value.as_deref().unwrap_or("default"));
+    kept.map_err(|e| format!("it counts until the game ends; it is not kept: {e}"))
+}
+
+/// Writes a value for one option into the file, as it is by now.
+fn keep(path: &Path, of: &Setting, value: &str) -> std::io::Result<()> {
+    let before = read(path)?;
+    let mut file = file::File::parse(&before.clone().unwrap_or_else(file::default_text));
+    file.set(of.key, value, of.page);
+    write(path, before.as_deref(), &file.text())
+}
+
+/// Reads the player's settings (a file with every option at its default is written if there is none) and tells everybody of ours. Once, before the
+/// engine is changed.
+pub fn load(path: PathBuf) {
+    let mut unread = None;
+    let text = match read(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            let text = file::default_text();
+            if let Err(e) = write(&path, None, &text) {
+                tracing::warn!("settings: {} is not written: {e}", path.display());
+            }
+            text
+        }
+        Err(e) => {
+            tracing::warn!("settings: {} is not read, everything is as if nothing were set: {e}", path.display());
+            unread = Some(format!("settings.ini was not read, and nothing in it counts until the next start: {e}"));
+            String::new()
+        }
+    };
+    let file = file::File::parse(&text);
+    let mut opts = options(&path, &file);
+    let defaults = desktop::keys().and_then(|keys| keys.read().ok()).map_or([UNSET; 3], |[a, b, c, _]| [a, b, c]);
+    shortcut_defaults(&mut opts, defaults);
+    if let Some(mode) = desktop::keys().and_then(|keys| keys.overlay())
+        && let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::PerfOverlay)
+    {
+        o.profile = o.def.choices.iter().position(|c| c.value == f64::from(mode));
+    }
+    if let Some(keys) = desktop::keys() {
+        appearance_defaults(&mut opts, keys.appearance());
+        stick_defaults(&mut opts, keys.sticks());
+        edge_defaults(&mut opts, keys.edge());
+        touch_defaults(&mut opts, keys.touch());
+        if let Some(alerts) = keys.alerts()
+            && let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::PerfAlerts)
+        {
+            o.profile = o.def.choices.iter().position(|c| c.value == f64::from(alerts));
+        }
+    }
+    let not_yet = not_yet(&file);
+    if !not_yet.is_empty() {
+        tracing::info!("settings: set for the program before this one, and nothing here does it yet: {}", not_yet.join(", "));
+    }
+    let set = opts.iter().filter(|o| o.value().is_some());
+    let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
+    let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
+    crate::session::settings(&path, &now, &later, opts.len());
+    opts.iter().for_each(tell);
+    let buttons = controller::Buttons::load(&file, desktop::keys().and_then(|keys| keys.buttons()));
+    buttons.publish();
+    *state() = Some(State { buttons, path, unread, opts, output: None, changed: Vec::new() });
+}
+
+/// What the player should know of the file.
+pub(crate) fn trouble() -> Option<String> {
+    state().as_ref()?.unread.clone()
+}
+
+// ---- What is ours -------------------------------------------------------------------------------------------------------------------------
+
+/// Tells who has to know of an option that is not only a field of the engine's settings.
+fn tell(o: &Opt) {
+    let value = o.value();
+    match o.def.target {
+        // (The engine counts its time by the field; how long a frame really takes is the renderer's.)
+        Target::Field { .. } if o.by_screen() => {
+            let refresh = crate::system::window::refresh();
+            let most = below(refresh);
+            match refresh {
+                Some(hz) => tracing::info!("settings: frame_rate = auto: the screen shows {hz} pictures a second, the game makes at most {most}"),
+                None => tracing::warn!("settings: frame_rate = auto: nobody knows how many pictures a second the screen shows; at most {most}"),
+            }
+            crate::render::frames::limit(Some(most));
+        }
+        Target::Field { .. } if o.def.key == "frame_rate" => crate::render::frames::limit(value.map(|v| v.round() as u32)),
+        Target::DisplayMode => crate::system::window::covers(value != Some(0.0)),
+        Target::Hdr => crate::render::hdr::enable(value == Some(1.0)),
+        Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
+        Target::FramePacing => crate::render::frames::evenly(value != Some(0.0)),
+        Target::VSync => crate::render::frames::wait_refreshes(value.map_or(0, |v| v as u32)),
+        // Like the upscaler, this lives outside the settings block and requests its own frame reset.
+        Target::FullReflections => engine::reflections::choose(value == Some(1.0)),
+        Target::AnisotropicFiltering => crate::render::samplers::filtering(value.unwrap_or(16.0) as u32),
+        // LARP_RAIN_FIX is the launcher's fallback, so it must not lock the F10 override.
+        Target::RainFix => engine::rain::set(value.map(|v| v != 0.0)),
+        Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
+        Target::PanelSide | Target::PanelPosition | Target::PanelScale | Target::MenuScale | Target::OverlayOpacity => {
+            crate::panels::restyle();
+        }
+        Target::StickSensitivity(stick) => hustler_input::sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
+        Target::StickCurve(stick) => hustler_input::sticks::set_quadratic(stick, value == Some(1.0)),
+        Target::EdgeButton(button) => hustler_input::edge::set(button, value.unwrap_or(0.0) as u8),
+        Target::Touch(key) => hustler_input::touchpad::set(key, value.map(|v| v as f32)),
+        Target::PerfOverlay => crate::panels::set_overlay(value.unwrap_or(0.0) as u8),
+        Target::PerfAlerts => crate::panels::set_alerts(value.unwrap_or(1.0) as u8),
+        Target::PanelKey(_) => {
+            let vk = o.shortcut(o.pick);
+            match o.def.key {
+                "menu_key" => {
+                    hustler_input::mnk::set_menu_key(vk);
+                    if let Some(keys) = desktop::keys() {
+                        let _ = keys.report(vk);
+                    }
+                }
+                "panel_key" => hustler_input::mnk::set_panel_key(vk),
+                "first_person_key" => hustler_input::mnk::set_first_person_key(vk),
+                _ => unreachable!(),
+            }
+        }
+        Target::TextureSharpness => crate::render::samplers::ask_texture_sharpness(value.unwrap_or(0.0) as u32),
+        Target::TextureBias => crate::render::mip_bias::ask(value.unwrap_or(0.0)),
+        Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
+        Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
+        Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
+        Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
+        Target::ScreenEffect(effect) => engine::effects::keep(effect, value.map_or(effect.by_default(), |v| v != 0.0)),
+        Target::ColorFilter => crate::render::screen::set_color_filter(value.map(|percent| percent / 100.0)),
+        Target::Exposure => crate::render::screen::set_exposure_ev(value),
+        Target::FrameWarp => crate::render::framewarp::enable(value == Some(1.0)),
+        Target::FrameWarpReach => crate::render::framewarp::set_reach(value.map(|v| v as f32)),
+        Target::FrameGeneration => streamline::generate(value),
+        Target::FrameGenerator => framegen::choose(value),
+        Target::NeuralRendering => nr::choose(value == Some(1.0)),
+        Target::NeuralRenderingScale => nr::choose_scale(value),
+        Target::Upscaler => dlss::choose(value),
+        Target::RayReconstruction => dlss::choose_rr(value),
+        Target::RayReconstructionPreset => dlss::choose_rr_preset(value),
+        Target::Sharpening => sharpen::ask(value.unwrap_or(0.2)),
+        Target::Sharpener => sharpen::ask_mode(value.unwrap_or(0.0) as u32),
+        Target::UpscalerScale => dlss::choose_scale(value),
+        Target::Reflex => streamline::hold_back(value),
+        Target::AntiLag => crate::render::antilag::set(value == Some(1.0)),
+        Target::VramLimit => crate::render::card::set_vram_limit_mb(value.map(|v| v.round() as u64).filter(|&mb| mb >= 512)),
+        _ => {}
+    }
+}
+
+/// So many frames a second are just below what the screen shows: a screen of variable refresh shows each when it is there, and none waits for the
+/// screen. (`refresh - refresh * refresh / 3600`, as Reflex has it; the earlier layer's rule too.)
+fn below(refresh: Option<u32>) -> u32 {
+    refresh.map_or(60, |hz| hz - (hz * hz).div_ceil(3600).min(hz / 2))
+}
+
+/// The window is on a screen that shows another number of pictures a second than before.
+pub(crate) fn screen_changed() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(o) = s.opts.iter().find(|o| o.by_screen()) else { return };
+    tell(o);
+    // (Before its first settings the engine has none to change: those get it.)
+    if s.output.is_some() {
+        s.changed.push(o.def.key);
+        CHANGED.store(true, Release);
+    }
+}
+
+fn wanted(target: Target) -> Option<f64> {
+    state().as_ref()?.opts.iter().find(|o| o.def.target == target)?.value()
+}
+
+/// Whether one of the engine's effects of the screen stays.
+pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
+    wanted(Target::ScreenEffect(effect)).map_or(effect.by_default(), |v| v != 0.0)
+}
+
+/// Use the same settled size for the early budget and every settings block.
+pub fn output() -> Option<(u32, u32)> {
+    let guard = state();
+    let given = guard.as_ref()?.opts.iter().find(|o| o.def.at_launch())?.value()?;
+    Some(run_size(size_of(given), crate::mods::ultrawide_target()))
+}
+
+fn run_size((w, h): (u32, u32), patched: Option<crate::mods::UltrawideTarget>) -> (u32, u32) {
+    match patched {
+        Some(target) => target.output,
+        None if title_lists(w, h) => (w, h),
+        None => listed(w, h),
+    }
+}
+
+fn listed(w: u32, h: u32) -> (u32, u32) {
+    let fits = TITLE_SIZES.iter().copied().filter(|&(lw, lh)| lw <= w && lh <= h);
+    fits.max_by_key(|&(lw, lh)| u64::from(lw) * u64::from(lh)).unwrap_or((1280, 720))
+}
+
+/// Cycle the effective mode. An environment override lasts only for the
+/// session. Otherwise Off means default unless a desktop default would
+/// turn the panel back on at the next launch.
+fn advance_overlay(o: &mut Opt) -> bool {
+    let next = (o.value().unwrap_or(0.0) as usize + 1) % o.def.choices.len();
+    if let Some(env) = &mut o.env {
+        *env = o.def.choices[next].value;
+        return false;
+    }
+    o.pick = (next != 0 || o.profile.unwrap_or(0) != 0).then_some(next);
+    true
+}
+
+/// Called on the panel thread. Release the settings lock before doing I/O.
+/// A failed write still leaves the live mode in effect for the next press.
+pub(crate) fn cycle_overlay() -> Result<(), String> {
+    let (path, def) = {
+        let mut guard = state();
+        let s = guard.as_mut().ok_or("there are no settings")?;
+        let o = s.opts.iter_mut().find(|o| o.def.target == Target::PerfOverlay).ok_or("no performance overlay")?;
+        let save = advance_overlay(o);
+        tell(o);
+        if !save {
+            return Ok(());
+        }
+        (s.path.clone(), o.def)
+    };
+    keep_chosen(&path, def)
+}
+
+fn stick_defaults(opts: &mut [Opt], values: [u8; 4]) {
+    for ((key, unit), value) in STICKS.into_iter().zip(values) {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == key) {
+            o.profile = o.def.choices.iter().position(|c| (c.value * f64::from(unit)).round() == f64::from(value));
+        }
+    }
+}
+
+fn edge_defaults(opts: &mut [Opt], values: [u8; 4]) {
+    for (key, value) in EDGE.into_iter().zip(values) {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == key) {
+            o.profile = o.def.choices.iter().position(|c| c.value == f64::from(value));
+        }
+    }
+}
+
+fn touch_defaults(opts: &mut [Opt], values: [u8; TOUCH.len()]) {
+    for ((key, unit), value) in TOUCH.into_iter().zip(values) {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == key) {
+            o.profile = o.def.choices.iter().position(|c| (c.value * f64::from(unit)).round() == f64::from(value));
+        }
+    }
+}
+
+fn appearance_defaults(opts: &mut [Opt], [position, opacity, scale]: [u8; 3]) {
+    use Target::*;
+    for o in opts {
+        let (byte, unit) = match o.def.target {
+            PanelPosition => (position, 1.0),
+            OverlayOpacity => (opacity, 100.0),
+            PanelScale => (scale, 100.0),
+            _ => continue,
+        };
+        o.profile = o.def.choices.iter().position(|c| c.value == f64::from(byte) / unit);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Appearance {
+    pub position: u8,
+    pub opacity: f32,
+    pub scale: f32,
+    pub menu: f32,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        // (As in the normal renderer.)
+        Self { position: 0, opacity: 0.8, scale: 1.0, menu: 1.0 }
+    }
+}
+
+// The old F9 side sets the default corner when the new setting is
+// unselected. Both names use 0 for top left and 1 for top right.
+fn appearance_of(opts: &[Opt], preview: Option<(&str, Option<usize>)>) -> Appearance {
+    let mut appearance = Appearance::default();
+    let side = opts.iter().find(|o| o.def.target == Target::PanelSide);
+    for o in opts {
+        let pick = match preview {
+            Some((key, pick)) if key == o.def.key => pick,
+            _ => o.pick,
+        };
+        let choice = |i: usize| o.def.choices[i].value;
+        let value = o.env.or_else(|| pick.or(o.profile).map(choice));
+        match o.def.target {
+            Target::PanelPosition => {
+                appearance.position = o.env.or_else(|| side.and_then(|s| s.env))
+                    .or_else(|| pick.map(choice)).or_else(|| side.and_then(Opt::value))
+                    .or(value).unwrap_or(0.0) as u8;
+            }
+            Target::OverlayOpacity => appearance.opacity = value.unwrap_or(0.8) as f32,
+            Target::PanelScale => appearance.scale = value.unwrap_or(1.0) as f32,
+            Target::MenuScale => appearance.menu = value.unwrap_or(1.0) as f32,
+            _ => {}
+        }
+    }
+    appearance
+}
+
+pub(crate) fn appearance(preview: Option<(&str, Option<usize>)>) -> Appearance {
+    state().as_ref().map(|s| appearance_of(&s.opts, preview)).unwrap_or_default()
+}
+
+/// An option as a menu shows it.
+pub(crate) struct Shown {
+    pub(crate) unavailable: Option<crate::render::Unavailable>,
+    pub(crate) def: &'static Setting,
+    /// What it is if nothing is chosen, if that is known.
+    pub(crate) usual: String,
+    pub(crate) pick: Option<usize>,
+    /// A value from the file and the index of the next higher choice.
+    pub(crate) custom: Option<(String, usize)>,
+    /// An environment variable says it: the value, and which.
+    pub(crate) fixed: Option<(String, &'static str)>,
+}
+
+/// Include read-only status for implemented NVIDIA features when unavailable.
+/// Keep unimplemented backends out of the list.
+fn blocked(target: Target) -> Option<crate::render::Unavailable> {
+    use crate::render::Unavailable::DlssOff;
+    match target {
+        Target::Upscaler if !dlss::any() => dlss::dlss_unavailable(),
+        Target::UpscalerScale if !dlss::any() => dlss::dlss_unavailable().or(Some(DlssOff)),
+        // Even with the upscaler off, the requested count affects Reflex.
+        // Leave the switch available so the player can turn it off too.
+        Target::FrameGeneration | Target::FrameGenerator if !framegen::available() => streamline::unavailable().or_else(dlss::dlss_unavailable),
+        _ => None,
+    }
+}
+
+pub(crate) fn shown() -> Vec<Shown> {
+    let guard = state();
+    let side = guard.iter().flat_map(|s| &s.opts).find(|o| o.def.target == Target::PanelSide);
+    let all = guard.iter().flat_map(|s| &s.opts).filter_map(|o| {
+        // Present the legacy left/right choices in the same position selector.
+        if o.def.target == Target::PanelSide {
+            return None;
+        }
+        let unavailable = blocked(o.def.target);
+        if o.def.at_launch() || o.def.ini_only() || (unavailable.is_none() && idle(o.def)) {
+            return None;
+        }
+        let mut usual = o.usual();
+        let mut fixed = o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default()));
+        if o.def.target == Target::PanelPosition && let Some(side) = side {
+            if let Some(v) = side.value() {
+                usual = o.text(v);
+            }
+            if fixed.is_none() && let Some(v) = side.env {
+                fixed = Some((o.text(v), "LARP_HUD_SIDE"));
+            }
+        }
+        Some(Shown {
+            unavailable,
+            def: o.def,
+            usual,
+            pick: o.pick,
+            custom: o.custom.map(|v| (o.text(v), o.def.choices.partition_point(|c| c.value < v))),
+            fixed,
+        })
+    });
+    all.collect()
+}
+
+/// This program has nothing for it to change (yet).
+fn idle(of: &Setting) -> bool {
+    use Target::*;
+    match of.target {
+        Reflex => return !streamline::there(),
+        AntiLag => return !crate::render::antilag::there(),
+        FrameGeneration | FrameGenerator => return !framegen::available(),
+        Upscaler | UpscalerScale | Sharpener | Sharpening => return !dlss::any(),
+        RayReconstruction | RayReconstructionPreset => return !dlss::rr_there(),
+        NeuralRendering | NeuralRenderingScale => return !nr::there(),
+        _ => {}
+    }
+    // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
+    ["sync_interval", "scaling_mode"].contains(&of.key)
+}
+
+/// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
+/// does not, or that it only counts until the game ends.
+pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
+    let (path, def) = take(key, pick)?;
+    keep_chosen(&path, def)
+}
+
+/// An option gets another value until the game ends, as the file would name it. (For scenes.)
+pub(crate) fn try_out(key: &str, value: &str) -> Result<(), String> {
+    take(key, named(key, value)?).map(|_| ())
+}
+
+/// The choice of an option that the file would name so (none: its default).
+pub(crate) fn named(key: &str, value: &str) -> Result<Option<usize>, String> {
+    let pick = SETTINGS.iter().find(|def| def.key == key).and_then(|def| choice(def, value));
+    pick.ok_or_else(|| format!("no setting is {key} = {value}"))
+}
+
+/// The choice counts, as far as that is possible at once. The file, and the option it is.
+fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), String> {
+    let mut guard = state();
+    let s = guard.as_mut().ok_or("there are no settings")?;
+    let index = s.opts.iter().position(|o| o.def.key == key).ok_or("nobody knows it")?;
+    let o = &s.opts[index];
+    if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
+        return Err(format!("{by} in the environment says it"));
+    }
+    if o.def.target == Target::PanelPosition && s.opts.iter().any(|s| s.def.target == Target::PanelSide && s.env.is_some()) {
+        return Err("LARP_HUD_SIDE in the environment says it".into());
+    }
+    // Turning back to the file's extra choice before the menu settles.
+    if o.custom.is_some() && pick == Some(o.def.choices.len()) {
+        return Ok((s.path.clone(), o.def));
+    }
+    if pick.is_some_and(|i| i >= o.def.choices.len()) {
+        return Err("it has no such choice".into());
+    }
+    if matches!(o.def.target, Target::PanelKey(_)) {
+        check_shortcut(&s.opts, o, pick)?;
+    }
+    let o = &mut s.opts[index];
+    o.pick = pick;
+    o.custom = None;
+    let def = o.def;
+    tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
+    tell(o);
+    if def.target.in_block() && !matches!(def.when, When::Start(_)) {
+        s.changed.push(def.key);
+        CHANGED.store(true, Release);
+    }
+    Ok((s.path.clone(), def))
+}
+
+/// The player looks through the eyes of the person played, or does not any more; the file keeps it.
+pub fn change_first_person() {
+    let on = !engine::first_person::on();
+    engine::first_person::set(on);
+    let path = state().as_mut().and_then(|s| {
+        let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
+        o.pick = choice(o.def, if on { "on" } else { "off" }).flatten();
+        Some((s.path.clone(), o.def))
+    });
+    let Some((path, def)) = path else { return };
+    // (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
+    let written = move || match keep_chosen(&path, def) {
+        Ok(()) => tracing::info!("settings: {} = {}", def.key, if on { "on" } else { "off" }),
+        Err(why) => tracing::warn!("settings: {} = {}: {why}", def.key, if on { "on" } else { "off" }),
+    };
+    if let Err(e) = std::thread::Builder::new().name("pc-settings".into()).spawn(written) {
+        tracing::warn!("settings: what was changed is not kept: {e}");
+    }
+}
+
+// ---- The engine's own ---------------------------------------------------------------------------------------------------------------------
+
+/// A block of the engine's settings.
+#[derive(Clone, Copy)]
+struct Block(*mut u8);
+
+impl Block {
+    /// # Safety
+    /// It is a block of the engine's, which nobody else is at, and has a field of `kind` at `at`.
+    unsafe fn get(self, at: usize, kind: Kind) -> f64 {
+        // SAFETY: by contract.
+        unsafe {
+            let at = self.0.add(at);
+            match kind {
+                Kind::Bool => f64::from(at.read()),
+                Kind::U32 => f64::from(at.cast::<u32>().read_unaligned()),
+                Kind::I32 => f64::from(at.cast::<i32>().read_unaligned()),
+                Kind::F32 => f64::from(at.cast::<f32>().read_unaligned()),
+            }
+        }
+    }
+
+    /// # Safety
+    /// As for [`Self::get`].
+    unsafe fn put(self, at: usize, kind: Kind, v: f64) {
+        // SAFETY: by contract.
+        unsafe {
+            let at = self.0.add(at);
+            match kind {
+                Kind::Bool => at.write((v != 0.0).into()),
+                Kind::U32 => at.cast::<u32>().write_unaligned(v as u32),
+                Kind::I32 => at.cast::<i32>().write_unaligned(v as i32),
+                Kind::F32 => at.cast::<f32>().write_unaligned(v as f32),
+            }
+        }
+    }
+
+    /// The value of an option; none: it is not one of the engine's.
+    ///
+    /// # Safety
+    /// As for [`Self::get`]: the fields are those of the table.
+    unsafe fn has(self, target: Target) -> Option<f64> {
+        // SAFETY: by contract.
+        unsafe {
+            match target {
+                Target::Field { at, kind } => Some(self.get(at, kind)),
+                Target::OutputSize { width_at, height_at } => Some(size(self.get(width_at, Kind::U32) as u32, self.get(height_at, Kind::U32) as u32)),
+                _ => None,
+            }
+        }
+    }
+
+    /// # Safety
+    /// As for [`Self::has`].
+    unsafe fn takes(self, target: Target, v: f64) {
+        // SAFETY: by contract.
+        unsafe {
+            match target {
+                Target::Field { at, kind } => self.put(at, kind, v),
+                Target::OutputSize { width_at, height_at } => {
+                    let (w, h) = size_of(v);
+                    self.put(width_at, Kind::U32, w.into());
+                    self.put(height_at, Kind::U32, h.into());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// What the option for how far things are drawn makes of the engine's own value of a field; none: it does not concern this one.
+fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
+    Some(match key {
+        "lod_scale" if own > 0.0 => (own * scale).clamp(0.15, 4.0),
+        "grass_lod" if own > 0.0 => (own * scale).clamp(0.1, 4.0),
+        // (From which size on something is left out: it goes the other way, and only things closer than usual are.)
+        "small_cull_threshold" if scale < 1.0 && own > 0.0 => (own / scale).min(4.0),
+        "small_cull_threshold" if scale < 1.0 => ((1.0 - scale) * 2.5).clamp(0.0, 4.0),
+        _ => return None,
+    })
+}
+
+/// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
+///
+/// # Safety
+/// `block` is a block of the engine's settings, and nobody else is at it.
+unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
+    let first = s.output.is_none();
+    let refresh = crate::system::window::refresh();
+    let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let mut ours = Vec::new();
+    // SAFETY: by contract; the places of the fields are the table's.
+    unsafe {
+        for o in &mut s.opts {
+            let Some(was) = block.has(o.def.target) else { continue };
+            let own = *o.own.get_or_insert(was);
+            let now = o.given(refresh).or_else(|| at_distance(o.def.key, own, scale?));
+            if let Some(v) = now {
+                block.takes(o.def.target, v);
+                ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
+            }
+        }
+        // The size of the picture is settled once: the engine makes its pictures once.
+        if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
+            let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
+            let (w, h) = *s.output.get_or_insert_with(|| run_size((w, h), crate::mods::ultrawide_target()));
+            block.takes(o.def.target, size(w, h));
+            interface(block, (w, h));
+            ours.push(format!("the picture is {w}x{h}"));
+        }
+    }
+    first.then(|| ours.join(", "))
+}
+
+/// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160 unless the picture is as large
+/// itself: the memory for both is measured for that ([`engine::budget`]).
+///
+/// # Safety
+/// As for [`applying`].
+unsafe fn interface(block: Block, output: (u32, u32)) {
+    const OWN: usize = 0x638;
+    const WIDTH: usize = 0x63C;
+    const HEIGHT: usize = 0x640;
+    // SAFETY: by contract; read in the engine's code.
+    unsafe {
+        let plane = crate::mods::approved_ui_plane();
+        if output == (3840, 2160) && plane.is_none() {
+            block.put(OWN, Kind::Bool, 0.0);
+        } else {
+            block.put(OWN, Kind::Bool, 1.0);
+            let (w, h) = plane.unwrap_or((3840, 2160));
+            block.put(WIDTH, Kind::U32, w.into());
+            block.put(HEIGHT, Kind::U32, h.into());
+        }
+    }
+}
+
+static BASE: OnceLock<usize> = OnceLock::new();
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
+    let told = state().as_mut().map(|s| {
+        let given = s.opts.iter().any(|o| o.def.at_launch() && o.value().is_some());
+        // SAFETY: the engine's settings, which it is about to copy.
+        let said = unsafe { applying(s, Block(block)) };
+        (said, s.output.filter(|_| !given))
+    });
+    if let Some((Some(said), output)) = told {
+        tracing::info!("settings: the engine's first ones: {said}");
+        // (A size it kept itself is not known before.)
+        if let (Some((w, h)), Some(&base)) = (output, BASE.get()) {
+            // SAFETY: the program of this build, which makes its pictures after this.
+            if let Err(why) = unsafe { engine::budget::fit(base, w, h) } {
+                tracing::error!("{why}");
+            }
+        }
+    }
+    // SAFETY: the engine's function, with its own arguments.
+    unsafe {
+        let original: extern "system" fn(usize, *mut u8, u32) -> u64 = std::mem::transmute(ORIGINAL.load(Relaxed));
+        original(manager, block, flag)
+    }
+}
+
+/// Something waits for the engine to hear of it.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+/// What the option for how far things are drawn changes ([`at_distance`]).
+const BY_DISTANCE: [&str; 3] = ["lod_scale", "grass_lod", "small_cull_threshold"];
+
+/// Puts what the player changed into a copy of the engine's settings. What it was, for the log.
+///
+/// # Safety
+/// As for [`applying`].
+unsafe fn changing(s: &mut State, block: Block) -> String {
+    let changed = std::mem::take(&mut s.changed);
+    let farther = changed.contains(&"draw_scale");
+    let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let refresh = crate::system::window::refresh();
+    let mut given = Vec::new();
+    for o in &s.opts {
+        let key = o.def.key;
+        let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
+        let v = o.given(refresh).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        // SAFETY: by contract.
+        unsafe { block.takes(o.def.target, v) };
+        given.push(format!("{key} = {}", o.text(v)));
+    }
+    given.join(", ")
+}
+
+/// The engine asks once a frame whether its settings want something done. What the player changed meanwhile goes to it then, the way its own menus
+/// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
+extern "system" fn asked(manager: usize) -> u64 {
+    if CHANGED.load(Acquire)
+        && crate::render::pictures_given_up() < GIVEN_UP
+        && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
+    {
+        // SAFETY: the engine's keeper of its settings, on the thread that looks after them.
+        unsafe { hand_over(manager, m) };
+    }
+    // SAFETY: the engine's function, with its own argument.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(ASKED.load(Relaxed)) };
+    original(manager)
+}
+
+/// # Safety
+/// `manager` is the engine's keeper of its settings, as `m` has it, and nobody else is at it.
+unsafe fn hand_over(manager: usize, m: &SettingsManager) {
+    // SAFETY: by contract.
+    let waits = [m.pending_flag_at, m.restart_flag_at].iter().any(|at| unsafe { ((manager + at) as *const u8).read() } != 0);
+    if waits {
+        // (It is still at the change before: with the next frame, then.)
+        return;
+    }
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    let given = {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        CHANGED.store(false, Relaxed);
+        // SAFETY: as many bytes on both sides; the copy is ours alone.
+        unsafe {
+            std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE);
+            changing(s, Block(block))
+        }
+    };
+    if given.is_empty() {
+        return;
+    }
+    // SAFETY: the function in the keeper's own table; it copies the block.
+    let took = unsafe {
+        let table = (manager as *const usize).read();
+        let take: extern "system" fn(usize, *const u8) -> u8 = std::mem::transmute(((table + m.set_slot) as *const usize).read());
+        take(manager, block) & 1 != 0
+    };
+    tracing::info!("settings: the engine {}: {given}", if took { "changes" } else { "has already" });
+}
+
+/// Puts [`applying`] before the engine's own function that makes settings current, and [`asked`] before the one that says whether there are new ones.
+///
+/// # Safety
+/// The program of this build is mapped at `base` and nothing of it runs yet; [`load`] was called.
+pub unsafe fn install(base: usize) -> Result<(), String> {
+    let _ = BASE.set(base);
+    let manager = engine::places()?.settings.as_ref().ok_or("the engine: its settings are not in the table for this build")?;
+    let f = &manager.apply;
+    // SAFETY: by contract; the bytes are compared.
+    unsafe {
+        if let Some((w, h)) = output() {
+            engine::budget::fit(base, w, h)?;
+        }
+        let ours = [(f, apply as *const () as usize, &ORIGINAL), (&manager.needs_update, asked as *const () as usize, &ASKED)];
+        for (f, ours, original) in ours {
+            larp_loader::detour(base + f.rva, f.entry, f.rip_relative, ours, original).map_err(|e| format!("settings: the engine's at +{:#x}: {e}", f.rva))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use larp_game::settings::BLOCK_SIZE;
+
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    fn opts(text: &str) -> Vec<Opt> {
+        let mut all = options(Path::new("settings.ini"), &file::File::parse(text));
+        // (Whoever runs the tests may have some of the variables.)
+        all.iter_mut().for_each(|o| o.env = None);
+        all
+    }
+
+    #[test]
+    fn shared_warp_settings_are_active_and_ini_only() {
+        let file = file::File::parse("[picture]\nframe_warp = on\nframe_warp_reach = 3.75\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        for (key, value) in [("frame_warp", 1.0), ("frame_warp_reach", 3.75)] {
+            let o = opt(&mut opts, key);
+            o.env = None;
+            assert_eq!(o.value(), Some(value));
+            assert!(o.def.ini_only() && !idle(o.def));
+        }
+        let reach = opt(&mut opts, "frame_warp_reach");
+        assert_eq!(meant(reach.def, "0.1"), Some(0.5));
+        assert_eq!(meant(reach.def, "20"), Some(15.0));
+        assert_eq!(meant(reach.def, "NaN"), None);
+        assert!(not_yet(&file).is_empty());
+    }
+
+    fn opt<'a>(all: &'a mut [Opt], key: &str) -> &'a mut Opt {
+        all.iter_mut().find(|o| o.def.key == key).unwrap()
+    }
+
+    fn setting(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn gestures_follow_the_desktop_until_overridden() {
+        let mut all = opts("[controller]\ncontroller_touchpad=off\ncontroller_swipe_up=off\ncontroller_touchpad_sensitivity=bad\n");
+        touch_defaults(&mut all, [3, 60, 1, 11, UNSET, 99, 14, 7, 8, UNSET, 16]);
+        for (key, usual, chosen) in [
+            ("controller_touchpad", "swipes", Some(0.0)),
+            ("controller_touchpad_sensitivity", "10", Some(3.0)),
+            ("controller_touchpad_invert", "on", Some(1.0)),
+            ("controller_swipe_up", "d-pad up", Some(0.0)),
+            ("controller_swipe_down", "d-pad down", None),
+            ("controller_swipe_left", "d-pad left", None),
+            ("controller_swipe_right", "d-pad right", Some(14.0)),
+            ("controller_swipe_up_hold", "L2", Some(7.0)),
+            ("controller_swipe_down_hold", "R2", Some(8.0)),
+            ("controller_swipe_left_hold", "off", None),
+            ("controller_swipe_right_hold", "touchpad click", Some(16.0)),
+        ] {
+            let o = opt(&mut all, key);
+            assert_eq!((o.usual().as_str(), o.value()), (usual, chosen), "{key}");
+            assert_eq!(o.def.page, larp_game::settings::Page::Controller);
+            assert_eq!(o.def.when, When::Now);
+            assert!(!idle(o.def) && !o.def.ini_only() && !o.def.at_launch() && !o.def.target.in_block());
+        }
+        for (index, (key, unit)) in TOUCH.into_iter().enumerate() {
+            for (pick, entry) in setting(key).choices.iter().enumerate() {
+                let mut values = [UNSET; TOUCH.len()];
+                values[index] = (entry.value * f64::from(unit)).round() as u8;
+                touch_defaults(&mut all, values);
+                let o = opt(&mut all, key);
+                o.pick = None;
+                assert_eq!(o.profile, Some(pick));
+                assert_eq!(o.value(), Some(entry.value));
+            }
+        }
+    }
+
+    #[test]
+    fn edge_uses_each_saved_choice_and_distinguishes_off_from_default() {
+        let mut all = opts("[controller]\ncontroller_edge_left_fn=off\ncontroller_edge_right_fn=7\ncontroller_edge_right_fn=bad\n");
+        edge_defaults(&mut all, [16, UNSET, 2, 17]);
+        for (key, usual, value) in [
+            ("controller_edge_left_paddle", "touchpad click", Some(16.0)),
+            ("controller_edge_right_paddle", "off", None),
+            ("controller_edge_left_fn", "circle", Some(0.0)),
+            ("controller_edge_right_fn", "off", Some(7.0)),
+        ] {
+            let o = opt(&mut all, key);
+            assert_eq!(o.usual(), usual);
+            assert_eq!(o.value(), value);
+            assert_eq!(o.def.choices.len(), 17);
+            assert_eq!(o.def.page, larp_game::settings::Page::Controller);
+            assert!(!idle(o.def) && !o.def.ini_only() && !o.def.at_launch() && !o.def.target.in_block());
+            assert_eq!(o.def.when, When::Now);
+            o.pick = choice(o.def, "default").unwrap();
+            assert_eq!(o.value().unwrap_or_default(), if usual == "circle" { 2.0 } else if usual == "off" { 0.0 } else { 16.0 });
+        }
+    }
+
+    #[test]
+    fn stick_defaults_allow_live_overrides_and_restore_the_profile() {
+        let mut all = opts("left_stick_curve=linear\nright_stick_sensitivity=200%\nright_stick_sensitivity=30%\n");
+        stick_defaults(&mut all, [25, 1, 175, 0]);
+        for (key, saved, normal, value) in [
+            ("left_stick_sensitivity", "25%", "100%", 0.25),
+            ("left_stick_curve", "quadratic", "linear", 0.0),
+            ("right_stick_sensitivity", "175%", "100%", 2.0),
+            ("right_stick_curve", "linear", "linear", 0.0),
+        ] {
+            let o = opt(&mut all, key);
+            assert_eq!(o.usual(), saved);
+            assert_eq!(o.value(), Some(value));
+            assert!(!idle(o.def) && !o.def.ini_only() && !o.def.at_launch() && !o.def.target.in_block());
+            assert!(matches!(o.def.when, When::Now));
+            o.pick = choice(o.def, "default").unwrap();
+            assert_eq!(o.text(o.value().unwrap()), saved);
+            o.profile = None;
+            assert_eq!(o.usual(), normal);
+        }
+        stick_defaults(&mut all, [0, 2, 201, UNSET]);
+        for (key, _) in STICKS {
+            assert_eq!(opt(&mut all, key).value(), None);
+        }
+    }
+
+    #[test]
+    fn alert_choices_and_reset_keep_the_profile_and_other_settings() {
+        let mut all = opts("perf_alerts=off\nperf_alerts=typo\nperf_overlay=full\n");
+        let o = opt(&mut all, "perf_alerts");
+        o.profile = Some(2);
+        assert_eq!(o.value(), Some(0.0));
+        assert_eq!(o.usual(), "always");
+        o.pick = choice(o.def, "auto").unwrap();
+        assert_eq!(o.value(), Some(1.0));
+        o.pick = choice(o.def, "default").unwrap();
+        assert_eq!(o.value(), Some(2.0));
+        assert_eq!(opt(&mut all, "perf_overlay").value(), Some(2.0));
+    }
+
+    #[test]
+    fn overlay_appearance_preserves_native_and_legacy_preferences() {
+        let mut all = opts("");
+        assert_eq!(appearance_of(&all, None), Appearance::default());
+        appearance_defaults(&mut all, [UNSET, 0, 255]);
+        assert_eq!(appearance_of(&all, None), Appearance::default());
+        appearance_defaults(&mut all, [0, 80, 100]);
+        let desktop = Appearance { position: 0, opacity: 0.8, scale: 1.0, menu: 1.0 };
+        assert_eq!(appearance_of(&all, None), desktop);
+        let mut all = opts("panel_side=right\npanel_scale=250%\noverlay_opacity=40%\nmenu_scale=115%\n");
+        appearance_defaults(&mut all, [4, 65, 75]);
+        let expected = Appearance { position: 1, opacity: 0.4, scale: 2.5, menu: 1.15 };
+        assert_eq!(appearance_of(&all, None), expected);
+        assert_eq!(appearance_of(&all, Some(("overlay_opacity", None))).opacity, 0.65);
+        assert_eq!(appearance_of(&all, Some(("panel_position", Some(5)))).position, 5);
+        assert_eq!(appearance_of(&all, None), expected);
+        opt(&mut all, "panel_position").pick = Some(2);
+        assert_eq!(appearance_of(&all, None).position, 2);
+        opt(&mut all, "panel_side").env = Some(0.0);
+        assert_eq!(appearance_of(&all, None).position, 0);
+        opt(&mut all, "panel_position").env = Some(3.0);
+        assert_eq!(appearance_of(&all, None).position, 3);
+    }
+
+    #[test]
+    fn overlay_percentages_and_positions_reject_invalid_overrides() {
+        for (key, value, expected) in [
+            ("menu_scale", "115", 1.15), ("menu_scale", "75%", 0.75), ("menu_scale", "0.95", 0.95),
+            ("overlay_opacity", "40", 0.4), ("overlay_opacity", " 72.5% ", 0.73),
+            ("panel_scale", "250%", 2.5), ("panel_scale", "50", 0.5), ("panel_scale", "1.24", 1.24),
+            ("panel_position", " Bottom-Center ", 5.0), ("panel_side", "off", 0.0), ("panel_side", "right", 1.0),
+        ] {
+            assert_eq!(meant(setting(key), value), Some(expected));
+        }
+        for (key, value) in [
+            ("menu_scale", "116"), ("menu_scale", "NaN"), ("overlay_opacity", "39%"), ("overlay_opacity", "101"),
+            ("panel_scale", "true"), ("panel_scale", "0.49"), ("panel_position", "on"), ("panel_position", "middle"),
+        ] {
+            assert_eq!(meant(setting(key), value), None);
+        }
+    }
+
+    #[test]
+    fn overlay_appearance_saves_choices_without_rewriting_legacy_keys() {
+        let mut file = file::File::parse("[picture]\n; keep\npanel_side = left\nother = kept\n");
+        for key in ["panel_position", "overlay_opacity", "menu_scale", "panel_scale"] {
+            let def = setting(key);
+            for (i, choice) in def.choices.iter().enumerate() {
+                file.set(key, choice.text, def.page);
+                let mut all = opts(&file.text());
+                assert_eq!(opt(&mut all, key).pick, Some(i));
+                assert!(file.text().contains("; keep\npanel_side = left\nother = kept\n"));
+            }
+            file.set(key, "default", def.page);
+        }
+        assert_eq!(appearance_of(&opts(&file.text()), None).position, 0);
+    }
+
+    #[test]
+    fn overlay_cycles_restore_at_startup_without_touching_other_lines() {
+        let def = setting("perf_overlay");
+        assert_eq!((def.target.layer_default(), def.page, def.when), (Some("off"), larp_game::settings::Page::Picture, When::Now));
+        assert!(!idle(def) && !def.at_launch() && !def.ini_only() && !def.target.in_block());
+        let text = "[picture]\r\nperf_overlay = simple ; keep\r\nunknown = kept\r\n";
+        let mut file = file::File::parse(text);
+        for (mode, name) in [(2.0, "full"), (0.0, "default"), (1.0, "simple")] {
+            let mut all = opts(&file.text());
+            let o = opt(&mut all, "perf_overlay");
+            assert!(advance_overlay(o));
+            assert_eq!(o.value().unwrap_or(0.0), mode);
+            file.set(def.key, o.pick.map_or("default", |i| def.choices[i].text), def.page);
+            assert_eq!(file.text(), text.replace("simple", name));
+            let mut reopened = opts(&file.text());
+            assert_eq!(opt(&mut reopened, def.key).value().unwrap_or(0.0), mode);
+        }
+    }
+
+    #[test]
+    fn overlay_switch_is_temporary_and_keeps_the_saved_choice() {
+        let mut all = opts("perf_overlay=1\n");
+        let o = opt(&mut all, "perf_overlay");
+        assert_eq!(o.value(), Some(1.0));
+        for (word, value) in [("off", 0.0), ("0", 0.0), ("No", 0.0), ("false", 0.0), (" mini ", 1.0),
+                              ("small", 1.0), ("simple", 1.0), ("1", 2.0), ("full", 2.0), ("2", 2.0), ("yes", 2.0)] {
+            assert_eq!(meant(o.def, word), Some(value));
+        }
+        for word in ["", "3", "broken"] {
+            assert_eq!(meant(o.def, word), None);
+        }
+        o.env = meant(o.def, "1");
+        for next in [0.0, 1.0, 2.0] {
+            assert!(!advance_overlay(o));
+            assert_eq!((o.value(), o.pick), (Some(next), Some(1)));
+        }
+    }
+
+    #[test]
+    fn cycling_off_overrides_a_visible_desktop_default() {
+        let mut all = opts("perf_overlay=default\n");
+        let o = opt(&mut all, "perf_overlay");
+        o.profile = o.def.choice_index("full");
+        assert_eq!(o.usual(), "full");
+        assert!(advance_overlay(o));
+        assert_eq!((o.value(), o.pick), (Some(0.0), Some(0)));
+        o.pick = None;
+        assert_eq!(o.value(), Some(2.0));
+    }
+
+    #[test]
+    fn shortcut_defaults_follow_the_profile_but_remain_editable() {
+        let mut all = opts("menu_key = default\nfirst_person_key = f7\n");
+        shortcut_defaults(&mut all, [0x71, 0, 0]);
+        let menu = opt(&mut all, "menu_key");
+        assert_eq!((menu.pick, menu.shortcut(None), menu.usual().as_str()), (None, 0x71, "f2"));
+        menu.pick = menu.def.choice_index("f3");
+        assert_eq!(menu.shortcut(menu.pick), 0x72);
+        assert_eq!(menu.shortcut(None), 0x71);
+        assert_eq!(opt(&mut all, "panel_key").value(), Some(0.0));
+        assert_eq!(opt(&mut all, "first_person_key").value(), Some(118.0));
+        let mut native = opts("menu_key = F4\npanel_key = F1\n");
+        shortcut_defaults(&mut native, [0x70, 0x78, UNSET]);
+        let menu = native.iter().find(|o| o.def.key == "menu_key").unwrap();
+        assert_eq!(menu.shortcut(menu.pick), 0x73);
+        assert!(check_shortcut(&native, menu, None).is_err());
+        let panel = native.iter().find(|o| o.def.key == "panel_key").unwrap();
+        assert!(check_shortcut(&native, panel, panel.def.choice_index("f4")).is_err());
+    }
+
+    #[test]
+    fn recovery_keeps_the_desktop_default_across_reset_and_restart() {
+        let original = "menu_key=default\npanel_key=f2\n";
+        let defaults = [0x71, 0x78, UNSET];
+        let mut all = opts(original);
+        shortcut_defaults(&mut all, defaults);
+        let menu = opt(&mut all, "menu_key");
+        assert_eq!(menu.shortcut(menu.pick), 0x79);
+        assert_eq!(menu.usual(), "f2");
+        let menu = all.iter().find(|o| o.def.key == "menu_key").unwrap();
+        assert!(check_shortcut(&all, menu, None).is_err());
+        let panel = opt(&mut all, "panel_key");
+        panel.pick = panel.def.choice_index("f3");
+        let mut saved = file::File::parse(original);
+        saved.set(panel.def.key, "f3", panel.def.page);
+        let menu = opt(&mut all, "menu_key");
+        menu.pick = menu.def.choice_index("f1");
+        assert_eq!(menu.shortcut(menu.pick), 0x70);
+        let menu = all.iter().find(|o| o.def.key == "menu_key").unwrap();
+        saved.set(menu.def.key, "default", menu.def.page);
+        let live = menu.shortcut(None);
+        assert_eq!(live, 0x71);
+        let mut reopened = opts(&saved.text());
+        shortcut_defaults(&mut reopened, defaults);
+        let menu = opt(&mut reopened, "menu_key");
+        assert_eq!(menu.shortcut(menu.pick), live);
+    }
+
+    #[test]
+    fn shortcut_conflicts_always_leave_a_working_settings_key() {
+        for (text, defaults, env) in [
+            ("menu_key=f1\npanel_key=f1\n", [UNSET; 3], None),
+            ("menu_key=F2\n", [UNSET, 0x71, UNSET], None),
+            ("panel_key=f3\n", [0x72, UNSET, UNSET], None),
+            ("", [0x73, 0x73, UNSET], None),
+            ("menu_key=f1\npanel_key=off\n", [UNSET; 3], Some(112.0)),
+            ("menu_key=off\n", [0, 0x79, 1], None),
+        ] {
+            let mut all = opts(text);
+            opt(&mut all, "panel_key").env = env;
+            shortcut_defaults(&mut all, defaults);
+            let menu = opt(&mut all, "menu_key");
+            assert_eq!(menu.shortcut(menu.pick), 0x79);
+            let panel = opt(&mut all, "panel_key");
+            assert_ne!(panel.shortcut(panel.pick), 0x79);
+        }
+    }
+
+    #[test]
+    fn shortcut_values_survive_round_trips_and_reject_reserved_or_invalid_keys() {
+        for key in KEYS {
+            let def = setting(key);
+            assert!(!idle(def));
+            let mut file = file::File::parse(&format!("[picture]\n{key} = default ; keep\nother = kept\n"));
+            for (i, c) in def.choices.iter().enumerate() {
+                file.set(key, c.text, def.page);
+                let saved = file.text();
+                assert!(saved.contains(" ; keep\nother = kept"));
+                let mut all = opts(&saved);
+                assert_eq!(opt(&mut all, key).pick, Some(i));
+                assert_eq!(meant(def, c.text), Some(c.value));
+            }
+            assert_eq!(choice(def, "default"), Some(None));
+            if key != "menu_key" {
+                assert_eq!(meant(def, "f10"), None);
+            }
+            for bad in ["1", "yes", "on", "f5-invalid", "0xffff"] {
+                assert_eq!(meant(def, bad), None);
+            }
+        }
+        let mut all = opts("panel_key = PgUp\npanel_key = f10\nfirst_person_key = disabled\n");
+        let panel = opt(&mut all, "panel_key");
+        panel.env = meant(panel.def, "print screen");
+        assert_eq!(panel.value(), Some(44.0));
+        panel.env = None;
+        assert_eq!(panel.value(), Some(33.0));
+        assert_eq!(opt(&mut all, "first_person_key").value(), Some(0.0));
+    }
+
+    #[test]
+    fn the_last_good_value_counts_and_the_environment_before_it() {
+        let mut all = opts("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\nwho = 1\nstray\n");
+        assert_eq!(opt(&mut all, "frame_rate").value(), Some(40.0));
+        assert_eq!((opt(&mut all, "vignette").value(), opt(&mut all, "heat_haze").value()), (Some(0.0), None));
+        let rate = opt(&mut all, "frame_rate");
+        rate.env = Some(144.0);
+        assert_eq!((rate.value(), rate.text(144.0), rate.text(40.0)), (Some(144.0), "144".into(), "40".into()));
+    }
+
+    #[test]
+    fn legacy_anti_lag_uses_the_same_choice_and_save_slot() {
+        let mut all = opts("antilag2 = on\n");
+        let lag = opt(&mut all, "anti_lag");
+        assert_eq!(lag.pick, Some(1));
+        assert_eq!(lag.def.env, Some("LARP_ANTI_LAG"));
+        assert_eq!(meant(lag.def, "1"), Some(1.0));
+        let mut file = file::File::parse("anti_lag = off\nantilag2 = on\n");
+        file.set("anti_lag", "off", lag.def.page);
+        assert_eq!(opt(&mut opts(&file.text()), "anti_lag").pick, Some(0));
+        assert_eq!(opt(&mut opts("antilag2 = on\nanti_lag = off"), "anti_lag").pick, Some(0));
+    }
+
+    #[test]
+    fn vram_file_and_environment_share_units_and_limits() {
+        for (text, expected) in [
+            ("6144", 6144.0), ("6500MB", 6500.0), ("6500", 6500.0), ("6500.5 MiB", 6501.0),
+            ("512m", 512.0), ("6.5GB", 6656.0), ("7g", 7168.0), ("128", 131072.0),
+            ("off", 0.0), ("0", 0.0), ("false", 0.0), ("no", 0.0),
+        ] {
+            let mut all = opts(&format!("vram_limit = {text}"));
+            let limit = opt(&mut all, "vram_limit");
+            assert_eq!(limit.def.env, Some("LARP_VRAM_LIMIT"));
+            assert_eq!(limit.value(), Some(expected), "{text}");
+            assert_eq!(meant(limit.def, text), Some(expected));
+            assert_eq!(limit.text(expected), if expected == 0.0 { "off".into() } else { expected.to_string() });
+            limit.env = meant(limit.def, "default");
+            assert_eq!(limit.value(), Some(0.0));
+        }
+        for bad in ["129", "511MB", "129GB", "NaN", "inf", "-1", "on", "6Gi"] {
+            let mut all = opts(&format!("vram_limit = 6500\nvram_limit = {bad}"));
+            let limit = opt(&mut all, "vram_limit");
+            assert_eq!(meant(limit.def, bad), None);
+            assert_eq!(limit.value(), Some(6500.0));
+        }
+        let mut all = opts("vram_limit = 6500\nvram_limit = 6.5GB");
+        assert_eq!(opt(&mut all, "vram_limit").pick, Some(4));
+    }
+
+    #[test]
+    fn the_screens_own_rate_is_never_what_the_engine_gets_as_it_stands() {
+        let mut all = opts("frame_rate = auto\nlod_scale = 2\n");
+        let rate = opt(&mut all, "frame_rate");
+        assert_eq!((rate.value(), rate.text(AUTO_RATE), rate.by_screen()), (Some(AUTO_RATE), "auto".into(), true));
+        assert_eq!([None, Some(120), Some(143), Some(360)].map(|hz| rate.given(hz)), [60.0, 120.0, 144.0, 360.0].map(Some));
+        // The game's clock moves on by a frame of that rate at the least: what is shown never comes faster.
+        assert_eq!([None, Some(24), Some(60), Some(120), Some(144), Some(165), Some(240), Some(500)].map(below), [60, 23, 59, 116, 138, 157, 224, 430]);
+        assert!((24..=1000).all(|hz| below(Some(hz)) < hz && below(Some(hz)) <= auto_frame_rate(Some(hz))));
+        // Any other rate goes as it is, whatever the screen.
+        rate.pick = choice(rate.def, "30").unwrap();
+        assert_eq!((rate.by_screen(), rate.given(Some(120))), (false, Some(30.0)));
+        assert_eq!(opt(&mut all, "lod_scale").given(Some(120)), opt(&mut all, "lod_scale").value());
+    }
+
+    #[test]
+    fn a_variable_may_say_it_in_its_own_words() {
+        let all = [
+            ("frame_rate", " Auto ", Some(AUTO_RATE)),
+            ("frame_rate", "144", Some(144.0)),
+            ("frame_rate", "0", None),
+            ("frame_rate", "fast", None),
+            ("traffic_density", "75%", Some(0.75)),
+            ("traffic_density", "0.5", Some(0.5)),
+            ("traffic_density", "9", None),
+            ("display_mode", " Windowed ", Some(0.0)),
+            ("display_mode", "fullscreen", Some(1.0)),
+            ("resolution", "2560x1440", Some(size(2560, 1440))),
+            ("resolution", "2560x1441", None),
+            ("hdr", "true", Some(1.0)),
+            ("hdr", "1", Some(1.0)),
+            ("hdr_paper_white", "217", Some(217.0)),
+            ("hdr_paper_white", "50", Some(80.0)),
+            ("hdr_paper_white", "700", Some(500.0)),
+            ("hdr_paper_white", "NaN", None),
+            ("live_vsync", "1", Some(1.0)),
+            ("live_vsync", "true", Some(1.0)),
+            ("live_vsync", "0", Some(0.0)),
+            ("live_vsync", "Half", Some(2.0)),
+            ("live_vsync", "4", Some(4.0)),
+            ("live_vsync", "5", None),
+            ("upscaler", "off", Some(0.0)),
+            ("upscaler", "taa", Some(0.0)),
+            ("upscaler", "native", Some(0.0)),
+            ("upscaler", "dlss", Some(1.0)),
+            ("upscaler", "fsr", Some(2.0)),
+            ("upscaler", "XeSS", Some(3.0)),
+            ("frame_generator", "xess", Some(3.0)),
+            ("frame_generator", "fsr", Some(2.0)),
+            ("frame_generation", "4x", Some(3.0)),
+            ("upscaler", "auto", Some(4.0)),
+            ("upscaler_sharpening", "0.4", Some(0.4)),
+            ("upscaler_sharpening", "40%", Some(0.4)),
+            ("upscaler_sharpening", " OFF ", Some(0.0)),
+            ("upscaler_sharpening", "0.375", Some(0.375)),
+            ("upscaler_sharpening", "101%", None),
+            ("upscaler_sharpening", "NaN", None),
+            ("upscaler_sharpener", "rcas", Some(0.0)),
+            ("upscaler_sharpener", "CAS", Some(1.0)),
+            ("upscaler_sharpener", " nis ", Some(2.0)),
+            ("upscaler_sharpener", "2", Some(2.0)),
+            ("upscaler_sharpener", "on", None),
+            ("first_person", "1", Some(1.0)),
+            ("full_reflections", "on", Some(1.0)),
+            ("anisotropic_filtering", "8x", Some(8.0)),
+            ("anisotropic_filtering", "32", Some(16.0)),
+            ("perf_overlay", "mini", Some(1.0)),
+            ("perf_overlay", "1", Some(2.0)),
+            ("perf_overlay", "full", Some(2.0)),
+        ];
+        for (key, text, want) in all {
+            assert_eq!(meant(setting(key), text), want, "{key}={text}");
+        }
+    }
+
+    #[test]
+    fn rr_settings_accept_live_switch_and_startup_presets() {
+        assert_eq!(meant(setting("ray_reconstruction"), "1"), Some(1.0));
+        for (name, n) in [("auto", 0.0), ("d", 4.0), ("E", 5.0), ("F", 6.0), ("6", 6.0)] {
+            assert_eq!(meant(setting("ray_reconstruction_preset"), name), Some(n));
+        }
+        let options = opts("ray_reconstruction = on\nrr_preset = E\nray_reconstruction_preset = F\n");
+        let value = |key| options.iter().find(|o| o.def.key == key).unwrap().value();
+        assert_eq!(value("ray_reconstruction"), Some(1.0));
+        assert_eq!(value("ray_reconstruction_preset"), Some(6.0));
+    }
+
+    #[test]
+    fn sampler_settings_have_the_same_meaning_in_the_file_and_the_environment() {
+        for (key, name, default, cases) in [
+            ("texture_sharpness", "LARP_SECONDARY_MIP_BIAS", "sharp", &[
+                ("sharp", 0.0), ("1", 0.0), ("TRUE", 0.0), ("on", 0.0), ("yes", 0.0), ("soft", 1.0),
+                ("off", 2.0), ("0", 2.0), ("no", 2.0), ("false", 2.0),
+            ][..]),
+            ("anisotropic_filtering", "LARP_ANISO", "16x", &[
+                ("on", 16.0), ("16", 16.0), ("16X", 16.0), ("1", 16.0), ("true", 16.0), ("yes", 16.0),
+                ("off", 0.0), ("0", 0.0), ("false", 0.0), ("no", 0.0),
+            ][..]),
+            ("texture_bias", "LARP_MIP_BIAS", "off", &[
+                ("auto", MIP_BIAS_AUTO), ("auto-soft", MIP_BIAS_AUTO_SOFT), ("auto_soft", MIP_BIAS_AUTO_SOFT),
+                ("-0.5", -0.5), ("-0.35", -0.35), ("off", 0.0), ("0", 0.0), ("0.0", 0.0), ("-16", -16.0), ("16", 16.0),
+            ][..]),
+        ] {
+            let def = setting(key);
+            assert_eq!((def.env, def.target.layer_default()), (Some(name), Some(default)));
+            assert!(!def.at_launch() && !def.ini_only() && !idle(def) && !def.target.in_block());
+            assert_eq!(def.when, When::Now);
+            for &(text, value) in cases {
+                assert_eq!(meant(def, text), Some(value), "{name}={text}");
+                let mut all = opts(&format!("{key} = {text}\n"));
+                assert_eq!(opt(&mut all, key).value(), Some(value), "{key}={text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_custom_bias_is_exact_and_only_another_valid_choice_replaces_it() {
+        let key = "texture_bias";
+        let def = setting(key);
+        assert_eq!(meant(def, "default"), Some(0.0));
+        for bad in ["-100", "-101", "NaN", "inf", "-inf", "-16.01", "16.01", "true"] {
+            assert_eq!(meant(def, bad), None);
+            assert_eq!(choice(def, bad), None);
+        }
+        let mut all = opts("texture_bias = auto\ntexture_bias = -0.35\ntexture_bias = -100\n");
+        let bias = opt(&mut all, key);
+        assert_eq!((bias.value(), bias.pick), (Some(-0.35), None));
+        for (v, text) in [(0.0, "off"), (MIP_BIAS_AUTO, "auto"), (MIP_BIAS_AUTO_SOFT, "auto-soft"), (-0.35, "-0.35"), (0.00001, "0.00001")] {
+            assert_eq!(bias.text(v), text);
+        }
+        bias.env = meant(def, "auto-soft");
+        assert_eq!(bias.value(), Some(MIP_BIAS_AUTO_SOFT));
+        for (text, value) in [("default", None), ("off", Some(0.0)), ("-1", Some(-1.0)), ("0.00001", Some(0.00001))] {
+            let mut all = opts(&format!("texture_bias = -0.35\ntexture_bias = {text}\n"));
+            assert_eq!(opt(&mut all, key).value(), value);
+        }
+    }
+
+    #[test]
+    fn scene_adjustments_accept_the_same_units_in_the_file_and_environment() {
+        for (key, text, want) in [
+            ("color_filter", "off", 0.0),
+            ("color_filter", "35%", 35.0),
+            ("color_filter", "35", 35.0),
+            ("color_filter", "0.35", 35.0),
+            ("color_filter", "1%", 1.0),
+            ("color_filter", "1", 100.0),
+            ("color_filter", "0.5", 50.0),
+            ("exposure", "off", 0.0),
+            ("exposure", "-0.3", -0.3),
+            ("exposure", "+2", 2.0),
+            ("exposure", "-2.0", -2.0),
+        ] {
+            assert_eq!(meant(setting(key), text), Some(want));
+            let mut all = opts(&format!("{key} = {text}\n{key} = NaN\n"));
+            let o = opt(&mut all, key);
+            assert_eq!(o.value(), Some(want));
+            assert_eq!(o.pick, o.def.choices.iter().position(|c| c.value == want));
+            o.env = Some(0.0);
+            assert_eq!(o.value(), Some(0.0));
+        }
+        for (key, bad) in [("color_filter", ["-1", "101%", "inf"]), ("exposure", ["-2.01", "+2.00001", "NaN"])] {
+            assert!(bad.iter().all(|v| meant(setting(key), v).is_none()));
+            assert_eq!(meant(setting(key), "default"), Some(0.0));
+            let mut all = opts(&format!("{key} = 0.37\n{key} = default\n"));
+            assert_eq!(opt(&mut all, key).value(), None);
+        }
+    }
+
+    #[test]
+    fn the_log_names_what_cannot_be_done_yet() {
+        let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
+        let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
+        let mut want = vec!["ray_reconstruction"];
+        if !streamline::there() { want.push("reflex"); }
+        if !framegen::available() { want.extend(["frame_generation", "frame_generator"]); }
+        want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
+        assert_eq!(missing, want);
+    }
+
+    #[test]
+    fn a_file_of_the_program_before_brings_no_heap_of_warnings() {
+        use before::Says::*;
+        let text = "exposure = 0.5\nhdr_peak_nits = default\nlive_drop_late = DEFAULT\nquality_preset = ultra\nf10_menu_style = dock_right\nreflex = boost\nexposur = 1\n";
+        let file = file::File::parse(text);
+        // (What has a key here and nothing behind it is named with the options.)
+        assert_eq!(not_yet(&file), ["f10_menu_style = dock_right"]);
+        let said: Vec<_> = file.entries().filter(|e| !SETTINGS.iter().any(|s| s.key == e.key)).map(|e| before::says(e.key, e.value)).collect();
+        assert_eq!(said, [Nothing, Nothing, Nothing, NotYet, Unknown]);
+    }
+
+    #[test]
+    fn shared_launcher_options_are_known() {
+        let text = "[picture]
+raw_reflections = on
+full_reflections = on
+anisotropic_filtering = 16x
+perf_overlay = simple
+panel_position = top-right
+rain_fix = on
+texture_sharpness = soft
+anti_lag = on
+neural_rendering_detail = default
+hdr_black_level = default
+[controller]
+controller_light_bar = on
+controller_remap_drone_square = default
+right_stick_curve = default";
+        let mut all = opts(text);
+        for entry in file::File::parse(text).entries() {
+            let key = native_key(entry.key);
+            assert!(all.iter().any(|o| o.def.key == key) || before::says(key, entry.value) != before::Says::Unknown, "{key}");
+        }
+        for (key, value) in [("full_reflections", 1.0), ("anisotropic_filtering", 16.0), ("perf_overlay", 1.0), ("panel_position", 1.0), ("rain_fix", 1.0)] {
+            let o = opt(&mut all, key);
+            assert_eq!(o.value(), Some(value), "{key}");
+            assert!(!idle(o.def) && !o.def.ini_only() && !o.def.target.in_block());
+            assert_eq!(matches!(o.def.when, When::Reset), key == "full_reflections");
+        }
+        assert_eq!(opt(&mut opts("panel_position = top-left"), "panel_position").value(), Some(0.0));
+        for (text, level) in [("off", 0), ("1", 16), ("2x", 2), ("4", 4), ("8X", 8), ("on", 16), ("16x", 16)] {
+            let mut all = opts(&format!("anisotropic_filtering = {text}"));
+            assert_eq!(opt(&mut all, "anisotropic_filtering").value(), Some(level.into()));
+        }
+    }
+
+    #[test]
+    fn a_choice_changes_one_line_of_the_players_file() {
+        let folder = std::env::temp_dir().join(format!("hustler-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        // None yet: all of it is written, and reads as nothing set.
+        keep(&path, setting("first_person"), "on").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let set: Vec<_> = opts(&text).iter().filter(|o| o.value().is_some()).map(|o| o.def.key).collect();
+        assert_eq!(set, ["first_person"]);
+        std::fs::write(&path, "panel_position = top-left\n").unwrap();
+        keep(&path, setting("panel_position"), "top-right").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "panel_position = top-right\n");
+        // The player's own, with notes, other line ends and keys nobody here knows.
+        let theirs = "; mine\r\n[picture]\r\nhdr = on ; for the TV\r\nsync_interval_of_mine = 1\r\nfirst_person = on\r\n";
+        std::fs::write(&path, theirs).unwrap();
+        keep(&path, setting("first_person"), "off").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs.replace("first_person = on", "first_person = off"));
+        // Somebody else wrote it meanwhile: theirs stays.
+        assert!(write(&path, Some("what it was"), "ours").is_err());
+        assert!(write(&path, None, "ours").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs.replace("first_person = on", "first_person = off"));
+        // Written with an editor that takes two bytes for a letter: read all the same, and written the usual way.
+        let wide = |text: &str| [vec![0xFF, 0xFE], text.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+        std::fs::write(&path, wide(theirs)).unwrap();
+        keep(&path, setting("first_person"), "off").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs.replace("first_person = on", "first_person = off"));
+        // Somebody has it for himself for a moment.
+        let held = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        assert!(std::fs::read(&path).is_err());
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(held);
+            });
+            keep(&path, setting("first_person"), "on").unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing is left over");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_a_settled_target_overrides_the_list_including_auto() {
+        for output in [(3440, 1440), (5120, 1440), (1920, 1200), (2560, 1600), (3840, 2400)] {
+            let target = crate::mods::UltrawideTarget { output, ui: larp_ultrawide::ui_size(output) };
+            assert_eq!(run_size(output, Some(target)), output);
+            assert_eq!(run_size((1920, 1080), Some(target)), output);
+            assert_eq!(run_size(output, None), listed(output.0, output.1));
+            assert_ne!(run_size(output, None), output);
+        }
+    }
+
+    #[test]
+    fn the_engines_settings_get_the_players_and_keep_the_rest() {
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = Block(block.as_mut_ptr());
+        let field = |key: &str| match setting(key).target {
+            Target::Field { at, kind } => (at, kind),
+            _ => panic!("{key} is no field"),
+        };
+        let (rate, lod, grass, small) = (field("frame_rate"), field("lod_scale"), field("grass_lod"), field("small_cull_threshold"));
+        let Target::OutputSize { width_at, height_at } = setting("resolution").target else { panic!() };
+        // SAFETY: a block of this test's.
+        unsafe {
+            let fill = || {
+                b.put(rate.0, rate.1, 30.0);
+                b.put(lod.0, lod.1, 1.0);
+                b.put(grass.0, grass.1, 0.5);
+                b.put(small.0, small.1, 0.0);
+                b.put(width_at, Kind::U32, 1920.0);
+                b.put(height_at, Kind::U32, 1200.0);
+                b.put(0x638, Kind::Bool, 0.0);
+            };
+            fill();
+            let mut s = State { buttons: Default::default(), path: PathBuf::new(), unread: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, changed: Vec::new() };
+            opt(&mut s.opts, "draw_scale").env = Some(0.5);
+            let said = applying(&mut s, b).unwrap();
+            assert!(said.contains("frame_rate = 60 (it had 30)") && said.contains("the picture is 1920x1080"), "{said}");
+            let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-5, "{a} {b}");
+            near(b.get(rate.0, rate.1), 60.0);
+            near(b.get(lod.0, lod.1), 0.5);
+            near(b.get(grass.0, grass.1), 0.25);
+            near(b.get(small.0, small.1), 1.25);
+            // The size the engine does not have became one it has, and the interface has its own picture.
+            assert_eq!((b.get(width_at, Kind::U32), b.get(height_at, Kind::U32)), (1920.0, 1080.0));
+            assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 3840.0, 2160.0]);
+            // Again: the same comes out of it, and nothing is said.
+            fill();
+            assert_eq!(applying(&mut s, b), None);
+            near(b.get(lod.0, lod.1), 0.5);
+            assert_eq!(b.get(height_at, Kind::U32), 1080.0);
+            // As large as the interface's picture: it needs none.
+            let mut s = State { buttons: Default::default(), path: PathBuf::new(), unread: None, opts: opts(""), output: None, changed: Vec::new() };
+            b.put(width_at, Kind::U32, 3840.0);
+            b.put(height_at, Kind::U32, 2160.0);
+            assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
+            assert_eq!(b.get(0x638, Kind::Bool), 0.0);
+        }
+        assert_eq!([(2560, 1600), (3440, 1440), (1680, 1050), (800, 600)].map(|(w, h)| listed(w, h)), [(2560, 1440), (2560, 1440), (1664, 936), (1280, 720)]);
+    }
+
+    #[test]
+    fn a_change_goes_into_a_copy_of_what_the_engine_has() {
+        let at = |key: &str| match setting(key).target {
+            Target::Field { at, kind } => (at, kind),
+            _ => unreachable!(),
+        };
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        // SAFETY: this test's own.
+        let get = |key: &str| unsafe { block.get(at(key).0, at(key).1) };
+        let put = |key: &str, v| unsafe { block.put(at(key).0, at(key).1, v) };
+        put("frame_rate", 30.0);
+        put("lod_scale", 1.0);
+        put("small_cull_threshold", 1.0);
+        let mut s = State { buttons: Default::default(), path: PathBuf::new(), unread: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), changed: Vec::new() };
+        // SAFETY: as above.
+        let turn = |s: &mut State| unsafe { changing(s, block) };
+        // (What the engine had by itself is known from its first settings.)
+        for o in &mut s.opts {
+            // SAFETY: as above.
+            o.own = unsafe { block.has(o.def.target) };
+        }
+        assert_eq!(turn(&mut s), "");
+        let pick = |s: &mut State, key: &'static str, text: &str| {
+            let o = s.opts.iter_mut().find(|o| o.def.key == key).unwrap();
+            o.pick = choice(o.def, text).unwrap();
+            s.changed.push(key);
+        };
+        pick(&mut s, "frame_rate", "default");
+        assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 30", 30.0));
+        // The screen's own rate is one the engine can count with.
+        pick(&mut s, "frame_rate", "auto");
+        assert!(turn(&mut s).starts_with("frame_rate = ") && get("frame_rate") >= 60.0, "{}", get("frame_rate"));
+        // How far things are drawn is three fields, except what the player has set by itself.
+        pick(&mut s, "draw_scale", "50%");
+        pick(&mut s, "small_cull_threshold", "4");
+        turn(&mut s);
+        assert_eq!((get("lod_scale"), get("small_cull_threshold"), get("grass_lod")), (0.5, 4.0, 0.0));
+        pick(&mut s, "draw_scale", "default");
+        pick(&mut s, "small_cull_threshold", "default");
+        turn(&mut s);
+        assert_eq!((get("lod_scale"), get("small_cull_threshold")), (1.0, 1.0));
+        assert!(s.changed.is_empty());
+    }
+
+    #[test]
+    fn sharpening_defaults_and_live_choices_reach_the_renderer() {
+        let _guard = crate::d3d::tests::one_at_a_time();
+        let mut all = opts("upscaler_sharpening = off\nupscaler_sharpener = nis\n");
+        let strength = opt(&mut all, "upscaler_sharpening");
+        assert_eq!(strength.def.env, Some("LARP_SHARPENING"));
+        assert_eq!(strength.def.target.layer_default(), Some("0.2"));
+        tell(strength);
+        assert_eq!(sharpen::strength(), 0.0);
+        strength.pick = None;
+        tell(strength);
+        assert_eq!(sharpen::strength(), 0.2);
+        let filter = opt(&mut all, "upscaler_sharpener");
+        assert_eq!(filter.def.env, Some("LARP_SHARPENER"));
+        assert_eq!(filter.def.target.layer_default(), Some("rcas"));
+        tell(filter);
+        assert_eq!(sharpen::mode(), sharpen::Mode::Nis);
+        filter.pick = None;
+        tell(filter);
+        assert_eq!(sharpen::mode(), sharpen::Mode::Rcas);
+        sharpen::ask(0.0);
+    }
+
+    #[test]
+    fn a_menu_has_only_what_does_something() {
+        let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
+        for key in ["upscaler", "upscaler_mode", "upscaler_sharpening", "upscaler_sharpener"] {
+            assert_eq!(hidden.contains(&key), !dlss::any());
+        }
+        for key in ["frame_generation", "frame_generator"] {
+            assert_eq!(hidden.contains(&key), !framegen::available());
+        }
+        assert_eq!(hidden.contains(&"reflex"), !streamline::there());
+        let nothing = ["ray_reconstruction", "sync_interval"];
+        for key in ["neural_rendering", "neural_rendering_scale"] {
+            assert_eq!(hidden.contains(&key), !nr::there());
+        }
+        assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
+        for key in ["hdr", "hdr_paper_white"] {
+            let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+            assert!(!idle(def) && !def.at_launch() && !def.ini_only() && matches!(def.when, When::Now));
+        }
+        assert!(choose("no such thing", None).is_err());
+    }
+}

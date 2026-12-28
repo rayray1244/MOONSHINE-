@@ -18,6 +18,12 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'The console version the game’s graphics start from. Series X adds detail over Series S.',
     impact: { GPU: 2, VRAM: 3 },
   },
+  renderer: {
+    label: 'Renderer',
+    description:
+      'Native draws straight from the game’s own data, which can give more FPS. It works best on Windows 11 with Resizable BAR. Path tracing does not work with it yet, and some other settings have no effect. Your saves are backed up before it starts.',
+    tag: 'Experimental',
+  },
   upscaler: {
     label: 'Upscaling',
     description:
@@ -206,6 +212,16 @@ export const settingCopy: Record<string, SettingCopy> = {
   first_person_key: { label: 'First-person key' },
   panel_key: { label: 'Performance overlay key' },
   perf_alerts: { label: 'Performance alerts' },
+  pathTracing: {
+    label: 'Path tracing',
+    description:
+      'Traces sunlight, lamps, reflections and bounced light with rays. Very heavy: expect a large FPS drop. Needs an NVIDIA RTX card and the Normal renderer. DLSS and Ray Reconstruction are switched on for it, frame generation off. In the game, F1 opens its menu and F3 switches it on and off.',
+  },
+  resizableBar: {
+    label: 'Resizable BAR',
+    description:
+      'Lets the processor write straight into the graphics card’s memory. Turn it off if the game crashes or stutters with it.',
+  },
   hidePipelineBanner: {
     label: 'Shader progress bar',
     description: 'Shows progress while the game compiles shaders in the background.',

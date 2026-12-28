@@ -27,6 +27,7 @@ use crate::hostmem::Pool;
 mod cardwait;
 mod ending;
 mod hitch_detail;
+mod hitch_log;
 mod sweepfree;
 mod vblanks;
 mod fedscatter;
@@ -2085,8 +2086,8 @@ pub(crate) fn now_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// [`now_ms`] as it was last moved ([`tick`]): at every submission, at
-/// every frame begun and every 100 ms by the thread that watches for stalls
+/// [`now_ms`] as it was last moved ([`tick`]): at every submission, frame
+/// begin and present, and every 100 ms by the thread that watches for stalls
 /// (`crate::stall`). 0: not moved yet. A host object is noted as used at
 /// every bind that names it (a run's profile: the clock was 4% of the
 /// recording threads' samples), for an idle time of seconds.
@@ -2098,17 +2099,22 @@ pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
+/// Milliseconds at the last tick, or the clock itself until the first tick.
+#[inline]
+pub(crate) fn coarse_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    }
+}
+
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start, by [`COARSE_MS`] (the clock itself until that is
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
-        0 => now_ms(),
-        ms => ms,
-    };
-    (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
+    (crate::frame::current() << 32) | ((coarse_ms() / 100) & 0xffff_ffff)
 }
 
 /// A number no earlier call gave, never 0: what a container of the bind
@@ -3657,6 +3663,11 @@ pub(crate) fn time_hitch<T>(slot: usize, work: impl FnOnce() -> T) -> T {
     result
 }
 
+fn hitch_threshold_set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("LARP_HITCH_MS").is_ok_and(|v| v.trim().parse::<u64>().is_ok()))
+}
+
 fn hitch_threshold_us() -> u64 {
     static THRESH: OnceLock<u64> = OnceLock::new();
     *THRESH.get_or_init(|| {
@@ -4153,7 +4164,12 @@ pub(crate) fn apply_background_mode(host: &Host) {
     });
 }
 
-/// `LARP_D3D12_BG_MODE=commit|discard`, both allowed without Developer Mode:
+/// `LARP_D3D12_BG_MODE=commit|discard`, both allowed without Developer Mode;
+/// nothing unless asked for. NVIDIA's 621 drivers can fail inside their
+/// background shader compiler while DLSS frame generation presents
+/// (`nvwgf2umx.dll+0xb1722c`, `+0xfd8ab9`). `commit` was the default for that
+/// in 1.1.2 Beta 3 and changed nothing: 50 % of the crash reports with frame
+/// generation were such ones, 46 % in Beta 2.
 /// `commit` tells the driver that it has measured enough and may finish its
 /// shader work, `discard` that what it measured so far no longer counts. Made
 /// in the world, at most every 10 s; the driver may measure again in between.
@@ -4195,6 +4211,9 @@ fn parse_bg_action(value: &str) -> Option<D3D12_MEASUREMENTS_ACTION> {
 fn bg_mode_only_overrides_the_driver_for_explicit_modes() {
     for value in ["", "default", "invalid"] {
         assert_eq!(parse_bg_mode(value), None);
+        assert_eq!(parse_bg_action(value), None);
+    }
+    for value in ["allowed", "no-work"] {
         assert_eq!(parse_bg_action(value), None);
     }
     for (value, action) in [("commit", D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS), (" discard ", D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS)] {
@@ -23112,6 +23131,7 @@ struct Meter {
     intervals: Vec<u32>,
     gate: crate::frame::GateStats,
     adaptive_wait_us: u64,
+    hitches: hitch_log::HitchLog,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
     /// The caption the window had, once read.
@@ -23142,6 +23162,7 @@ impl Meter {
             intervals: Vec::new(),
             gate: Default::default(),
             adaptive_wait_us: 0,
+            hitches: hitch_log::HitchLog::default(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
@@ -23219,7 +23240,18 @@ impl Meter {
                 present_us: h_us[HITCH_PRESENT],
                 paced_us,
             });
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+            if let Some(rest) = self.hitches.over(now) {
+                tracing::warn!(
+                    frames = rest.frames,
+                    longest_ms = format_args!("{:.1}", f64::from(rest.longest_us) / 1e3),
+                    average_ms = format_args!("{:.1}", rest.total_us as f64 / f64::from(rest.frames) / 1e3),
+                    "hitches: more slow frames in the last seconds, without a line each (LARP_HITCH_MS=65 writes all)"
+                );
+            }
+            // Someone who set a threshold looks for hitches and wants them all.
+            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active()
+                && (hitch_threshold_set() || self.hitches.admits(now, dt_us))
+            {
                 let (recovers, wait_us) = FRAME_BATCH_STATS.get().map_or((0, 0), |take| take());
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
@@ -23737,6 +23769,9 @@ impl Host {
         // The scene plane sets the presentation size. Overlay planes, including
         // the Series S 4K UI, are sampled at that size when composed.
         let size @ [width, height] = [desc.Width as u32, desc.Height];
+        if width == 0 || height == 0 {
+            return None;
+        }
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -23749,6 +23784,7 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let _sl_present_thread = crate::streamline::enter_present_thread();
         // Guest order may end before DXGI. Keep Reflex ownership serialized
         // by the presenter itself through every early return.
         let _reflex = crate::reflex::present_prepare();
@@ -24027,11 +24063,13 @@ impl Host {
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
-                let hr = {
+                let (present_entry, hr) = {
                     let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    entry = std::time::Instant::now();
-                    p.swap_chain.Present(sync_interval, flags)
+                    crate::streamline::present_sync(|| {
+                        (std::time::Instant::now(), p.swap_chain.Present(sync_interval, flags))
+                    })
                 };
+                entry = present_entry;
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
@@ -24797,7 +24835,10 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+            // The player can turn it off (`LARP_RESIZABLE_BAR=off`).
+            let wanted = !std::env::var("LARP_RESIZABLE_BAR")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"));
+            wanted && asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
         })
     }
 

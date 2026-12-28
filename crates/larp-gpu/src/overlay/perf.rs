@@ -719,7 +719,7 @@ mod sampler {
         }
     }
 
-    /// The estimated ratio under which frame generation counts as paused:
+    /// The counted ratio under which frame generation counts as paused:
     /// DLSS-G can stand aside frame by frame (no inputs, no camera, a plain
     /// frame, no Reflex frame) while its count and generator stay set, and
     /// then the swap chain shows only the title's own frames. Real ratios
@@ -774,6 +774,7 @@ mod sampler {
             let rate = self.rate();
             PerfView {
                 version: overlay::version().into(),
+                renderer: None,
                 fps: rate.map(|(fps, _)| fps as f32),
                 frame_ms: rate.map(|(_, ms)| ms),
                 frames_ms: self.times.iter().copied().collect(),
