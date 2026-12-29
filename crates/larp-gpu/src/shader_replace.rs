@@ -471,6 +471,14 @@ impl File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
+// Blackwell 616-620 Windows drivers (verified on RTX 5070 616.92 and RTX 5070 Ti
+// 616.64): NVIDIA ptxas explodes to 50+ GB system commit on the two ~1900-block
+// raw-lifted checkerboard tiled-shadow replacements. Skip them on affected
+// Blackwell drivers so the compact LanePairs translator runs cleanly (<50 MB);
+// RTX 40/30, AMD, and Blackwell 621+ still activate them.
+const SHADOW_CB: ReplacementKey = (ReplacementHash(0xbe6c_e5d8_49d5_1127), "compute");
+const SHADOW_ALPHA_CB: ReplacementKey = (ReplacementHash(0x922e_1d0e_e1e1_9a85), "compute");
+
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
@@ -719,6 +727,9 @@ impl Replacements {
             && let Some(smooth) = self.smooth.get_or_init(|| smooth_form(base))
         {
             return Some(smooth);
+        }
+        if matches!(key, SHADOW_CB | SHADOW_ALPHA_CB) && use_od {
+            return None;
         }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
@@ -2534,6 +2545,17 @@ mod tests {
         assert_ne!(missing.identity(true), missing.identity(false));
         assert_eq!(ready.identity(true), folder(5, Some(2)).identity(true));
         assert_ne!(ready.identity(true), folder(1, Some(5)).identity(true));
+
+        let cb_folder = Replacements {
+            files: [(super::SHADOW_CB, file(7)), (super::SHADOW_ALPHA_CB, file(8))].into(),
+            shadow_od: OnceLock::new(),
+            smooth: OnceLock::new(),
+        };
+        assert_eq!(cb_folder.active(super::SHADOW_CB, false).unwrap().bytes, [7]);
+        assert_eq!(cb_folder.active(super::SHADOW_ALPHA_CB, false).unwrap().bytes, [8]);
+        assert!(cb_folder.active(super::SHADOW_CB, true).is_none());
+        assert!(cb_folder.active(super::SHADOW_ALPHA_CB, true).is_none());
+        assert_ne!(cb_folder.identity(true), cb_folder.identity(false));
     }
 
     #[test]
