@@ -8,7 +8,9 @@ use std::io::Write;
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, NTSTATUS, STATUS_NO_MORE_ENTRIES, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
 };
@@ -16,8 +18,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadId,
+    OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, WaitForSingleObject,
 };
 
 use crate::crash::{MAX_FRAMES, diagnostic_bytes, locate, unwind_into};
@@ -58,22 +61,64 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
-pub fn dump_stacks() {
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtGetNextThread(
+        process: HANDLE,
+        thread: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> NTSTATUS;
+}
+
+/// Enumerates other thread IDs in this process via `NtGetNextThread` (avoiding global Toolhelp
+/// snapshot stalls; adapted from Tequila #209, mayathaim-hue, GPL-3.0-or-later) with Toolhelp fallback.
+fn ids_of_others() -> Vec<u32> {
+    const ACCESS: u32 = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
+    // SAFETY: plain query.
+    let me = unsafe { GetCurrentThreadId() };
+    for _ in 0..20 {
+        let (mut ids, mut last) = (Vec::with_capacity(256), std::ptr::null_mut());
+        let complete;
+        loop {
+            let mut next = std::ptr::null_mut();
+            // SAFETY: walks threads of the current process and closes each previous handle once.
+            let (status, ended) = unsafe {
+                let status = NtGetNextThread(GetCurrentProcess(), last, ACCESS, 0, 0, &mut next);
+                let ended = status != 0 && !last.is_null() && WaitForSingleObject(last, 0) != WAIT_TIMEOUT;
+                if !last.is_null() {
+                    CloseHandle(last);
+                }
+                (status, ended)
+            };
+            if status != 0 {
+                complete = status == STATUS_NO_MORE_ENTRIES && !ended;
+                break;
+            }
+            // SAFETY: `next` is an open handle.
+            let id = unsafe { GetThreadId(next) };
+            if id != 0 && id != me {
+                ids.push(id);
+            }
+            last = next;
+        }
+        if complete {
+            return ids;
+        }
+    }
     // SAFETY: plain queries and a snapshot of this process's threads.
-    let (me, process, snapshot) = unsafe {
+    let (process, snapshot) = unsafe {
         (
-            GetCurrentThreadId(),
             GetCurrentProcessId(),
             CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
         )
     };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
     let mut ids = Vec::new();
+    if snapshot == INVALID_HANDLE_VALUE {
+        return ids;
+    }
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
     let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<THREADENTRY32>() as u32;
@@ -88,6 +133,14 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
+    ids
+}
+
+/// Prints every other thread's stack to stderr. Each thread is suspended
+/// only while its context is read and unwound into a buffer allocated
+/// beforehand (it may hold the heap lock).
+pub fn dump_stacks() {
+    let ids = ids_of_others();
     let mut stderr = std::io::stderr();
     let _ = writeln!(stderr, "larp: stacks of {} threads", ids.len());
     let title = crate::threads::title_bounds();

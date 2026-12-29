@@ -3,29 +3,30 @@
 // half-res 2x2 quad bitmask, and GI/RT-reflection flags from the GBuffer + water/env buffers.
 // #2 non-replaced every-frame compute shader (0.160 ms avg / 0.271 ms max, 28/33 windows).
 //
-// Interface (matches translation 1:1):
-// - b0, space0: UserData (8 dwords): ud[1].x = tab0, ud[1].y = tab1, ud[1].z = rootConst0
-// - t252, space1: descriptor table slot lists
-// - t253, space1: per-slot raw buffer view byte shifts
-// - s0, space0: immediate static sampler
-// - ResourceDescriptorHeap: CBVs, raw SRVs, Buffer<float4>, Texture2D<float4>
-// - u0.., space2: RWTexture2D<float4> outputs as descriptor-table UAVs (.tuavs)
+// Promoted bindings: ud[1].z is rootConst0 and ud[1].w carries view biases.
+// The .cbvs, .srvs, .tsrvs and .tuavs sidecars declare the registers below.
 //
 // Optimizations vs translated DXIL (4,508 IR insts, 121 raw loads, 29 tex ops, 340 selects, 418 branches):
-// - Native [WaveSize(32)] [numthreads(64, 1, 1)]: eliminates Wave64 LDS emulation completely!
-//   Every 2x2 Morton quad (lanes 4k..4k+3) lives inside one Wave32, so quad reduction uses native
-//   WaveReadLaneAt(v, lane ^ 1) / WaveReadLaneAt(v, lane ^ 2) with zero barriers or groupshared memory.
+// - Each aligned 2x2 Morton quad (lanes 4k..4k+3) stays together at either wave width. Use native
+//   QuadReadAcrossX / QuadReadAcrossY with zero barriers or groupshared memory.
 // - Replaces two duplicated 27-branch matId switches with a single 32-entry MAT_FLAGS lookup table.
-// - Guards the entire GBuffer decode + material unpacker under `if (active)` so sky/skipped pixels
-//   in mixed tiles skip 10+ texture loads while still participating in the post-decode quad reduction.
+// - Reduce quad bits before material decode so inactive lanes can retire immediately, even
+//   when an inactive top-left pixel has to write its neighbours' half-resolution mask.
 // - Eliminates 100% dead tangent/ONB branches (matId 11/24/25, L994/L2588 tangents, L2717) and defers
 //   bitangent cross(T, N) to the anisotropic bent-normal path (only when rtFlag && lobe==0 && bit2).
 // - Collapses 3x duplicated planar-frustum + 8x duplicated RT stochastic acceptance blocks (~900 IR insts)
 //   into one helper; short-circuits frustum plane loads unless envBuf[352] == 1.0.
-// - Collapses duplicated L4428 secondary-lobe selection into `hasSecLobe = (lobeSec != -1) || hasSss`.
+// - Track only secondary-lobe presence. The secondary index is never stored.
 // - Defers the 160-inst Fresnel/wet/underwater albedo darkening chain into the rare smooth non-RT branch
 //   (`!rtFlag && specRoughAdj < 0.05 && (lobe == 0 || lobe == 3)`).
-// - Coalesces contiguous tab1/tab0 descriptor loads and camBuf/cb5504 buffer loads.
+// - Defers the camera basis to the reflection test and water layers to smooth non-RT albedo.
+// - The diffuse normal is built right after the material decode, so Ndiff and Nfuzz end there instead
+//   of riding the lobe selection and RT acceptance.
+//
+// NaN guards: every normalize() of a lerp, cross or sum that can cancel to zero (eye/iris and wet
+// blends, the anisotropic bent normal, the fuzz diffuse normal) uses safe_normalize: |v|^2 > 1e-12 or
+// a fallback (Nbase where the vector is a surface normal, the default basis vector for eye tangents).
+// The normals are written 12:12 octahedral, where NaN encoded silently as the (-1, -1) corner.
 
 cbuffer UserData : register(b0, space0)
 {
@@ -93,39 +94,59 @@ RWTexture2D<float4> uavTab1_160 : register(u4, space2);
 RWTexture2D<float4> uavTab1_192 : register(u5, space2);
 RWTexture2D<float4> uavTab1_224 : register(u6, space2);
 
-ByteAddressBuffer t_tables : register(t252, space1);
-
 SamplerState s0 : register(s0, space0);
 
-static const uint NULL_VIEW_SLOT = 999999u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
-static const uint BUF_MAX_INDEX  = 134217727u;
+
+// Fold the original material switch into the live low bits, the quad bits
+// (6:7), non-RT material code (8:9) and fallback specular predicate
+// (15). Bit 19 remains available for SSS.
+static const uint HIGH_COAT_F0 = 1u << 24u;
+static const uint TEST_SPEC = 1u << 15u;
+
+uint material_flags(uint id, uint f)
+{
+    uint nonRT = (id == 13u) ? 3u : ((id == 2u || id == 30u) ? 2u : 1u);
+    bool testSpec = f != 0u && id != 24u && (f & (4096u | 16912u)) == 0u;
+    // Eyes always gain clearcoat and cars always gain bit 4 at decode.
+    uint decodeBits = (f & 1024u) ? 1u : ((f & 8192u) ? 16u : 0u);
+    // Replace bits 6, 8 and 9. Preserve the original foliage bit 7.
+    uint roughPair = (id == 18u || id == 20u) ? (1u << 18u) : 0u;
+    return roughPair | decodeBits | (f & 0x7cbfu) | ((f & 1024u) ? 0u : 64u) | (nonRT << 8u)
+         | (testSpec ? TEST_SPEC : 0u);
+}
 
 static const uint MAT_FLAGS[32] = {
-    0u, 1u, 4u, 2u, 64u, 16u, 128u, 8u,
-    4096u, 512u, 16384u, 32768u, 98304u, 5u, 32769u, 98305u,
-    3u, 4097u, 12u, 44u, 10u, 1058u, 1570u, 576u,
-    32832u, 33280u, 135168u, 135184u, 262144u, 8224u, 0u, 0u
+    material_flags( 0u,      0u), material_flags( 1u,      1u), material_flags( 2u,      4u), material_flags( 3u,      2u),
+    material_flags( 4u,     64u), material_flags( 5u,     16u), material_flags( 6u,    128u), material_flags( 7u,      8u),
+    material_flags( 8u,   4096u), material_flags( 9u,    512u), material_flags(10u,  16384u), material_flags(11u,  32768u),
+    material_flags(12u,  98304u), material_flags(13u,      5u), material_flags(14u,  32769u), material_flags(15u,  98305u),
+    material_flags(16u,      3u), material_flags(17u,   4097u), material_flags(18u,     12u), material_flags(19u,     44u),
+    material_flags(20u,     10u), material_flags(21u,   1058u), material_flags(22u,   1570u), material_flags(23u,    576u),
+    material_flags(24u,  32832u), material_flags(25u,  33280u), material_flags(26u, 135168u), material_flags(27u, 135184u),
+    material_flags(28u, 262144u), material_flags(29u,   8224u), material_flags(30u,      0u), material_flags(31u,      0u)
 };
 
-uint srv_bias(uint idx)
+uint srv_bias(uint biases, uint idx)
 {
-    return ((ud[1].w >> (idx << 1u)) & 3u) << 2u;
+    return ((biases >> (idx << 1u)) & 3u) << 2u;
 }
 
-uint tsrv_bias(uint idx)
+uint tsrv_bias(uint biases, uint idx)
 {
-    return ((ud[1].w >> (30u - (idx << 1u))) & 3u) << 2u;
-}
-
-uint table_word_at(uint table_dw_base, uint entry_byte_off)
-{
-    return t_tables.Load(table_dw_base + (entry_byte_off >> 3u));
+    return ((biases >> (30u - (idx << 1u))) & 3u) << 2u;
 }
 
 uint raw_off_dyn(uint base_off, uint off)
 {
     return min(max(off, base_off + off), RAW_MAX_OFFSET);
+}
+
+// normalize(v) (same v * rsqrt(dot(v, v)) lowering) when v is not (near) zero, else the fallback.
+float3 safe_normalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f) ? v * rsqrt(len2) : fallback;
 }
 
 float3 decode_oct_snorm2(float2 e)
@@ -139,19 +160,25 @@ float3 decode_oct_snorm2(float2 e)
 float3 decode_oct24(float3 rgb)
 {
     uint3 n8 = uint3(255.0f * rgb);
-    uint n24 = n8.x | (n8.y << 8u) | (n8.z << 16u);
-    float2 e = mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f);
+    // The middle UNORM8 byte straddles the two 12-bit coordinates.
+    uint lo = n8.x | ((n8.y & 15u) << 8u);
+    uint hi = (n8.y >> 4u) | (n8.z << 4u);
+    float2 e = mad(0.000488400517f, float2(lo, hi), -1.0f);
     return decode_oct_snorm2(e);
 }
 
-float3 encode_oct24(float3 n)
+uint pack_oct24(float3 n)
 {
     float invL1 = 1.0f / (abs(n.x) + abs(n.y) + abs(n.z));
     float2 p = n.xy * invL1;
     float t  = saturate(-n.z * invL1);
     float2 o = p + select(p >= 0.0f, t, -t);
     uint2 u  = uint2(mad(2047.5f, o, 2047.5f));
-    uint p24 = (u.y << 12u) | u.x;
+    return (u.y << 12u) | u.x;
+}
+
+float3 oct24_rgb(uint p24)
+{
     return float3(p24 & 255u, (p24 >> 8u) & 255u, (p24 >> 16u) & 255u) * 0.00392156886f;
 }
 
@@ -182,36 +209,36 @@ float3 ts_hemi_oct_to_world(float3 n, float2 g)
 {
     float s, b1x, b2x, b2y;
     build_onb(n, s, b1x, b2x, b2y);
-    float16_t2 uv = mad(float16_t2(g), float16_t(2.0), float16_t(-1.0));
-    float16_t x = (uv.x + uv.y) * float16_t(0.5);
-    float16_t y = (uv.x - uv.y) * float16_t(0.5);
-    float16_t z = float16_t(1.0) - abs(x) - abs(y);
-    float3 ts = float3(normalize(float16_t3(x, y, z)));
+    float2 uv = mad(g, 2.0f, -1.0f);
+    float x = (uv.x + uv.y) * 0.5f;
+    float y = (uv.x - uv.y) * 0.5f;
+    float z = 1.0f - abs(x) - abs(y);
+    float3 ts = normalize(float3(x, y, z));
     return float3(
         mad(b1x, ts.x, mad(b2x, ts.y, ts.z * n.x)),
         mad(ts.x * s, b2x, mad(b2y, ts.y, ts.z * n.y)),
         mad(ts.z, n.z, mad(ts.x, s * n.x, ts.y * n.y)));
 }
 
-void unpack_1bit_coat(float v, out float16_t coatW, out float16_t coatF0)
+void unpack_1bit_coat(float v, out float coatW, out bool highCoatF0)
 {
     uint q1 = (uint)mad(1.99218738f, v, 0.00392156886f);
-    coatW  = float16_t(saturate(2.00787401f * mad(-0.501960814f, (float)q1, v)));
-    coatF0 = (q1 != 0u) ? float16_t(0.0799999982) : float16_t(0.0399999991);
+    coatW  = saturate(2.00787401f * mad(-0.501960814f, (float)q1, v));
+    highCoatF0 = q1 != 0u;
 }
 
-float16_t decode_srgb5(uint c)
+float decode_srgb5(uint c)
 {
-    float16_t cf = float16_t(c);
-    float16_t x  = float16_t(0.0322580636) * cf;
-    return (x > float16_t(0.0404499993))
-        ? exp2(float16_t(2.4000001) * log2(mad(cf, float16_t(0.0305763651), float16_t(0.0521327034))))
-        : (float16_t(0.00249675405) * cf);
+    // For a five-bit channel only codes 0 and 1 are on the linear segment.
+    float cf = (float)c;
+    return (c >= 2u)
+        ? exp2(2.4000001f * log2(mad(cf, 0.0305763651f, 0.0521327034f)))
+        : (0.00249675405f * cf);
 }
 
-float16_t3 decode_rgb555_srgb(uint p16)
+float3 decode_rgb555_srgb(uint p16)
 {
-    return float16_t3(
+    return float3(
         decode_srgb5(p16 & 31u),
         decode_srgb5((p16 >> 5u) & 31u),
         decode_srgb5((p16 >> 10u) & 31u));
@@ -258,40 +285,90 @@ bool eval_rt_stochastic(
     bool gbufBit3, float3 V, float3 specN,
     float specRoughAdj, float roughCurve, float4 rtCurve)
 {
-    float4 cb256 = asfloat(cb5504_d[16]);
     float ign = eval_ign(pCenter, (float)((frameIdx5504 & 7u) + 4u));
     float ndv = dot(V, specN);
     float2 sc = gbufBit3 ? rtCurve.xy : rtCurve.zw;
-    float2 c2 = gbufBit3 ? cb256.xy   : cb256.zw;
     float t1 = saturate(mad(ndv + specRoughAdj, sc.x, sc.y)) * roughCurve;
+    float4 cb256 = asfloat(cb5504_d[16]);
+    float2 c2 = gbufBit3 ? cb256.xy : cb256.zw;
     float t2 = saturate(mad(c2.x, specRoughAdj, c2.y));
     return max(t2, t1) > ign;
 }
 
-[WaveSize(32)]
+// The bundled binding contract includes both water layers, alternate depth
+// and CbCam. Resolve their depth only for the final underwater albedo test.
+float water_depth(uint2 pix, float depth, float rayZ, float nearPlane, float farPlane, uint envBias, bool altDepth)
+{
+    float wD0 = wD0Tex.Load(int3(pix, 0)).x;
+    float wD1 = wD1Tex.Load(int3(pix, 0)).x;
+
+    float depthWater = depth;
+    if (altDepth)
+    {
+        depthWater = abs(altDepthTex.Load(int3(pix, 0)).x);
+    }
+
+    float camNegZ = asfloat(cbCam_d[12].z); // +192 .z
+
+    float waterPlaneZ = asfloat(cbTile_d[147].x);
+    if (waterPlaneZ == -1.0f)
+    {
+        waterPlaneZ = asfloat(cbTile_d[116].w); // +1856 .w
+    }
+    float fn = farPlane * nearPlane;
+    float fmn = farPlane - nearPlane;
+    float worldZOff = (fn / mad(fmn, depthWater, nearPlane)) * rayZ;
+
+    float surfZ = -1000.0f;
+    if ((wD0 > 0.0f) | (wD1 > 0.0f))
+    {
+        if (wD1 > wD0)
+        {
+            surfZ = asfloat(envBuf.Load(envBias + 880u));
+        }
+        else
+        {
+            float lz = fn / mad(fmn, wD0, nearPlane);
+            surfZ = mad(lz, rayZ, -camNegZ);
+        }
+    }
+    float refZ = (surfZ != -1000.0f) ? surfZ : waterPlaneZ;
+    return max((camNegZ - worldZOff) + refZ, 9.99999975e-05f);
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 {
-    const uint t1Base = (ud[1].y >> 5u) << 2u;
-
     // 8x8 Morton Z-order decode: every 4 contiguous lanes (4k..4k+3) form one 2x2 pixel quad.
-    const uint localX = (tid & 1u) | ((tid >> 1u) & 2u) | ((tid >> 2u) & 4u);
-    const uint localY = ((tid >> 1u) & 1u) | ((tid >> 2u) & 2u) | ((tid >> 3u) & 4u);
+    // Compact even and odd bits in parallel in separate bytes.
+    uint lanes = (tid | (tid << 7u)) & 0x1515u;
+    lanes = (lanes | (lanes >> 1u)) & 0x1313u;
+    lanes = (lanes | (lanes >> 2u)) & 0x0707u;
+    const uint localX = lanes & 7u;
+    const uint localY = lanes >> 8u;
     const uint2 pix = (gid.xy << 3u) + uint2(localX, localY);
 
     uint tileMaskEnable = cbTile_d[157].z; // +2512 .z
 
-    float depth = depthTex.Load(int3(pix, 0)).x;
-
     bool tileSkip = false;
     if (tileMaskEnable != 0u)
     {
-        tileSkip = (WaveReadLaneFirst(asuint(tileMaskTex.Load(int3(gid.xy >> 1u, 0)).x)) != 0u);
+        // Each aligned 8x8 group lies wholly inside one 16x16 mask texel.
+        uint tile = asuint(tileMaskTex.Load(int3(gid.xy >> 1u, 0)).x);
+        tileSkip = WaveReadLaneFirst(tile) != 0u;
     }
 
-    const uint camBias = srv_bias(0u);
-
-    const bool active = (depth != 0.0f) & !tileSkip;
+    // The skip vote is uniform. A rejected tile needs only the clear path.
+    float depth = 0.0f;
+    [branch]
+    if (!tileSkip)
+    {
+        depth = depthTex.Load(int3(pix, 0)).x;
+    }
+    const uint2 user = ud[1].zw;
+    const uint biases = user.y;
+    const uint camBias = srv_bias(biases, 0u);
+    const bool active = depth != 0.0f;
     if (!active)
     {
         float2 vpWH = asfloat(camBuf.Load2(camBias + 68u));
@@ -306,495 +383,434 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         outGiFlags[pix] = 0.0f;
     }
 
-    if (!WaveActiveAnyTrue(active))
+    if (WaveActiveAllTrue(!active))
     {
         return;
     }
 
-    // Load only gb0 + gbMetaY before the 2x2 quad reduction: qHas and qBit depend solely on
-    // gbMetaY and bits 7/10 of matFlags (invariant across the entire material unpacker),
-    // eliminating ~45 live VGPRs across QuadReadAcrossX/Y and allowing !active to exit early.
-    uint   qHas     = 0u;
-    uint   qBit     = 0u;
-    float4 gb0      = 0.0f;
-    uint   gbMetaY  = 0u;
-    uint   matId    = 0u;
-    uint   matFlags = 0u;
+    // The quad bits are final. Pack the store predicate above the four 2-bit payloads.
+    float4 gb0 = 0.0f;
+    uint gbMetaY = 0u;
+    uint matId = 0u;
+    uint matFlags = 0u;
+    uint quad = 0u;
     if (active)
     {
-        gb0      = gb0Tex.Load(int3(pix, 0));
-        gbMetaY  = asuint(gbMetaTex.Load(int3(pix, 0)).y);
-        matId    = ((uint)(255.0f * gb0.w)) & 31u;
+        gb0 = gb0Tex.Load(int3(pix, 0));
+        gbMetaY = asuint(gbMetaTex.Load(int3(pix, 0)).y);
+        matId = ((uint)(255.0f * gb0.w)) & 31u;
         matFlags = MAT_FLAGS[matId];
-        uint qShift = ((pix.x & 1u) << 1u) | ((pix.y & 1u) << 2u);
-        qHas = ((gbMetaY & 3u) == 1u) ? 1u : 0u;
-        qBit = ((((matFlags >> 6u) & 2u) | ((matFlags >> 10u) & 1u)) ^ 1u) << qShift;
+        uint bits = (matFlags >> 6u) & 3u;
+        quad = (bits << ((tid & 3u) * 2u)) | (((gbMetaY & 3u) == 1u) ? 256u : 0u);
     }
-
-    // Native Wave32 2x2 quad reduction (each Morton quad is lanes 4k..4k+3):
-    // pack qHas (bit 8) + qBit (bits 0..7) so 2 native quad shuffles replace 4 WaveReadLaneAt ops.
-    uint qPack = (qHas << 8u) | qBit;
-    qPack |= QuadReadAcrossX(qPack);
-    qPack |= QuadReadAcrossY(qPack);
-    if (((qPack >> 8u) != 0u) & (((pix.x | pix.y) & 1u) == 0u))
+    quad |= QuadReadAcrossX(quad);
+    quad |= QuadReadAcrossY(quad);
+    if (quad >= 256u && (tid & 3u) == 0u)
     {
-        RWTexture2D<float4> outHalfQuad = uavTab1_32;
-        outHalfQuad[pix >> 1u] = asfloat(qPack & 255u);
+        uavTab1_32[pix >> 1u] = asfloat(quad & 255u);
     }
-
     if (!active)
     {
         return;
     }
 
-    // Wave-uniform root SRV biases for active lanes.
-    const uint matBias = srv_bias(1u);
-    const uint envBias = srv_bias(2u);
+    // Values shared between material decode and reflection classification.
+    const uint matBias = srv_bias(biases, 1u);
+    const uint envBias = srv_bias(biases, 2u);
+    uint flags;
+    const bool rtEnable = cb5504_d[31].w != 0u;
+    const bool rtFilterMode = cb5504_d[43].z != 0u;
+    float3 specN;
+    float3 Nbase = float3(0.0f, 0.0f, 1.0f);
+    float3 Ncoat = float3(0.0f, 0.0f, 1.0f);
+    float3 Nwet  = float3(0.0f, 0.0f, 1.0f);
+    float3 Ndiff = float3(0.0f, 0.0f, 1.0f);
+    // Eyes never have SSS. Share the RGB lanes with the iris tangent
+    // from material decode through reflection classification.
+    float3 irisTangentOrSss = 0.0f;
+    float tangentRotation = 0.0f;
+    float3 baseColor = float3(0.0f, 0.0f, 0.0f);
 
-    float wetThresh = f16tof32(matBuf.Load(matBias + 504u) >> 16u);
-    float wetScale = 1.0f / (0.503921568f - wetThresh);
-    wetScale = select(isinf(wetScale), abs(wetScale), wetScale);
+    float roughBias = 0.0f;
+    float rMainOrCar = 0.0f;
+    float rSss = 0.0f;
+    float rCoat = 0.0f;
+    float rWet = 0.0f;
+    float wetRaw_out = 0.0f;
+    float wetEff = 0.0f;
+    float auxInvY = 0.0f;
+    float coatWEff = 0.0f;
+    float aniso = 0.0f;
+    uint lobe0 = 0u;
+    uint giFlags;
 
-    float4 gb1 = gb1Tex.Load(int3(pix, 0));
-
-    float16_t wetRaw  = float16_t(1.0) - float16_t(gb1.w);
-    float16_t wetMask = float16_t(saturate(wetScale * float(wetRaw)));
-
-    // Water/environment classification mask & outMatClass write.
-    uint2 maskDim = envBuf.Load2(envBias + 900u);
-    uint2 maskCoord = uint2(min(maskDim.x - 1u, pix.x), min(maskDim.y - 1u, pix.y >> 4u));
-
-    uint waterWord = asuint(waterMaskTex.Load(int3(maskCoord, 0)).x);
-    bool waterMaskBit = (waterWord & (1u << (pix.y & 15u))) != 0u;
-
-    uint flags5696 = cb5696_d[3].w; // +48 .w
-
-    uint matClass = matId;
-    if ((flags5696 & 2u) != 0u)
     {
-        uint addOff;
-        if (waterMaskBit)
+        // Start the dependent water lookup alongside the GBuffer reads.
+        uint2 maskDim = envBuf.Load2(envBias + 900u);
+        float4 gb1 = gb1Tex.Load(int3(pix, 0));
+        float4 gbNorm = gbNormTex.Load(int3(pix, 0));
+        float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
+        uint wetParams = matBuf.Load(matBias + 504u);
+
+        uint2 maskCoord = uint2(min(maskDim.x - 1u, pix.x), min(maskDim.y - 1u, pix.y >> 4u));
+        uint waterWord = asuint(waterMaskTex.Load(int3(maskCoord, 0)).x);
+
+        // 0.503921568 lies strictly between consecutive half values, so
+        // the difference cannot be zero or small enough to overflow its reciprocal.
+        float wetThresh = f16tof32(wetParams >> 16u);
+        float wetScale = 1.0f / (0.503921568f - wetThresh);
+
+        float wetRaw = 1.0f - gb1.w;
+        float wetMask = saturate(wetScale * wetRaw);
+
+        bool waterMaskBit = (waterWord & (1u << (pix.y & 15u))) != 0u;
+
+        bool skipWaterRT = false;
+        // Consume both coordinates and the bit here, before material decode. Bit 10
+        // and foliage are already final and never take the stochastic RT path.
+        [branch]
+        if (waterMaskBit && rtEnable && rtFilterMode &&
+            (matFlags & (1024u | 128u)) == 0u && (gbMetaY & 7u) != 3u)
         {
-            addOff = 60u;
+            uint w2 = asuint(waterMask2Tex.Load(int3(maskCoord, 0)).x);
+            skipWaterRT = (w2 & (1u << (pix.y & 15u))) == 0u;
         }
-        else if ((wetMask > float16_t(0.0)) | (((matFlags >> 10u) & 1u) != 0u))
+
+        // Filtered water has the same RT bypass as type 3. Keep the
+        // original metadata for material decode and lobe selection.
+        uint rtMeta = skipWaterRT ? 3u : (gbMetaY & 15u);
+        flags = matFlags | (uint(waterMaskBit) << 16u) | (rtMeta << 20u);
+
+        uint flags5696 = cb5696_d[3].w; // +48 .w
+
+        uint matClass = matId;
+        if ((flags5696 & 2u) != 0u)
         {
-            addOff = 30u;
+            float2 env = asfloat(envBuf.Load2(envBias + 1608u));
+            bool envFlag = (env.x < 0.999000013f) | (env.y > 0.00100000005f);
+            uint addOff = select(waterMaskBit, 60u,
+                select((wetMask > 0.0f) | (((matFlags >> 10u) & 1u) != 0u), 30u,
+                select(envFlag, 90u, 0u)));
+            matClass = matId + addOff;
         }
-        else
+        RWTexture2D<float4> outMatClass = uavTab1_64;
+        outMatClass[pix] = (float)matClass * 1.52590219e-05f;
+
+        float4 gbAux = 0.0f;
+        // Foliage only uses the extension normal. Its diffuse and wet roughness
+        // ignore auxInvY, and it cannot reach the non-RT albedo test.
+        float4 gbExt = 0.0f;
+        [branch]
+        if ((matFlags & (1u | 4u | 8u | 128u | 1024u | 8192u)) != 0u)
         {
-            float env1608 = asfloat(envBuf.Load(envBias + 1608u));
-            bool envFlag = (env1608 < 0.999000013f)
-                ? true
-                : (asfloat(envBuf.Load(envBias + 1612u)) > 0.00100000005f);
-            addOff = select(envFlag, 90u, 0u);
-        }
-        matClass = matId + addOff;
-    }
-    RWTexture2D<float4> outMatClass = uavTab1_64;
-    outMatClass[pix] = (float)(matClass & 255u) * 1.52590219e-05f;
-
-    // Reconstruct camera ray & load cb5504.
-    float4 cam16 = asfloat(camBuf.Load4(camBias + 16u));
-    float4 cam32 = asfloat(camBuf.Load4(camBias + 32u));
-    float3 cam48 = asfloat(camBuf.Load3(camBias + 48u)); // .x = r2z, .y = nearPlane, .z = farPlane (56)
-    float4 cam68 = asfloat(camBuf.Load4(camBias + 68u)); // .xy = vpWH, .zw = invWH
-    float nearPlane = cam48.y;
-    float farPlane  = cam48.z;
-
-    float2 pCenter = float2(pix) + 0.5f;
-    float2 ndc = float2(
-        mad(2.0f * pCenter.x, cam68.z, -1.0f),
-        mad(-2.0f * pCenter.y, cam68.w, 1.0f));
-    float3 ray = float3(
-        mad(cam16.x, ndc.x, mad(ndc.y, cam16.y, cam16.z)),
-        mad(cam16.w, ndc.x, mad(ndc.y, cam32.x, cam32.y)),
-        mad(cam32.z, ndc.x, mad(ndc.y, cam32.w, cam48.x)));
-
-    uint4 cb5504_384 = cb5504_d[24];
-    uint frameIdx5504 = cb5504_384.x;
-
-    float depthWater = depth;
-    if (cb5504_384.z != 0u)
-    {
-        depthWater = abs(altDepthTex.Load(int3(pix, 0)).x);
-    }
-
-    // Load remaining GBuffer channels.
-    float4 gbNorm = gbNormTex.Load(int3(pix, 0));
-    float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
-    float4 gbAux  = gbAuxTex.Load(int3(pix, 0));
-    float4 gbExt  = gbExtTex.Load(int3(pix, 0));
-
-    bool gbufBit3 = ((gbMetaY >> 3u) & 1u) != 0u;
-    uint gbufType = gbMetaY & 7u;
-    bool isType2  = (gbufType == 2u);
-    uint aux16 = ((uint)(255.0f * gbAux.z)) | (((uint)(255.0f * gbAux.w)) << 8u);
-
-    // The title squares first: x^2 * (2 - x^2), not x^2 * (2 - x). Native FP16 on 8-bit UNORM channels.
-    float16_t3 specSq  = float16_t3(gbSpec.xyz) * float16_t3(gbSpec.xyz);
-    float16_t3 baseAlb = specSq * (float16_t(2.0) - specSq);
-    float16_t  rough0  = float16_t(1.0) - float16_t(gbNorm.x);
-    float3     N       = decode_oct24(gbNorm.yzw);
-    // Nwet is only read for wet pixels (lobe0 == 3 requires wetRaw > 0) or eye/car paths (matFlags & 9216).
-    float3     Nwet    = ((wetRaw > float16_t(0.0)) | ((matFlags & 9216u) != 0u)) ? decode_oct24(gb1.xyz) : N;
-    float16_t  auxInvY = float16_t(1.0) - float16_t(gbAux.y);
-
-    // Underwater depth computation (only when waterMaskBit is set).
-    float waterDepth = 0.0f;
-    if (waterMaskBit)
-    {
-        float camNegZ = asfloat(cbCam_d[12].z); // +192 .z
-
-        float waterPlaneZ = asfloat(cbTile_d[147].x);
-        if (waterPlaneZ == -1.0f)
-        {
-            waterPlaneZ = asfloat(cbTile_d[116].w); // +1856 .w
-        }
-        float fn = farPlane * nearPlane;
-        float fmn = farPlane - nearPlane;
-        float worldZOff = (fn / mad(fmn, depthWater, nearPlane)) * ray.z;
-
-        float wD0 = wD0Tex.Load(int3(pix, 0)).x;
-        float wD1 = wD1Tex.Load(int3(pix, 0)).x;
-
-        float surfZ = -1000.0f;
-        if ((wD0 > 0.0f) | (wD1 > 0.0f))
-        {
-            if (wD1 > wD0)
+            gbExt = gbExtTex.Load(int3(pix, 0));
+            if ((matFlags & 128u) == 0u)
             {
-                surfZ = asfloat(envBuf.Load(envBias + 880u));
+                gbAux = gbAuxTex.Load(int3(pix, 0));
+            }
+        }
+
+        uint gbufType = gbMetaY & 7u;
+        bool isType2 = (gbufType == 2u);
+
+        float3 N       = decode_oct24(gbNorm.yzw);
+        // Eyes and cars can blend before lobe selection. Otherwise a dry
+        // pixel cannot select Nwet, even when type 2 picks clearcoat.
+        [branch]
+        if ((wetMask > 0.0f) | ((matFlags & 9216u) != 0u))
+        {
+            Nwet = decode_oct24(gb1.xyz);
+        }
+        float3 specSq  = gbSpec.xyz * gbSpec.xyz;
+        float3 baseAlb = specSq * (2.0f - specSq);
+        float  rough0  = 1.0f - gbNorm.x;
+        auxInvY = 1.0f - gbAux.y;
+
+        // Material unpacker (unified replacement for L848..L2659).
+        baseColor           = baseAlb;
+        Nbase               = N;
+        Ncoat               = N;
+        Ndiff               = N;
+        wetRaw_out          = wetRaw;
+        float  coatRough    = 0.0f;
+        float  coatW        = 0.0f;
+        float  sssRough     = 0.0f;
+        float  carRough     = 0.0f;
+
+        if ((matFlags & 128u) != 0u)
+        {
+            // Foliage / hair-card (matId 6; tangent is dead since bit 2 == 0).
+            // Foliage always keeps rtFlag, so the albedo test is unreachable.
+            float3 Nfuzz = decode_oct_snorm2(mad(gbExt.zw, 2.0f, -1.0f));
+            Ndiff = (gbufType == 5u) ? safe_normalize(mad(0.99000001f, Nbase, Nfuzz), Nbase) : Nfuzz;
+        }
+        else if ((matFlags & 9216u) != 0u)
+        {
+            // Eye / wet-decal / car-paint paths (matId 21, 22, 29).
+            // Eye records always set bit 10, so only cars need the per-pixel bit.
+            uint blendFlag = 0u;
+            float4 cb48 = asfloat(cb5568_d[3]);
+            float irisMask = 0.0f;
+
+            if ((matFlags & 8192u) == 0u)
+            {
+                // Eye / iris (matId 21, 22: bit 10 set).
+                wetRaw_out = lerp(cb48.x, cb48.y, wetRaw);
+                uint extR = (uint)(255.0f * gbExt.x);
+                uint extG = (uint)(255.0f * gbExt.y);
+                uint auxR = (uint)(255.0f * gbAux.x);
+                uint eyeIdx = ((extG << 8u) & 1792u) | extR;
+                blendFlag = (auxR >> 6u) & 1u;
+                irisMask  = ((extG & 8u) == 0u) ? gbExt.z : 0.0f;
+                auxInvY   = 1.0f - gbSpec.w;
+
+                float3 eyeT = float3(1.0f, 0.0f, 0.0f);
+                float3 eyeB = float3(0.0f, 1.0f, 0.0f);
+                float3 eyeN = float3(0.0f, 0.0f, 1.0f);
+                float3 Neye = N;
+
+                if (eyeIdx != 2047u)
+                {
+                    uint eyeBase = tsrv_bias(biases, 0u);
+                    // The 32-byte stride leaves room for the 12-byte bias
+                    // and second offset without wrapping. Keep the upper clamp.
+                    uint eOff = eyeIdx * 32u;
+                    float3 eye0 = asfloat(eyeBuf.Load3(min(eyeBase + eOff, RAW_MAX_OFFSET)));
+                    float3 eye1 = asfloat(eyeBuf.Load3(min(eyeBase + eOff + 12u, RAW_MAX_OFFSET)));
+                    eyeN = eye1;
+                    eyeT = safe_normalize(eye0 - eye1 * dot(eye0, eye1), float3(1.0f, 0.0f, 0.0f));
+                    eyeB = safe_normalize(cross(eye0, eye1), float3(0.0f, 1.0f, 0.0f));
+
+                    if (gbExt.z < 1.0f)
+                    {
+                        float2 s = mad(eyeMicroTex.SampleLevel(s0, gbSpec.yz * cb48.w, 0.0f).xy, 2.0f, -1.0f);
+                        float3 perturb = (cb48.z * s.x) * eyeT + (cb48.z * s.y) * eyeB;
+                        Neye = safe_normalize(mad(perturb, 1.0f - gbExt.z, N), N);
+                    }
+                }
+
+                Nwet       = safe_normalize(lerp(Neye, Nwet, wetRaw), Nbase);
+                coatW      = 1.0f;
+                coatRough  = rough0;
+                Ncoat      = Neye;
+
+                if ((irisMask > 0.0196078438f) & (eyeIdx != 2047u))
+                {
+                    float2 dir2 = mad(gbSpec.yz, 2.0f, -1.0f);
+                    float3 cb80 = asfloat(cb5568_d[5].xyz);
+                    float rPow = exp2(cb80.z * log2(saturate(cb80.x * length(dir2))));
+                    float3 radial = safe_normalize(eyeT * dir2.x + eyeB * dir2.y, eyeT);
+                    float3 w = cb80.y * (-radial - eyeN);
+                    float3 irisN = safe_normalize(mad(-rPow, w, w + eyeN), Nbase);
+                    float3 blendedN = safe_normalize(lerp(N, irisN, irisMask), Nbase);
+                    float3 negRad = -radial;
+                    irisTangentOrSss = safe_normalize(negRad - irisN * dot(negRad, irisN), eyeT);
+                    float4 cb64 = asfloat(cb5568_d[4]);
+                    flags |= 4u;
+                    rough0 = cb64.x;
+                    aniso  = cb64.y;
+                    Nbase  = blendedN;
+                    Ndiff  = blendedN;
+
+                    // Apply the iris albedo tint here. No later test needs bit 11.
+                    float lum = dot(gb0.xyz, float3(0.212500006f, 0.715399981f, 0.0720999986f));
+                    float lumMask = saturate(333.333344f * (lum - 0.00200000009f));
+                    baseColor = lerp(baseAlb.rrr, gb0.xyz, cb64.z * irisMask) * lumMask;
+                }
+                else
+                {
+                    Nbase     = Neye;
+                    Ndiff     = N;
+                    baseColor = baseAlb.rrr;
+                }
             }
             else
             {
-                float lz = fn / mad(fmn, wD0, nearPlane);
-                surfZ = mad(lz, ray.z, -camNegZ);
-            }
-        }
-        float refZ = (surfZ != -1000.0f) ? surfZ : waterPlaneZ;
-        waterDepth = max(max((camNegZ - worldZOff) + refZ, 0.0f), 9.99999975e-05f);
-    }
+                // Car / bit 13 path (matId 29).
+                float vpWidth = asfloat(camBuf.Load(camBias + 68u));
+                uint pixIdx = (uint)mad(vpWidth, (float)pix.y, (float)pix.x);
+                uint pixBit = asuint(bitBuf[pixIdx >> 5u].x) & (1u << (pixIdx & 31u));
 
-    // Material unpacker (unified replacement for L848..L2659).
-    uint       flags        = matFlags;
-    float16_t3 baseColor    = baseAlb;
-    float3     Nbase        = N;
-    float3     Ncoat        = N;
-    float3     Ndiff        = N;
-    float3     Nfuzz        = float3(0.0f, 0.0f, 1.0f);
-    float3     Tvec         = float3(0.0f, 0.0f, 1.0f);
-    uint       sssBit15     = 0u;
-    float16_t  wetRaw_out   = wetRaw;
-    float16_t  coatRough    = float16_t(0.0);
-    float16_t  aniso        = float16_t(0.0);
-    uint       anisoSignBit = 0u;
-    float16_t  coatW        = float16_t(0.0);
-    float16_t  coatF0       = float16_t(0.0399999991);
-    float16_t  sssRough     = float16_t(0.0);
-    float16_t  carRough     = float16_t(0.0);
-    float16_t3 sssRgb       = float16_t3(0.0, 0.0, 0.0);
-    float16_t  foliageScale = float16_t(0.0);
-
-    if (matFlags != 0u)
-    {
-    if ((matFlags & 128u) != 0u)
-    {
-        // Foliage / hair-card (matId 6; tangent is dead since bit 2 == 0).
-        baseColor    = waterMaskBit ? float16_t3(0.00583526213, 0.00583526213, 0.00583526213)
-                                    : float16_t3(0.0464609563,  0.0464609563,  0.0464609563);
-        foliageScale = saturate(float16_t(21.5234489) * baseAlb.x);
-        Nfuzz        = decode_oct_snorm2(mad(gbExt.zw, 2.0f, -1.0f));
-    }
-    else if ((matFlags & 9216u) != 0u)
-    {
-        // Eye / wet-decal / car-paint paths (matId 21, 22, 29).
-        uint pixIdx = (uint)mad(cam68.x, (float)pix.y, (float)pix.x);
-        uint pixBit = asuint(bitBuf[min(pixIdx >> 5u, BUF_MAX_INDEX)].x) & (1u << (pixIdx & 31u));
-
-        uint blendFlag = 0u;
-        float blendWetW = 0.0f;
-        float irisMask = 0.0f;
-
-        if ((matFlags & 8192u) == 0u)
-        {
-            // Eye / iris (matId 21, 22: bit 10 set).
-            uint extR = (uint)(255.0f * gbExt.x);
-            uint extG = (uint)(255.0f * gbExt.y);
-            uint auxR = (uint)(255.0f * gbAux.x);
-            uint eyeIdx = ((extG << 8u) & 1792u) | extR;
-            blendFlag = (auxR >> 6u) & 1u;
-            irisMask  = ((extG & 8u) == 0u) ? gbExt.z : 0.0f;
-            auxInvY   = float16_t(1.0) - float16_t(gbSpec.w);
-            blendWetW = float(wetRaw);
-
-            float3 eyeT = float3(1.0f, 0.0f, 0.0f);
-            float3 eyeB = float3(0.0f, 1.0f, 0.0f);
-            float3 eyeN = float3(0.0f, 0.0f, 1.0f);
-            float3 Neye = N;
-
-            float4 cb48 = asfloat(cb5568_d[3]);
-            if (eyeIdx != 2047u)
-            {
-                uint eyeBase = tsrv_bias(0u);
-                uint eOff = eyeIdx * 32u;
-                float3 eye0 = asfloat(eyeBuf.Load3(raw_off_dyn(eyeBase, eOff)));
-                float3 eye1 = asfloat(eyeBuf.Load3(raw_off_dyn(eyeBase, eOff + 12u)));
-                eyeN = eye1;
-                eyeT = normalize(eye0 - eye1 * dot(eye0, eye1));
-                eyeB = normalize(cross(eye0, eye1));
-
-                if (gbExt.z < 1.0f)
+                uint aux16 = ((uint)(255.0f * gbAux.z)) | (((uint)(255.0f * gbAux.w)) << 8u);
+                float carLerp = 0.0f;
+                if (((gbMetaY & 3u) == 1u) & (aux16 != 65535u))
                 {
-                    float2 s = mad(eyeMicroTex.SampleLevel(s0, gbSpec.yz * cb48.w, 0.0f).xy, 2.0f, -1.0f);
-                    float3 perturb = (cb48.z * s.x) * eyeT + (cb48.z * s.y) * eyeB;
-                    Neye = normalize(mad(perturb, 1.0f - gbExt.z, N));
+                    uint b0Base = tsrv_bias(biases, 1u);
+                    uint w0 = b0.Load(raw_off_dyn(b0Base, aux16 * 48u + 28u)) >> 16u;
+                    uint b1Base = tsrv_bias(biases, 2u);
+                    // w0 is 16-bit and the SRV bias is at most 12 bytes.
+                    uint w1 = b1.Load(b1Base + w0 * 416u + 356u);
+                    uint b2Base = tsrv_bias(biases, 3u);
+                    carLerp = asfloat(b2.Load(raw_off_dyn(b2Base, w1 * 60u + 52u)));
+                }
+
+                carRough = lerp(rough0, gbExt.y, carLerp);
+                auxInvY  = 1.0f - gbSpec.w;
+
+                if (pixBit != 0u)
+                {
+                    // A car can only blend when pixBit is set; in that case
+                    // the old (extRBit7 | pixBit) condition was always true.
+                    blendFlag = ((uint)(255.0f * gbAux.x) >> 6u) & 1u;
+                    wetRaw_out = cb48.y * wetRaw;
+                    Nwet       = safe_normalize(lerp(N, Nwet, wetRaw), Nbase);
                 }
             }
 
-            Nwet       = normalize(lerp(Neye, Nwet, float(wetRaw)));
-            wetRaw_out = float16_t(lerp(cb48.x, cb48.y, float(wetRaw)));
-            coatW      = float16_t(1.0);
-            coatRough  = rough0;
-            Ncoat      = Neye;
-
-            if ((irisMask > 0.0196078438f) & (eyeIdx != 2047u))
+            if (blendFlag != 0u)
             {
-                float4 cb64 = asfloat(cb5568_d[4]);
-                float3 cb80 = asfloat(cb5568_d[5].xyz);
-                float2 dir2 = mad(gbSpec.yz, 2.0f, -1.0f);
-                float3 radial = normalize(eyeT * dir2.x + eyeB * dir2.y);
-                float rPow = exp2(cb80.z * log2(saturate(cb80.x * length(dir2))));
-                float3 w = cb80.y * (-radial - eyeN);
-                float3 irisN = normalize(mad(-rPow, w, w + eyeN));
-                float3 blendedN = normalize(lerp(N, irisN, irisMask));
-                float3 negRad = -radial;
-                Tvec   = normalize(negRad - irisN * dot(negRad, irisN));
-                flags  = matFlags | 2053u;
-                rough0 = float16_t(cb64.x);
-                aniso  = float16_t(cb64.y);
-                Nbase  = blendedN;
-                Ndiff  = blendedN;
+                Ndiff = safe_normalize(lerp(Ndiff, Nwet, wetRaw), Nbase);
+                Nbase = safe_normalize(lerp(Nbase, Nwet, wetRaw), Nbase);
+            }
+        }
+        else if ((matFlags & 1u) != 0u)
+        {
+            // Clearcoat. Materials 13, 15, 16 and 17 share one tangent-space
+            // normal transform. Material 14 uses the base normal.
+            if (matId == 1u)
+            {
+                Ncoat = decode_oct24(gbExt.yzw);
+            }
+            else if (matId != 14u)
+            {
+                Ncoat = ts_hemi_oct_to_world(N, gbExt.zw);
+            }
 
-                // Bit 11 (2048) is set -> apply L2478 iris albedo tint.
-                float lum = dot(gb0.xyz, float3(0.212500006f, 0.715399981f, 0.0720999986f));
-                float lumMask = saturate(333.333344f * (lum - 0.00200000009f));
-                baseColor = float16_t3(lerp(float3(baseAlb.rrr), gb0.xyz, cb64.z * irisMask) * lumMask);
+            bool highCoatF0;
+            if (matId - 15u <= 1u)
+            {
+                uint u8 = (uint)(255.0f * gbSpec.w);
+                coatW     = (float)(u8 & 15u) * 0.0666666701f;
+                coatRough = (float)((u8 >> 4u) & 15u) * 0.0666666701f;
+                uint q = matId == 15u ? (uint)(255.0f * gbExt.y)
+                                     : (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
+                highCoatF0 = q != 0u;
             }
             else
             {
-                flags     = matFlags | 1u;
-                Nbase     = Neye;
-                Ndiff     = N;
-                baseColor = baseAlb.rrr;
+                unpack_1bit_coat(gbSpec.w, coatW, highCoatF0);
+                coatRough = select(matId == 1u, gbExt.x, select(matId == 14u, gbExt.w, gbExt.y));
+            }
+
+            flags |= select(highCoatF0, HIGH_COAT_F0, 0u);
+
+            if (matId == 13u)
+            {
+                uint q2 = (uint)mad(3.98437476f, gbExt.x, 0.00392156886f);
+                float rem2 = saturate(4.04761887f * mad(-0.250980407f, (float)q2, gbExt.x));
+                tangentRotation = rem2;
+                flags |= (q2 & 1u) << 17u;
+                aniso = (q2 & 2u) ? -0.800000012f : 0.800000012f;
             }
         }
         else
         {
-            // Car / bit 13 path (matId 29).
-            uint extRBit7 = ((uint)(255.0f * gbExt.x)) & 128u;
-            blendFlag = ((extRBit7 | pixBit) != 0u) ? ((((uint)(255.0f * gbAux.x)) >> 6u) & 1u) : 0u;
-
-            float carLerp = 0.0f;
-            if (((gbMetaY & 3u) == 1u) & (aux16 != 65535u))
-            {
-                uint b0Base = tsrv_bias(1u);
-                uint w0 = b0.Load(raw_off_dyn(b0Base, aux16 * 48u + 28u)) >> 16u;
-                uint b1Base = tsrv_bias(2u);
-                uint w1 = b1.Load(min(b1Base + (w0 * 416u + 356u), RAW_MAX_OFFSET));
-                uint b2Base = tsrv_bias(3u);
-                carLerp = asfloat(b2.Load(raw_off_dyn(b2Base, w1 * 60u + 52u)));
-            }
-
-            carRough = float16_t(lerp(float(rough0), gbExt.y, carLerp));
-            auxInvY  = float16_t(1.0) - float16_t(gbSpec.w);
-            flags    = matFlags | 16u;
-
-            if (pixBit != 0u)
-            {
-                float cb48y = asfloat(cb5568_d[3].y);
-                wetRaw_out = float16_t(cb48y) * wetRaw;
-                Nwet       = normalize(lerp(N, Nwet, float(wetRaw)));
-                blendWetW  = float(wetRaw);
-            }
-        }
-
-        if ((((flags & 1024u) | pixBit) != 0u) & (blendFlag != 0u))
-        {
-            Nbase = normalize(lerp(Nbase, Nwet, blendWetW));
-            Ndiff = normalize(lerp(Ndiff, Nwet, blendWetW));
-        }
-    }
-    else if ((matFlags & 5u) == 5u)
-    {
-        // Anisotropic + clearcoat (matId 13).
-        uint q2 = (uint)mad(3.98437476f, gbExt.x, 0.00392156886f);
-        float rem2 = saturate(4.04761887f * mad(-0.250980407f, (float)q2, gbExt.x));
-        anisoSignBit = (q2 >> 1u) & 1u;
-        Tvec      = rot_onb_1bit(N, rem2, (q2 & 1u) != 0u);
-        Ncoat     = ts_hemi_oct_to_world(N, gbExt.zw);
-        unpack_1bit_coat(gbSpec.w, coatW, coatF0);
-        coatRough = float16_t(gbExt.y);
-        aniso     = float16_t(0.800000012);
-    }
-    else if ((matFlags & 32769u) == 32769u)
-    {
-        // Clearcoat + weave/flake (matId 14, 15).
-        if ((matFlags & 65536u) == 0u)
-        {
-            // matId 14 (tangent is dead since bit 2 == 0).
-            unpack_1bit_coat(gbSpec.w, coatW, coatF0);
-            coatRough = float16_t(gbExt.w);
-        }
-        else
-        {
-            // matId 15.
-            uint u8 = (uint)(255.0f * gbSpec.w);
-            coatW     = float16_t(u8 & 15u) * float16_t(0.0666666701);
-            coatRough = float16_t((u8 >> 4u) & 15u) * float16_t(0.0666666701);
-            Ncoat     = ts_hemi_oct_to_world(N, gbExt.zw);
-            coatF0    = (((uint)(255.0f * gbExt.y)) != 0u) ? float16_t(0.0799999982) : float16_t(0.0399999991);
-        }
-    }
-    else if ((matFlags & 3u) == 3u)
-    {
-        // Skin/fabric + clearcoat (matId 16).
-        Ncoat = ts_hemi_oct_to_world(N, gbExt.zw);
-        uint u8 = (uint)(255.0f * gbSpec.w);
-        coatW     = float16_t(u8 & 15u) * float16_t(0.0666666701);
-        coatRough = float16_t((u8 >> 4u) & 15u) * float16_t(0.0666666701);
-        uint q1   = (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
-        coatF0    = (q1 != 0u) ? float16_t(0.0799999982) : float16_t(0.0399999991);
-    }
-    else if ((matFlags & 4097u) == 4097u)
-    {
-        // Dual-lobe clearcoat (matId 17).
-        Ncoat     = ts_hemi_oct_to_world(N, gbExt.zw);
-        unpack_1bit_coat(gbSpec.w, coatW, coatF0);
-        coatRough = float16_t(gbExt.y);
-    }
-    else if ((matFlags & 12u) == 12u)
-    {
-        // Anisotropic + SSS (matId 18, 19).
-        uint q1 = (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
-        aniso = float16_t(mad(saturate(2.00787401f * mad(-0.501960814f, (float)q1, gbExt.y)), 2.0f, -1.0f));
-        Tvec  = rot_onb_1bit(N, gbExt.x, (q1 & 1u) != 0u);
-        uint p16 = (((uint)(255.0f * gbExt.w)) << 8u) + (uint)(255.0f * gbExt.z);
-        sssRgb   = decode_rgb555_srgb(p16);
-        sssBit15 = (p16 > 32767u) ? 1u : 0u;
-        if ((matFlags & 32u) == 0u)
-        {
-            sssRough = float16_t(asfloat(matBuf.Load(matBias + 316u)));
-        }
-        else
-        {
-            sssRough  = float16_t(gbSpec.y);
-            baseColor = baseAlb.rrr;
-        }
-        if (gbSpec.w > 0.0f)
-        {
-            flags |= 16u;
-        }
-    }
-    else if ((matFlags & 10u) == 10u)
-    {
-        // SSS cloth/skin (matId 20).
-        sssRgb = sqrt(float16_t3(gb0.xyz)) * float16_t(gbExt.w);
-        if (gbSpec.w > 0.0f)
-        {
-            flags |= 16u;
-        }
-    }
-    else if ((matFlags & 32832u) != 32832u)
-    {
-        // General fallback (matId 0..5, 7..12, 23, 25..28, 30, 31; matId 24 has only dead tangent).
-        if ((matFlags & (4096u | 16912u)) == 0u)
-        {
-            if ((matFlags & 1u) != 0u)
-            {
-                // Clearcoat (matId 1).
-                Ncoat = decode_oct24(gbExt.yzw);
-                unpack_1bit_coat(gbSpec.w, coatW, coatF0);
-                coatRough = float16_t(gbExt.x);
-            }
-            else if ((matFlags != 0u) && (gbSpec.w > 0.0f))
+            // In this branch only materials 2,3,4,7,11,12,18,19,20,28
+            // can gain bit 4 from a positive specular channel.
+            if (((matFlags & TEST_SPEC) != 0u) & (gbSpec.w > 0.0f))
             {
                 flags |= 16u;
             }
-        }
-        if ((flags & 4u) != 0u)
-        {
-            // Anisotropic (matId 2).
-            uint q1 = (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
-            aniso = float16_t(mad(saturate(2.00787401f * mad(-0.501960814f, (float)q1, gbExt.y)), 2.0f, -1.0f));
-            Tvec  = rot_onb_1bit(N, gbExt.x, (q1 & 1u) != 0u);
-        }
-        if ((flags & 8u) != 0u)
-        {
-            // SSS (matId 7).
-            sssRgb   = float16_t3(gbExt.xyz);
-            sssRough = float16_t(gbExt.w);
-        }
-    }
-    }
-
-    // Post-material roughness, wetness, coat, and stochastic lobe selection (L2660..L3066).
-    float16_t roughBias = float16_t(asfloat(cb5504_d[26].x));
-    float16_t r0 = saturate(roughBias + rough0);
-    float16_t r1 = saturate(roughBias + coatRough);
-    float3 V = -normalize(ray);
-
-    float16_t wetMask2 = float16_t(saturate(wetScale * float(wetRaw_out)));
-    float16_t anisoSigned = (anisoSignBit != 0u) ? -aniso : aniso;
-    float16_t anisoClamped = clamp(anisoSigned, float16_t(-0.949999988), float16_t(0.949999988)) * auxInvY;
-
-    bool hasBit10 = ((flags >> 10u) & 1u) != 0u;
-    bool hasBit3  = ((flags >> 3u) & 1u) != 0u;
-    bool hasBit0  = (flags & 1u) != 0u;
-    bool notUnderwater = (waterDepth <= 0.0f);
-
-    float16_t  wetEff = hasBit10 ? (wetMask2 * auxInvY) : wetMask2;
-    float16_t3 sssEff = hasBit3 ? (sssRgb * auxInvY) : float16_t3(1.0, 1.0, 1.0);
-    if (notUnderwater && hasBit3)
-    {
-        sssEff *= (float16_t(1.0) - wetEff);
-    }
-    float16_t coatWEff  = hasBit0 ? (coatW * auxInvY) : float16_t(0.0);
-    float16_t coatF0Eff = hasBit0 ? coatF0 : float16_t(0.0399999991);
-
-    if ((flags & 128u) != 0u)
-    {
-        baseColor *= max(float16_t(0.5), foliageScale);
-    }
-
-    uint flags2 = ((auxInvY < float16_t(1.0)) && hasBit10) ? (flags & 522239u) : flags;
-    float16_t carRoughEff = (((flags >> 13u) & 1u) != 0u) ? carRough : float16_t(0.0);
-
-    float16_t rBase = float16_t(0.0);
-    float16_t rSss  = float16_t(0.0);
-    if ((flags2 & 16384u) == 0u)
-    {
-        rBase = r0;
-        if ((flags2 & 8u) == 0u)
-        {
-            if ((flags2 & 9344u) == 0u)
+            if ((matFlags & 4u) != 0u)
             {
-                float16_t3 env1588 = float16_t3(asfloat(envBuf.Load3(envBias + 1588u)));
-                float16_t t = saturate(env1588.x + r0);
-                rBase = lerp(t, env1588.y, env1588.z);
+                // Anisotropic (2, 18, 19).
+                uint q1 = (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
+                aniso = mad(saturate(2.00787401f * mad(-0.501960814f, (float)q1, gbExt.y)), 2.0f, -1.0f);
+                tangentRotation = gbExt.x;
+                flags |= (q1 & 1u) << 17u;
+            }
+            if ((matFlags & 12u) == 12u)
+            {
+                uint p16 = (((uint)(255.0f * gbExt.w)) << 8u) + (uint)(255.0f * gbExt.z);
+                irisTangentOrSss = decode_rgb555_srgb(p16);
+                // Carry the SSS desaturation predicate through the reflection test.
+                flags |= select(p16 > 32767u, 1u << 19u, 0u);
+                if ((matFlags & 32u) != 0u)
+                {
+                    sssRough  = gbSpec.y;
+                    baseColor = baseAlb.rrr;
+                }
+            }
+            else if (matId == 20u)
+            {
+                irisTangentOrSss = sqrt(gb0.xyz) * gbExt.w;
+            }
+            else if (matId == 7u)
+            {
+                irisTangentOrSss = gbExt.xyz;
+                sssRough = gbExt.w;
             }
         }
-        else
+
+        uint frame1520 = envBuf.Load(envBias + 1520u);
+        uint diffOct = pack_oct24(Ndiff);
+
+        // Post-material roughness, wetness, coat, and stochastic lobe selection (L2660..L3066).
+        float wetMask2 = saturate(wetScale * wetRaw_out);
+
+        bool hasBit10 = ((flags >> 10u) & 1u) != 0u;
+        // The masked depth has a positive floor (max also handles NaN).
+        // Its complement suffices for both dry-surface tests here.
+        bool notUnderwater = !waterMaskBit;
+
+        wetEff = hasBit10 ? (wetMask2 * auxInvY) : wetMask2;
+        // Only bit-0 materials assign nonzero coat weight.
+        coatWEff = coatW * auxInvY;
+        bool hasWet = (wetEff > 0.0f);
+
+        // Pick the lobe before evaluating roughness so only the chosen normal survives.
+        // Dispatch dimensions cap each coordinate at 65535 * 8 - 1.
+        // A signed conversion keeps these floats local to the lobe test.
+        float ignLobe = eval_ign(float2(int2(pix)), (float)((frame1520 + 18u) & 63u));
+
+        // IGN is nonnegative, so beating it already requires positive wetness.
+        bool wetPick = select(hasBit10, hasWet, ignLobe < 5.0f * wetEff);
+        bool coatPick = !hasBit10 && (ignLobe < coatWEff + coatWEff);
+        bool primaryWet = select(isType2, coatPick && hasWet, wetPick);
+        specN = select(primaryWet, Nwet, select(coatPick, Ncoat, Nbase));
+
+        bool hasBit3  = ((flags >> 3u) & 1u) != 0u;
+        bool hasSss = false;
+        if (hasBit3)
         {
-            float16_t rOther;
-            if (((flags2 >> 1u) & 1u) != 0u)
+            float3 sssEff = irisTangentOrSss * auxInvY;
+            if (notUnderwater)
             {
-                rSss   = float16_t(asfloat(matBuf.Load(matBias + 312u)));
-                rOther = r0;
+                sssEff *= (1.0f - wetEff);
             }
-            else
+            irisTangentOrSss = sssEff;
+            hasSss = any(sssEff > 0.0f);
+        }
+        // Encode lobe (bits 4:5) and secondary presence (bit 3) together.
+        // A type-2 wet pick without coat sets only the secondary bit.
+        giFlags = select(primaryWet, 0x38u, select(coatPick, 0x28u,
+                  select(wetPick, 0x08u, select(hasSss, 0x18u, 0u))));
+        lobe0 = giFlags >> 4u;
+
+        roughBias = asfloat(cb5504_d[26].x);
+        float r0 = saturate(roughBias + rough0);
+        float r1 = saturate(roughBias + coatRough);
+
+        // The SSS materials never carry bit 14. Only ordinary surfaces use
+        // the environment adjustment, and material 10 keeps zero roughness.
+        float rBase = select((flags & 16384u) == 0u, r0, 0.0f);
+        if ((flags & (16384u | 9344u | 8u)) == 0u)
+        {
+            float3 env1588 = asfloat(envBuf.Load3(envBias + 1588u));
+            float t = saturate(env1588.x + r0);
+            rBase = lerp(t, env1588.y, env1588.z);
+        }
+        else if (hasBit3)
+        {
+            // Only SSS materials 20 and 18 use the adjacent roughness
+            // constants. Materials 7 and 19 take theirs from the GBuffer.
+            rSss = r0;
+            float rOther = sssRough;
+            if ((flags & (1u << 18u)) != 0u)
             {
-                rSss   = r0;
-                rOther = sssRough;
+                float2 rough = asfloat(matBuf.Load2(matBias + 312u));
+                rSss = select((flags & 2u) != 0u, rough.x, r0);
+                rOther = select((flags & 2u) != 0u, r0, rough.y);
             }
             if (notUnderwater)
             {
@@ -804,191 +820,178 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 float hi   = f16tof32(p448 >> 16u);
                 float inv  = 1.0f / (hi - lo);
                 inv = select(isinf(inv), abs(inv), inv);
-                float t = saturate(inv * (float(wetEff) - lo));
-                rOther  = float16_t(1.0f - min(0.899999976f, mad(p428, t, 1.0f - float(rOther))));
+                float t = saturate(inv * (wetEff - lo));
+                rOther  = 1.0f - min(0.899999976f, mad(p428, t, 1.0f - rOther));
             }
             rBase = lerp(rSss, rOther, auxInvY);
         }
+
+        float rMain = (flags & 1u) != 0u ? lerp(rBase, max(rBase, r1), coatWEff) : rBase;
+        rCoat = r1; // Only consumed for lobe 2, which requires coatPick and bit 0.
+        rMainOrCar = (((flags >> 13u) & 1u) != 0u) ? carRough : rMain;
+
+        float diffW = (float)(((uint)(127.0f * rMainOrCar)) | (flags & 128u)) * 0.00392156886f;
+        RWTexture2D<float4> outDiffNR = uavTab1_160;
+        outDiffNR[pix] = float4(oct24_rgb(diffOct), diffW);
+
+        rWet = 0.0f;
+        if (!hasBit10 && primaryWet)
+        {
+            if ((flags & 128u) != 0u)
+            {
+                rWet = mad(-0.399999976f, wetEff, 1.0f);
+            }
+            else if ((flags & 8192u) != 0u)
+            {
+                float c16w = asfloat(cb5568_d[1].w);
+                float c32x = asfloat(cb5568_d[2].x);
+                float cw = c32x * wetEff;
+                rWet = lerp(rMain, c16w, saturate(cw * cw));
+            }
+            else
+            {
+                rWet = mad(rMain, -(wetEff * wetEff), rMain);
+            }
+        }
     }
 
-    float16_t rMain = hasBit0 ? lerp(rBase, max(rBase, r1), coatWEff) : rBase;
-    float16_t rCoat = hasBit0 ? r1 : float16_t(0.0);
-    float16_t rMainOrCar = (((flags2 >> 13u) & 1u) != 0u) ? carRoughEff : rMain;
+    // Select specular lobe roughness (L3343..L3428).
+    float  specR = select(lobe0 == 1u, rSss, select(lobe0 == 2u, rCoat, select(lobe0 == 3u, rWet, rMainOrCar)));
 
-    float16_t rWet = float16_t(0.0);
-    bool hasWet = (wetEff > float16_t(0.0));
-    if (!hasBit10 & hasWet)
-    {
-        if ((flags2 & 128u) != 0u)
-        {
-            rWet = mad(float16_t(-0.399999976), wetEff, float16_t(1.0));
-        }
-        else if ((flags2 & 8192u) != 0u)
-        {
-            float16_t c16w = float16_t(asfloat(cb5568_d[1].w));
-            float16_t c32x = float16_t(asfloat(cb5568_d[2].x));
-            float16_t cw = c32x * wetEff;
-            rWet = lerp(rMain, c16w, saturate(cw * cw));
-        }
-        else
-        {
-            rWet = mad(rMain, -(wetEff * wetEff), rMain);
-        }
-    }
-
-    // Stochastic lobe selection (L2987 + L3030 + L3047; also yields L4428 hasSecLobe).
-    uint frame1520 = envBuf.Load(envBias + 1520u);
-    float16_t ignLobe = float16_t(eval_ign(float2(pix), (float)((frame1520 + 18u) & 63u)));
-
-    bool wetPick = hasWet & ((ignLobe < saturate(float16_t(5.0) * wetEff)) | hasBit10);
-    int  lobeSec = select(wetPick, select(isType2, 3, 0), -1);
-    uint lobePri = select(wetPick, select(isType2, 0u, 3u), 0u);
-    bool coatPick = ((flags2 & 1025u) == 1u) & (coatWEff > float16_t(0.0)) & (ignLobe < saturate(coatWEff + coatWEff));
-    bool wetT2 = hasWet & isType2;
-    lobePri = select(coatPick, select(wetT2, 3u, select(lobeSec == -1, 2u, lobePri)), lobePri);
-    lobeSec = select(coatPick, select(wetT2, 2, select(lobeSec == -1, 0, 2)), lobeSec);
-
-    bool hasSss = ((flags2 & 8u) != 0u) & any(sssEff > float16_t(0.0));
-    uint lobe0  = select(hasSss & (lobeSec == -1), 1u, lobePri);
-    bool hasSecLobe = (lobeSec != -1) | hasSss;
-
-    // Select specular lobe normal & roughness (L3343..L3428).
-    float3    specN = select(lobe0 == 2u, Ncoat, select(lobe0 == 3u, Nwet, Nbase));
-    float16_t specR = select(lobe0 == 1u, rSss, select(lobe0 == 2u, rCoat, select(lobe0 == 3u, rWet, rMainOrCar)));
-
-    float16_t specRough0 = saturate(roughBias + specR);
-    float16_t specRoughAdj = select((lobe0 == 3u) & (wetRaw_out < float16_t(0.5)),
-        saturate(float16_t(0.909090877) * (specRough0 + float16_t(0.100000001))),
+    float specRough0 = saturate(roughBias + specR);
+    float specRoughAdj = select((lobe0 == 3u) & (wetRaw_out < 0.5f),
+        saturate(0.909090877f * (specRough0 + 0.100000001f)),
         specRough0);
 
-    float4 cb736 = asfloat(cb5504_d[46]);
-    float2 rc = isType2 ? cb736.zw : cb736.xy;
-    float roughCurve = saturate(mad(rc.x, float(specRoughAdj), rc.y));
-
-    float4 rtCurve = asfloat((lobe0 == 3u) ? cb5504_d[12] : cb5504_d[19]);
-    uint rtEnable = cb5504_d[31].w; // +496 .w
-
-    // Unified RT reflection acceptance test (replaces 3x frustum + 8x stochastic blocks in L3419..L4242).
-    bool rtFlag = true;
-    if (rtEnable != 0u)
+    // With RT disabled only a base anisotropic lobe uses the view ray.
+    // The underwater test below is reachable only after a failed RT test.
+    bool bendCandidate = (lobe0 == 0u) && ((flags & 4u) != 0u);
+    uint rtType = flags & (7u << 20u);
+    // Test type 4 and the specular flag in one mask.
+    bool filterSpec = ((flags & 0x700010u) == 0x400010u) && (specRoughAdj > 0.0f);
+    bool bypass = (rtType == (3u << 20u)) || filterSpec;
+    bool filtered = rtFilterMode && bypass;
+    bool rtFlag = select(rtEnable, (flags & 1024u) == 0u, true);
+    float3 ray = 0.0f;
+    float3 cam48 = 0.0f;
+    // Eyes reject RT but may still need underwater depth. Filtered
+    // surfaces only need a ray for anisotropic bending.
+    bool testRT = select(rtEnable, !filtered, false);
+    [branch]
+    if ((!rtFlag || testRT || bendCandidate) && ((flags & 128u) == 0u) && (lobe0 != 1u))
     {
-        if ((flags2 & 1024u) != 0u)
-        {
-            rtFlag = false;
-        }
-        else if (((flags2 & 128u) == 0u) & (lobe0 != 1u))
-        {
-            uint rtFilterMode = cb5504_d[43].z; // +688 .z
-            bool needEval = true;
-            if (rtFilterMode != 0u)
-            {
-                if ((gbufType == 3u) | ((gbufType == 4u) & ((flags2 & 16u) != 0u) & (specRoughAdj > float16_t(0.0))))
-                {
-                    needEval = false;
-                }
-                else if (waterMaskBit)
-                {
-                    uint w2 = asuint(waterMask2Tex.Load(int3(maskCoord, 0)).x);
-                    if ((w2 & (1u << (pix.y & 15u))) == 0u)
-                    {
-                        needEval = false;
-                    }
-                }
-            }
+        // Keep the camera basis, ray and stochastic inputs out of the material paths.
+        float2 invWH = asfloat(camBuf.Load2(camBias + 76u));
+        float4 cam16 = asfloat(camBuf.Load4(camBias + 16u));
+        float4 cam32 = asfloat(camBuf.Load4(camBias + 32u));
+        float2 pCenter = float2(pix) + 0.5f;
+        float2 ndc = float2(
+            mad(2.0f * pCenter.x, invWH.x, -1.0f),
+            mad(-2.0f * pCenter.y, invWH.y, 1.0f));
+        ray.x = mad(cam16.x, ndc.x, mad(ndc.y, cam16.y, cam16.z));
+        ray.y = mad(cam16.w, ndc.x, mad(ndc.y, cam32.x, cam32.y));
+        cam48 = asfloat(camBuf.Load3(camBias + 48u));
+        ray.z = mad(cam32.z, ndc.x, mad(ndc.y, cam32.w, cam48.x));
+        float3 V = -normalize(ray);
 
-            if (needEval)
+        if (rtFlag && testRT && !(rtType == (6u << 20u) && eval_planar_frustum(envBias, cam48.z, cam48.y, depth, ray)))
+        {
+            bool gbufBit3 = (flags & 0x800000u) != 0u;
+            bool isType2 = rtType == (2u << 20u);
+            float4 cb736 = asfloat(cb5504_d[46]);
+            float2 rc = isType2 ? cb736.zw : cb736.xy;
+            float roughCurve = saturate(mad(rc.x, specRoughAdj, rc.y));
+
+            float4 rtCurve = asfloat(cb5504_d[select(lobe0 == 3u, 12u, 19u)]);
+            rtFlag = eval_rt_stochastic(
+                cb5504_d[24].x, pCenter,
+                gbufBit3, V, specN, specRoughAdj, roughCurve, rtCurve);
+        }
+
+        // For the base lobe specN is Nbase, including the safe-normalize fallback.
+        if (rtFlag & bendCandidate)
+        {
+            float3 Tvec = irisTangentOrSss;
+            if ((flags & 1024u) == 0u)
             {
-                if (!((gbufType == 6u) && eval_planar_frustum(envBias, farPlane, nearPlane, depth, ray)))
-                {
-                    rtFlag = eval_rt_stochastic(
-                        frameIdx5504, pCenter,
-                        gbufBit3, V, specN, float(specRoughAdj), roughCurve, rtCurve);
-                }
+                Tvec = rot_onb_1bit(specN, tangentRotation, (flags & (1u << 17u)) != 0u);
             }
+            float anisoClamped = clamp(aniso, -0.949999988f, 0.949999988f) * auxInvY;
+            float3 A = (anisoClamped < 0.0f) ? Tvec : safe_normalize(cross(Tvec, specN), specN);
+            float3 bent = cross(cross(A, V), A);
+            float r2 = specRough0 * specRough0;
+            float bendW = saturate(5.0f * (r2 * r2)) * abs(anisoClamped);
+            specN = safe_normalize(lerp(specN, bent, bendW), specN);
         }
     }
 
-    // Anisotropic bent specular normal (L4249; deferred cross(T, Nbase) only when needed).
-    if (rtFlag & (lobe0 == 0u) & ((flags2 & 4u) != 0u))
-    {
-        float3 A = (anisoClamped < float16_t(0.0)) ? Tvec : normalize(cross(Tvec, Nbase));
-        float3 bent = cross(cross(A, V), A);
-        float16_t r2 = specRough0 * specRough0;
-        float bendW = float(saturate(float16_t(5.0) * (r2 * r2)) * abs(anisoClamped));
-        specN = normalize(lerp(specN, bent, bendW));
-    }
-
-    // Write outSpecNormRough (tab1+96) and outDiffNormRough (tab1+160).
+    // Write outSpecNormRough (tab1+96).
     RWTexture2D<float4> outSpecNR = uavTab1_96;
-    outSpecNR[pix] = float4(encode_oct24(specN), float(specRough0));
-
-    float3 diffN = ((flags2 & 128u) == 0u)
-        ? Ndiff
-        : ((gbufType == 5u) ? normalize(mad(0.99000001f, Nbase, Nfuzz)) : Nfuzz);
-    float diffW = (float)(((uint)(127.0f * float(rMainOrCar))) | (flags2 & 128u)) * 0.00392156886f;
-    RWTexture2D<float4> outDiffNR = uavTab1_160;
-    outDiffNR[pix] = float4(encode_oct24(diffN), diffW);
+    outSpecNR[pix] = float4(oct24_rgb(pack_oct24(specN)), specRough0);
 
     // Pack and write outGiFlags (tab1+192).
-    uint giFlags = (lobe0 << 4u) | (hasSecLobe ? 8u : 0u);
     if (rtFlag)
     {
         giFlags |= 4u;
     }
     else
     {
-        uint mEff  = (ud[1].z == 1u) ? 30u : matId;
-        uint mTest = (((flags2 & 4u) != 0u) & (lobe0 == 0u)) ? mEff : 0u;
-        uint low2  = ((mTest == 2u) | (mTest == 30u)) ? 2u : ((mTest == 13u) ? 3u : 1u);
-        giFlags   |= low2;
+        uint low2 = (user.x == 1u) ? 2u : ((flags >> 8u) & 3u);
+        giFlags |= bendCandidate ? low2 : 1u;
 
         // Deferred Fresnel/wet/underwater albedo darkening (only needed for mirror-smooth non-RT flag bit 7).
-        if ((specRoughAdj < float16_t(0.0500000007)) & ((lobe0 - 1u) > 1u))
+        if ((specRoughAdj < 0.0500000007f) & ((lobe0 - 1u) > 1u))
         {
-            float16_t3 alb = baseColor;
-            if ((flags2 & 12u) == 12u)
+            float3 alb = baseColor;
+            if ((flags & 12u) == 12u)
             {
-                float16_t3 c = saturate(float16_t(25.0) * sssEff * alb);
-                if (sssBit15 != 0u)
+                float3 sssEff = irisTangentOrSss;
+                float3 c = saturate(25.0f * sssEff * alb);
+                if ((flags & (1u << 19u)) != 0u)
                 {
-                    float16_t lum = dot(c, float16_t3(0.212500006, 0.715399981, 0.0720999986));
-                    float16_t desat = float16_t(asfloat(matBuf.Load(matBias + 320u)));
+                    float lum = dot(c, float3(0.212500006f, 0.715399981f, 0.0720999986f));
+                    float desat = asfloat(matBuf.Load(matBias + 320u));
                     c = lerp(c, lum, desat);
                 }
-                float16_t w = auxInvY;
-                if ((flags2 & 9248u) == 32u)
+                float w = auxInvY;
+                if ((flags & 9248u) == 32u)
                 {
-                    float16_t s = saturate(float16_t(33.3333359) * max(sssEff.x, max(sssEff.y, sssEff.z)));
-                    w = (s * s) * auxInvY * mad(float16_t(-2.0), s, float16_t(3.0));
+                    float s = saturate(33.3333359f * max(sssEff.x, max(sssEff.y, sssEff.z)));
+                    w = (s * s) * auxInvY * mad(-2.0f, s, 3.0f);
                 }
                 alb = lerp(alb, c, w);
             }
-            if ((flags2 & 1u) != 0u)
+            if ((flags & 1u) != 0u)
             {
-                float16_t f  = sqrt(coatF0Eff);
-                float16_t k  = (float16_t(1.0) + f) / (float16_t(1.0) - f);
-                float16_t a  = float16_t(1.0) - k;
-                float16_t b  = float16_t(1.0) + k;
-                float16_t3 sc = sqrt(alb);
-                float16_t3 t  = saturate(mad(b, sc, a) / mad(a, sc, b));
+                // Both possible Fresnel factors are compile-time constants.
+                const float lo = sqrt(0.0399999991f);
+                const float hi = sqrt(0.0799999982f);
+                float k = select((flags & HIGH_COAT_F0) != 0u, (1.0f + hi) / (1.0f - hi), (1.0f + lo) / (1.0f - lo));
+                float a  = 1.0f - k;
+                float b  = 1.0f + k;
+                float3 sc = sqrt(alb);
+                float3 t  = saturate(mad(b, sc, a) / mad(a, sc, b));
                 alb = lerp(alb, t * t, coatWEff);
             }
-            if (((flags2 & 128u) == 0u) & (wetEff > float16_t(0.0)))
+            if (wetEff > 0.0f)
             {
-                float16_t3 sc = sqrt(alb);
-                float16_t3 t  = saturate(mad(float16_t(2.32999992), sc, float16_t(-0.330000043)) / mad(float16_t(-0.330000043), sc, float16_t(2.32999992)));
-                float16_t  w  = ((flags2 & 1u) == 0u) ? wetEff : (wetEff * (float16_t(1.0) - coatWEff));
+                float3 sc = sqrt(alb);
+                float3 t  = saturate(mad(2.32999992f, sc, -0.330000043f) / mad(-0.330000043f, sc, 2.32999992f));
+                float w   = ((flags & 1u) == 0u) ? wetEff : (wetEff * (1.0f - coatWEff));
                 alb = lerp(alb, t * t, w);
             }
-            if (((flags2 & 128u) == 0u) & (waterDepth > 0.0f))
+            bool underwater = (flags & 0x10000u) != 0u;
+            [branch]
+            if (underwater &&
+                water_depth(pix, depth, ray.z, cam48.y, cam48.z, envBias, cb5504_d[24].z != 0u) > 0.0f)
             {
-                float16_t3 sc = sqrt(alb);
-                float16_t3 t  = saturate(mad(float16_t(2.32999992), sc, float16_t(-0.330000043)) / mad(float16_t(-0.330000043), sc, float16_t(2.32999992)));
-                alb = ((flags2 & 1u) == 0u) ? (t * t) : lerp(alb, t * t, float16_t(1.0) - coatWEff);
+                float3 sc = sqrt(alb);
+                float3 t  = saturate(mad(2.32999992f, sc, -0.330000043f) / mad(-0.330000043f, sc, 2.32999992f));
+                alb = ((flags & 1u) == 0u) ? (t * t) : lerp(alb, t * t, 1.0f - coatWEff);
             }
 
-            float16_t maxA = max(alb.x, max(alb.y, alb.z));
-            if (saturate(float16_t(2.70270276) * (maxA - float16_t(0.0799999982))) == float16_t(1.0))
+            float maxA = max(alb.x, max(alb.y, alb.z));
+            if (saturate(2.70270276f * (maxA - 0.0799999982f)) == 1.0f)
             {
                 giFlags |= 128u;
             }

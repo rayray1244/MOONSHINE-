@@ -50,7 +50,9 @@ pub fn settings() -> Result<String> {
     if std::env::var("VODKA_NATIVE_ADAPTER").is_ok_and(|wanted| wanted != adapter) {
         return Err("The graphics adapter changed during preparation. Retry prepare.".into());
     }
-    Ok(format!("{adapter} {}", crate::shader_cache::settings()))
+    let _ = crate::shader_replace::open();
+    let rep = blake3::Hash::from_bytes(crate::shader_replace::identity()).to_hex();
+    Ok(format!("{adapter} {} rep:{}", crate::shader_cache::settings(), &rep[..16]))
 }
 
 fn plain() -> Form {
@@ -81,8 +83,64 @@ fn described(host: &HostShader) -> Option<HostShader> {
     (new.promoted_srvs.len() > host.promoted_srvs.len()).then_some(new)
 }
 
+fn native_program(container: &[u8]) -> Option<larp_shader::NativeProgram> {
+    let parsed = larp_shader::Container::parse(container).ok()?;
+    let dxil = parsed.part(larp_shader::FourCC::DXIL)?;
+    larp_shader::native_programs(dxil.data).ok()?.into_iter().next()
+}
+
 /// The program of `container` as it is, or (`quad`) the one that covers one pixel of each four.
+/// Applies hand-written `shader-replace/` replacements (including promoted SM 6.6 shaders and
+/// `.interface` shaders that do not translate) whenever `!quad`.
 fn translated(container: &[u8], quad: bool) -> Result<(HostShader, Vec<u8>)> {
+    let hash_hex = blake3::hash(container).to_hex();
+    let hash = &hash_hex[..16];
+    let replacement_stage = if quad {
+        None
+    } else {
+        native_program(container)
+            .and_then(|p| stage_name(p.stage).map(|s| (p, s)))
+            .filter(|(_, stage)| crate::shader_replace::has_loaded(hash, stage))
+    };
+
+    if let Some((native, stage)) = replacement_stage {
+        // Translate unpromoted first so stock/promoted replacements see the canonical guest interface,
+        // falling back to `.interface` (`without_translation`) for programs the translator skips.
+        let base = crate::shader_cache::interface(container, false, Form::new(true, Strips::default()))
+            .map(|(h, _)| h);
+        let host = match base {
+            Ok(mut h) => {
+                if crate::shader_replace::apply(hash, stage, &mut h).is_some() {
+                    h
+                } else {
+                    // Replacement was refused; fall back to normal promoted translation.
+                    let (host, bindings) = crate::shader_cache::interface(container, false, plain())?;
+                    let bindings = match described(&host) {
+                        Some(new) => crate::shader_cache::interface_of(container, false, &new),
+                        None => bindings,
+                    };
+                    return Ok((host, bindings));
+                }
+            }
+            Err(why) => {
+                let mut h = crate::shader_replace::without_translation(hash, stage, &native).ok_or(why)?;
+                if crate::shader_replace::apply(hash, stage, &mut h).is_none() {
+                    return Err(format!("replacement {hash}.{stage} refused after without_translation"));
+                }
+                h
+            }
+        };
+        let bindings = match described(&host) {
+            Some(new) => crate::shader_cache::interface_of(container, false, &new),
+            None => {
+                let mut bare = host.clone();
+                bare.dxil = Vec::new();
+                crate::shader_cache::interface_of(container, false, &bare)
+            }
+        };
+        return Ok((host, bindings));
+    }
+
     let (host, bindings) = crate::shader_cache::interface(container, quad, plain())?;
     let bindings = match described(&host) {
         Some(new) => crate::shader_cache::interface_of(container, quad, &new),

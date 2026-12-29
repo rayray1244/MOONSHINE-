@@ -1,4 +1,4 @@
-# 1-DWORD descriptor-table texture UAVs for df11dcd012cd7382 (u_reg table_root_slot entry shape)
+# u register, table root parameter, descriptor index, shape
 0 1 15 tex2d
 1 1 16 tex2d
 2 1 17 tex2d

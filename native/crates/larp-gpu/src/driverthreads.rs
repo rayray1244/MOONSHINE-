@@ -265,6 +265,11 @@ mod tests {
         use std::sync::mpsc::channel;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
 
+        // Other tests in the same process may already have created a D3D12 device with real
+        // "D3D Background Thread N" threads; baseline them first before spawning our synthetic pair.
+        let mut threads = Vec::new();
+        let baseline = look(&mut threads);
+
         let (named, ready) = channel();
         let mut hold = Vec::new();
         let mut made = Vec::new();
@@ -285,10 +290,9 @@ mod tests {
         answers.sort_unstable();
         assert_eq!(answers, [false, false, true, true]);
 
-        let mut threads = Vec::new();
         assert_eq!(look(&mut threads), 2);
         assert_eq!(look(&mut threads), 0, "a thread known already is not added again");
-        assert_eq!(threads.len(), 2);
+        assert_eq!(threads.len(), baseline + 2);
         drop(hold);
         for t in made {
             t.join().unwrap();

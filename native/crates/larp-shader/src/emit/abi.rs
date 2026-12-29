@@ -143,7 +143,7 @@ impl Plan {
 pub(crate) fn stage_weight(stage: crate::native::HwStage, kind: Kind) -> u64 {
     use crate::native::HwStage::*;
     match (stage, kind) {
-        (Ps, Kind::View { shape: 1..=7, .. }) => 6,
+        (Ps, Kind::View { shape: 1..=7 | 9, .. }) => 6,
         (Ms, Kind::ConstRaw { .. } | Kind::Raw) => 6,
         (Cs, Kind::Raw | Kind::Uav { .. }) => 5,
         (_, Kind::Samplers { .. }) => 2,
@@ -155,7 +155,10 @@ pub(crate) fn stage_weight(stage: crate::native::HwStage, kind: Kind) -> u64 {
 fn weights_favor_stage_local_work() {
     use crate::native::HwStage::*;
     let texture = Kind::View { shape: 2, props1: 0x409 };
+    let cube_array = Kind::View { shape: 9, props1: 0x409 };
     assert!(stage_weight(Ps, texture) > stage_weight(Cs, texture));
+    assert_eq!(stage_weight(Ps, cube_array), 6);
+    assert!(stage_weight(Ps, cube_array) > stage_weight(Cs, cube_array));
     assert!(stage_weight(Ms, Kind::Raw) > stage_weight(Ps, Kind::Raw));
 }
 

@@ -30,13 +30,12 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The v0.10.0 shader pack with 16 promoted Wave-2/3/4 lossless SM 6.6 replacements
-// (incl. 48e74d16, 5cf00dc3, 6697dff1, c7feccae, 6318f669, 982f3ccc, 57724872, 71883e40,
-// df11dcd0, 7168dd78, d4f7cbbb, 6d7fe774).
+// The v0.11.0 shader pack with 73 promoted lossless SM 6.6 replacements (164 active HLSLs:
+// MOONSHINE Wave 1-5 exclusive & superior shaders + Tequila v0.8.2 GPL-3.0 promoted pack).
 // Pin one digest over the sorted release manifest (name, NUL, binary SHA-256), including
 // the guarded variant. Regenerate with bundled_shader_fingerprint when shipping changed
 // replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "57ba1aef2b558de634e48b0fe176513441fb4601afa5f687436267cbd469bfab";
+const SHADER_PACK_SHA256: &str = "bedc114bd380c98b02d46db1b8b1ddd549378d46f180cd062321e89f42063d9d";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -103,7 +102,11 @@ macro_rules! promoted_sidecars {
     (@file $name:expr) => {
         ($name, include_bytes!(concat!("../../../shaders/replace/", $name)))
     };
-    (full: [$($full:literal),* $(,)?], no_tuavs: [$($no_tuavs:literal),* $(,)?] $(,)?) => {
+    (
+        full: [$($full:literal),* $(,)?],
+        no_tuavs: [$($no_tuavs:literal),* $(,)?],
+        no_srvs_tuavs: [$($no_st:literal),* $(,)?] $(,)?
+    ) => {
         &[
             $(
                 promoted_sidecars!(@file concat!($full, ".cbvs")),
@@ -116,30 +119,93 @@ macro_rules! promoted_sidecars {
                 promoted_sidecars!(@file concat!($no_tuavs, ".srvs")),
                 promoted_sidecars!(@file concat!($no_tuavs, ".tsrvs")),
             )*
+            $(
+                promoted_sidecars!(@file concat!($no_st, ".cbvs")),
+                promoted_sidecars!(@file concat!($no_st, ".tsrvs")),
+            )*
         ]
     };
 }
 
 const PROMOTED_SIDECARS: &[(&str, &[u8])] = promoted_sidecars!(
     full: [
+        "0184869d6e47e5fa.compute",
+        "037ba4fa5aecbf89.compute",
+        "0a4eca09cad151c0.compute",
+        "117143a278e9a631.compute",
+        "26cf79a814c4a7c8.compute",
+        "2862e80ae0bfbd1f.compute",
+        "2da4beb386509b77.compute",
         "2dc364df5d3278b8.compute",
+        "2f03a2df10503cef.compute",
+        "34992f2b65a789a5.compute",
         "34fb51b8a0312e82.compute",
+        "481d8caa494c661c.compute",
+        "488b12f581b37bfc.compute",
         "577248728544d74b.compute",
         "5cf00dc39042edaf.compute",
+        "5d31643ffcd84085.compute",
+        "5e197ce95da2d6ad.compute",
+        "63381c3250b287fa.compute",
+        "65de113e23fa4fdd.compute",
         "6697dff15287e544.compute",
         "6d7fe7745ab9c6d8.compute",
         "7168dd781ca7efb9.compute",
         "71883e40620a567a.compute",
+        "731a39171b568298.compute",
+        "756fa3f4e4b4e935.compute",
+        "776d835da5ffa646.compute",
+        "7c1419b5888b6d38.compute",
+        "804b342cb4b9d1e9.compute",
+        "84eafa50504bc9ef.compute",
+        "85f8e9aba7fde2a6.compute",
+        "87df99711607dd60.compute",
+        "8a7b68076089f7a8.compute",
+        "8bbcbda6008eaa37.compute",
+        "8cb27ccf2d50c606.compute",
+        "90f66a7ce8cd6085.compute",
+        "915ed81ea580a276.compute",
+        "919bafe017d59512.compute",
+        "922e1d0ee1e19a85.compute",
         "940c2635dc1312f4.compute",
         "982f3cccd5c04294.compute",
+        "9c6637ef8c1f1d96.compute",
+        "a76402b7158613cf.compute",
+        "ab5455fc6abb804f.compute",
+        "b2b1ea29bc3987db.compute",
+        "b3077d23eaff71b8.compute",
+        "b4939788e50c1ed7.compute",
+        "bba90b2f0ff2eada.compute",
+        "bc6ca78d5425c179.compute",
+        "be6ce5d849d51127.compute",
+        "c33149466b5352ed.compute",
         "c7feccae4e01e454.compute",
+        "ce30cb330ef34306.compute",
+        "d9978c76c746d809.compute",
+        "db18772fff8e2c62.compute",
+        "dd1a1a8167ae636e.compute",
         "df11dcd012cd7382.compute",
+        "df3aef23e6df0b24.compute",
+        "e5008781a83e9e6d.compute",
+        "ede59e0c382bd4d9.compute",
         "f0c91b4d2578f5bf.compute",
+        "fd46520032208bed.compute",
     ],
     no_tuavs: [
+        "1cd9bc634417a981.pixel",
+        "2af15279e972b948.pixel",
         "48e74d16cbfa45e3.pixel",
         "6318f669e4f17d65.pixel",
+        "7c649c422f6208e4.pixel",
+        "7e39ed4b99383eeb.pixel",
+        "a9a0b814cd938ec0.pixel",
+        "c94c4c7b5775cc2b.pixel",
         "d4f7cbbbf181e452.pixel",
+        "d9fcb8a4425fc59b.pixel",
+    ],
+    no_srvs_tuavs: [
+        "11bbed94ee7a3243.compute",
+        "19acd330dacc8f32.pixel",
     ],
 );
 

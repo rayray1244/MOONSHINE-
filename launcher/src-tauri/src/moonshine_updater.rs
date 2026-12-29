@@ -18,12 +18,12 @@ use zip::ZipArchive;
 
 use crate::updater::UpdateInfo;
 
-/// Current MOONSHINE fork release version (compared against GitHub Release tags like `v0.10.0`).
-pub const CURRENT_VERSION: &str = "0.10.0";
+/// Current MOONSHINE fork release version (compared against GitHub Release tags like `v0.11.0`).
+pub const CURRENT_VERSION: &str = "0.11.0";
 
 const GITHUB_OWNER: &str = "rayray1244";
 const GITHUB_REPO: &str = "MOONSHINE-";
-const USER_AGENT: &str = "MOONSHINE-Launcher/0.10.0";
+const USER_AGENT: &str = "MOONSHINE-Launcher/0.11.0";
 const MAX_ZIP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
 

@@ -1,0 +1,7 @@
+# 1-DWORD descriptor-table UAVs for 731a39171b568298 (u_reg table_root_slot entry shape)
+# Promotes all 4 UAVs (including both RGBA and RGB9E5 half-res targets u2/u3),
+# eliminating t252, t245, and ResourceDescriptorHeap completely.
+0 1 12 tex2d
+1 1 11 tex2d
+2 1 10 tex2d
+3 1 13 tex2d

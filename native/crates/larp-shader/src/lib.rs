@@ -11,6 +11,7 @@ pub mod det;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub(crate) mod fast_hash;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -18,6 +19,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -84,6 +86,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/columns.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/values.rs"),
+        include_str!("emit/bitcode/opt/values/audit.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
@@ -115,6 +119,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("fast_hash.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
@@ -126,6 +131,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("wide_tiles.rs"),
     ]
 }
 
@@ -183,6 +189,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PAIRED_SHADOWS",
     "LARP_PINGPONG_EXCHANGE",
     "LARP_PIXEL_WAVE_SKIP",
+    "LARP_PLACE_VALUES",
     "LARP_PLAIN_INTS",
     "LARP_PROMOTE_BINDINGS",
     "LARP_PROMOTE_CBVS",

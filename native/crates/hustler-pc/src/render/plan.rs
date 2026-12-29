@@ -128,6 +128,8 @@ pub struct StagePlan {
     pub structures: Vec<TableStructure>,
     /// The pool of the structures' triangles, when one of them wants places in it.
     pub pool: Option<u32>,
+    /// Scratch counter UAV (`u252, space1`) for hand-written RT shaders with `.views` positions.
+    pub rt_counts: Option<u32>,
     /// Single views (a run of one) and the bundle.
     pub srvs: Vec<Run>,
     pub uavs: Vec<Run>,
@@ -143,6 +145,8 @@ pub struct Plan {
     /// binding data, all stages together, sorted, each once): the recorder gives these a descriptor and never the short form that names
     /// bytes of the constants' ring.
     pub slot_entries: Vec<(u8, u32)>,
+    /// Table slots where every entry must be uploaded as a view-heap descriptor slot number (`EVERY_ENTRY`).
+    pub all_slot_tables: Vec<u8>,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
     /// The root SRV parameter for `t245, space1` (`LARP_HEAP_AT_ROOT=words`) pointing directly to `views.tables.va`.
@@ -150,4 +154,20 @@ pub struct Plan {
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,
+}
+
+impl Plan {
+    /// Conservative check: whether any stage of this pipeline can write UAVs or heap-indexed views.
+    #[inline]
+    pub fn may_write_uav(&self) -> bool {
+        self.system.is_some()
+            || self.words_root.is_some()
+            || self.stages.iter().any(|s| {
+                !s.uavs.is_empty()
+                    || !s.root_uavs.is_empty()
+                    || s.pool.is_some()
+                    || s.rt_counts.is_some()
+                    || s.structures.iter().any(|st| st.places.is_some())
+            })
+    }
 }

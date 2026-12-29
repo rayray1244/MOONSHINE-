@@ -1539,7 +1539,12 @@ fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
 /// `shared_shader`.
 fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    matches!(
+        shaders,
+        [cs] if cs.stage == "compute"
+            && SUN_TILE_HASHES.contains(&cs.hash.as_str())
+            && !crate::shader_replace::has_loaded(&cs.hash, "compute")
+    )
 }
 
 /// Shader hashes from `LARP_LEAN_SHADERS` (skuza-oss/vodka#2171): a pipeline with any of

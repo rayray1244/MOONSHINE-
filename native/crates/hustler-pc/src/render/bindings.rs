@@ -20,6 +20,8 @@ pub const FIRST_TAKEN_OUT: u8 = 128;
 pub const FIRST_STRUCTURE: u8 = 248;
 /// The pool in which a program looks up the triangles its rays hit: `u254, space1`.
 pub const POOL: u8 = 254;
+/// Scratch counter UAV bound for hand-written RT shaders with `.views` positions: `u252, space1`.
+pub const RT_COUNTS: u8 = 252;
 /// Registers t252 to t255 of space 1: the views all programs share ([`super::plan::SYSTEM_VIEWS`]).
 pub const FIRST_SYSTEM: u8 = 252;
 /// Register `t245, space1`: root SRV directly over the tables buffer (`LARP_HEAP_AT_ROOT=words`).
@@ -106,6 +108,8 @@ pub struct Bindings {
     pub system: bool,
     /// It reads `t245, space 1` as a root SRV directly over the tables buffer (`LARP_HEAP_AT_ROOT=words`).
     pub words_root: bool,
+    /// It writes RT counter/scratch words into `u252, space 1` (`.views` replacements with `positions`).
+    pub rt_counts: bool,
     pub cbvs: Vec<Constants>,
     pub raw_srvs: Vec<RawBuffer>,
     pub structures: Vec<Structure>,
@@ -119,6 +123,8 @@ pub struct Bindings {
     pub halves: Vec<(u8, u32)>,
     /// Entries (slot, entry) whose word it takes as a place in the view heap and nothing else. Sorted, each once.
     pub slot_entries: Vec<(u8, u32)>,
+    /// Table slots where EVERY entry is taken as a descriptor slot number (`EVERY_ENTRY` wildcard, e.g. `t252` replacements). Sorted, each once.
+    pub all_slot_tables: Vec<u8>,
 }
 
 impl Bindings {
@@ -198,7 +204,13 @@ impl Bindings {
         )?;
         let looked_up = structures.iter().filter(|s| s.places).map(|s| s.register);
         let pool = structures.iter().any(|s| s.places).then_some(POOL);
-        let root_uavs = without_taken_out(root_uavs, looked_up.chain(pool), u8::MAX, "u")?;
+        let rt_counts = root_uavs.contains(&RT_COUNTS);
+        let root_uavs = without_taken_out(
+            root_uavs,
+            looked_up.chain(pool).chain(rt_counts.then_some(RT_COUNTS)),
+            u8::MAX,
+            "u",
+        )?;
         let system = root_srvs.iter().any(|&t| t >= FIRST_SYSTEM);
         let root_srvs: Vec<u8> = root_srvs.into_iter().filter(|&t| t < FIRST_SYSTEM).collect();
 
@@ -246,10 +258,45 @@ impl Bindings {
             // (This list counts in words of the table, a record has eight.)
             if word % 8 == 0 { Ok((byte(slot, "a table")?, word / 8)) } else { Err(format!("a half view at word {word} of a table")) }
         }))?;
-        let slot_entries = entries(slot_views.iter().map(|&[slot, entry]| {
-            if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
-        }))?;
-        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, words_root, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
+        let mut all_slot_tables: Vec<u8> = Vec::new();
+        let mut single_slot_views: Vec<(u8, u32)> = Vec::new();
+        for &[slot, entry] in &slot_views {
+            let slot = byte(slot, "a table")?;
+            if entry == EVERY_ENTRY {
+                all_slot_tables.push(slot);
+            } else {
+                single_slot_views.push((slot, entry));
+            }
+        }
+        all_slot_tables.sort_unstable();
+        all_slot_tables.dedup();
+        let slot_entries = entries(
+            single_slot_views
+                .into_iter()
+                .filter(|(slot, _)| all_slot_tables.binary_search(slot).is_err())
+                .map(Ok),
+        )?;
+        Ok(Self {
+            stage,
+            words,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            system,
+            words_root,
+            rt_counts,
+            cbvs,
+            raw_srvs,
+            structures,
+            srvs,
+            bundle,
+            uavs,
+            samplers,
+            halves,
+            slot_entries,
+            all_slot_tables,
+        })
     }
 }
 
@@ -565,7 +612,21 @@ pub(crate) mod tests {
         refused(&|d| d.indexed = vec![[0; 5]], "chosen by a root constant");
         refused(&|d| d.flags = 2, "flags 0x2");
         refused(&|d| d.halves[0][1] = 9, "word 9 of a table");
-        refused(&|d| d.slot_views[0][1] = u32::MAX, "places the program works out");
+        // `EVERY_ENTRY` (u32::MAX) is accepted for promoted SM 6.6 bindless shaders (`all_slot_tables`).
+        {
+            let mut d = full();
+            d.slot_views[0][1] = u32::MAX;
+            let b = d.read().expect("EVERY_ENTRY slot_views must map to all_slot_tables");
+            assert_eq!(b.all_slot_tables, vec![2]);
+            assert!(b.slot_entries.is_empty());
+        }
+        // `RT_COUNTS` (u252) root UAV is accepted for promoted SM 6.6 ray-tracing counters (`rt_counts`).
+        {
+            let mut d = full();
+            d.roots[2].push(RT_COUNTS);
+            let b = d.read().expect("RT_COUNTS root UAV must be accepted");
+            assert!(b.rt_counts);
+        }
         // A register and its entry belong together, in each direction.
         refused(&|d| d.roots[0].push(130), "with entries for [128, 129]");
         refused(&|d| d.cbvs.truncate(1), "with entries for [128]");

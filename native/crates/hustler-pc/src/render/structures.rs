@@ -17,6 +17,8 @@ fn compact_file_blas() -> bool {
 
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
+/// Idle frames after which an unused per-recorder RTAS build bench is retired under `card::short()`.
+const BENCH_IDLE_FRAMES: u64 = 60;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
@@ -28,6 +30,7 @@ pub(super) struct Bench {
     va: u64,
     bytes: u64,
     used: u64,
+    last_used_frame: u64,
 }
 
 /// A structure the engine wants built.
@@ -503,11 +506,25 @@ impl Recorder {
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
+            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0, last_used_frame: self.frame }) {
                 r.rays.no_longer(old.buffer);
             }
         }
+        if let Some(b) = &mut self.bench {
+            b.last_used_frame = self.frame;
+        }
         Ok(())
+    }
+
+    /// Under VRAM pressure (`card::short()`), retire idle per-recorder RTAS scratch benches
+    /// (32+ MiB each across recorder threads) after [`BENCH_IDLE_FRAMES`] unused frames.
+    pub(super) fn trim_idle_bench(&mut self, frame: u64) {
+        if super::super::card::short()
+            && self.bench.as_ref().is_some_and(|b| frame.saturating_sub(b.last_used_frame) >= BENCH_IDLE_FRAMES)
+            && let Some(old) = self.bench.take()
+        {
+            self.shared().rays.no_longer(old.buffer);
+        }
     }
 
     /// Records everything of a batch.

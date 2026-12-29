@@ -137,11 +137,12 @@ fn root_words_match_each_parameter_only_in_the_current_signature_and_list() {
 fn table_word_keys_and_cursors_follow_each_special_group() {
     let numbers = [(1, 0), (1, 3), (2, 1)];
     let halves = [(1, 0), (1, 2)];
-    let first = WordsKey::new(false, &numbers[..2], &[]);
-    assert_ne!(first, WordsKey::new(false, &numbers[2..], &[]));
-    assert_ne!(first, WordsKey::new(true, &numbers[..2], &[]));
-    assert_ne!(first, WordsKey::new(false, &numbers[..2], &halves));
-    assert_eq!(WordsKey::new(false, &[], &[]), WordsKey::new(false, &numbers[..0], &halves[2..]));
+    let first = WordsKey::new(false, false, &numbers[..2], &[]);
+    assert_ne!(first, WordsKey::new(false, false, &numbers[2..], &[]));
+    assert_ne!(first, WordsKey::new(true, false, &numbers[..2], &[]));
+    assert_ne!(first, WordsKey::new(false, true, &numbers[..2], &[]));
+    assert_ne!(first, WordsKey::new(false, false, &numbers[..2], &halves));
+    assert_eq!(WordsKey::new(false, false, &[], &[]), WordsKey::new(false, false, &numbers[..0], &halves[2..]));
 
     let (mut n, mut h) = (&numbers[..2], &halves[..]);
     let both: [_; 5] = std::array::from_fn(|e| (take_entry(&mut n, e as u32), take_entry(&mut h, e as u32)));
@@ -585,7 +586,7 @@ fn table_words_reuse_only_their_own_fresh_buffer() {
     });
     let reused = || d.r.views.counts.reused_buffers();
     for slot_entries in [vec![], vec![(TABLE_A, 0)]] {
-        let plan = Plan { slot_entries, system: None, words_root: None, stages: Vec::new(), dwords: 0 };
+        let plan = Plan { slot_entries, all_slot_tables: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 };
         d.rec.tables[0][0] = Table { run: NONE, cells: entries.to_vec(), ..Table::default() };
         let before = reused();
         // SAFETY: the desk owns both records and the buffer stays live.
@@ -688,7 +689,7 @@ fn ready_table_words_change_with_the_numbered_entries() {
     persistent(&d);
     // Both 20 and 22 have short addresses. Each slot requires one of
     // those entries to be a descriptor number instead.
-    let plan = Plan { slot_entries: vec![(TABLE_A, 0), (TABLE_B, 2)], system: None, words_root: None, stages: Vec::new(), dwords: 0 };
+    let plan = Plan { slot_entries: vec![(TABLE_A, 0), (TABLE_B, 2)], all_slot_tables: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 };
     let layout = d.layout(3, &[], &[], &[]);
     d.rec.tables[0][0] = Table { layout, run: 20, ..Table::default() };
     // SAFETY: the layout, immutable plan and three persistent views live through these lookups.

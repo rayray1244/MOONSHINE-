@@ -326,6 +326,9 @@ pub(crate) struct Rays {
     structures: Field,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
+    /// Scratch counter UAV buffer (`u252, space1`, 64 KiB) for hand-written RT shaders with `.views` positions.
+    _rt_counts: ID3D12Resource,
+    rt_counts_va: u64,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
@@ -689,6 +692,9 @@ impl Rays {
         };
         let structures = Field::new(device, mapper, SPAN, true)?;
         let pool = Field::new(device, mapper, POOL, false)?;
+        let rt_counts = own_buffer(device, 64 << 10)?;
+        // SAFETY: plain GPU virtual address query on our own committed UAV buffer.
+        let rt_counts_va = unsafe { rt_counts.GetGPUVirtualAddress() };
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
@@ -705,6 +711,8 @@ impl Rays {
             waits_for_built: vendor(device) == Some(0x1002),
             structures,
             pool,
+            _rt_counts: rt_counts,
+            rt_counts_va,
             places,
             taken: std::sync::RwLock::default(),
             dealt: Mutex::default(),
@@ -721,6 +729,12 @@ impl Rays {
     /// Structures are built.
     pub(super) fn on(&self) -> bool {
         self.on
+    }
+
+    /// GPU virtual address of the 64 KiB scratch UAV bound at `u252, space1` (`RT_COUNTS`).
+    #[inline]
+    pub(super) fn rt_counts(&self) -> u64 {
+        self.rt_counts_va
     }
 
     /// The flags a structure built with `flags` is brought up to date with.

@@ -22,10 +22,11 @@ use std::sync::LazyLock;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure, WORDS_ROOT};
+use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RT_COUNTS, RawBuffer, SamplerRun, Structure, WORDS_ROOT};
 use super::compiled::{Name, name};
 use super::desc::Stage;
 use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::{sampler_places, samplers};
 
 /// `LARP_PC_STATIC_ROOT_VIEWS=0` reverts root CBV/SRV descriptors to `DATA_VOLATILE`.
 pub(super) fn static_root_views() -> bool {
@@ -33,9 +34,10 @@ pub(super) fn static_root_views() -> bool {
     *ON
 }
 
-/// Mix root-signature descriptor-flag policy into readiness markers so upgrades recompile once cleanly.
+/// Mix root-signature descriptor-flag and static-sampler AF policy into readiness markers so upgrades recompile once cleanly.
 pub(super) fn word(before: Name) -> Name {
-    if static_root_views() { name(before, b"rootsig-static-views-1") } else { before }
+    let n = if static_root_views() { name(before, b"rootsig-static-views-1") } else { before };
+    if samplers::programs_finer() { name(n, b"static-aniso-16") } else { n }
 }
 
 /// The words a root signature holds at most.
@@ -88,6 +90,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         };
         plan.structures = b.structures.iter().map(structure).collect();
         plan.pool = b.structures.iter().any(|s| s.places).then(|| params.view(stage, D3D12_ROOT_PARAMETER_TYPE_UAV, POOL));
+        plan.rt_counts = b.rt_counts.then(|| params.view(stage, D3D12_ROOT_PARAMETER_TYPE_UAV, RT_COUNTS));
         plan.root_srvs = params.root_views(stage, D3D12_ROOT_PARAMETER_TYPE_SRV, &b.root_srvs);
         plan.root_uavs = params.root_views(stage, D3D12_ROOT_PARAMETER_TYPE_UAV, &b.root_uavs);
     }
@@ -111,12 +114,19 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     if dwords > MOST_WORDS {
         return Err(format!("its bindings take {dwords} words of a root signature, with the constants out of it already"));
     }
-    let mut slot_entries: Vec<(u8, u32)> = stages.iter().flat_map(|s| s.1.slot_entries.iter().copied()).collect();
+    let mut all_slot_tables: Vec<u8> = stages.iter().flat_map(|s| s.1.all_slot_tables.iter().copied()).collect();
+    all_slot_tables.sort_unstable();
+    all_slot_tables.dedup();
+    let mut slot_entries: Vec<(u8, u32)> = stages
+        .iter()
+        .flat_map(|s| s.1.slot_entries.iter().copied())
+        .filter(|(slot, _)| all_slot_tables.binary_search(slot).is_err())
+        .collect();
     slot_entries.sort_unstable();
     slot_entries.dedup();
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, system, words_root, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, all_slot_tables, system, words_root, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -142,7 +152,7 @@ fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
 fn others(b: &Bindings) -> u32 {
     let (own, shared) = b.split_srvs();
     let places = b.structures.iter().filter(|s| s.places).count();
-    let structures = b.structures.len() + places + usize::from(places != 0);
+    let structures = b.structures.len() + places + usize::from(places != 0) + usize::from(b.rt_counts);
     let views = b.cbvs.len() + b.raw_srvs.len() + structures + b.root_cbvs.len() + b.root_srvs.len() + b.root_uavs.len();
     let tables = own.len() + usize::from(!shared.is_empty()) + usize::from(!b.uavs.is_empty()) + b.samplers.len();
     views as u32 * VIEW_WORDS + tables as u32 * TABLE_WORDS
@@ -159,6 +169,7 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         raw_srvs: Vec::new(),
         structures: Vec::new(),
         pool: None,
+        rt_counts: None,
         srvs: Vec::new(),
         uavs: Vec::new(),
         samplers: Vec::new(),
@@ -198,13 +209,14 @@ fn flags(stages: &[(Stage, &Bindings)], inputs: bool) -> D3D12_ROOT_SIGNATURE_FL
 }
 
 fn static_samplers(b: &Bindings, seen: D3D12_SHADER_VISIBILITY) -> impl Iterator<Item = D3D12_STATIC_SAMPLER_DESC> + '_ {
+    let wide = samplers::programs_finer();
     b.static_samplers.iter().zip(0..).map(move |(s, register)| D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(s.filter as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
         AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
         MipLODBias: s.lod_bias,
-        MaxAnisotropy: s.max_anisotropy,
+        MaxAnisotropy: sampler_places::texels(s, wide),
         ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
         BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
         MinLOD: s.min_lod,

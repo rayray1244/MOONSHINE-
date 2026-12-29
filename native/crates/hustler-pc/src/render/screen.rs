@@ -35,8 +35,21 @@ use crate::panels::Pane;
 use crate::system::{self, window};
 use crate::title::get;
 
-/// Buffers of the window: one is on the screen, one waits for it, one is drawn into.
-const BUFFERS: u32 = 3;
+/// Buffers of the window: one is on the screen, one waits for it, one is drawn into (default 3;
+/// configurable 2..=4 via `LARP_SWAP_BUFFERS` or `LARP_SWAPCHAIN_BUFFERS`, adapted from VK v0.9.0 / Tequila, GPL-3.0-or-later).
+const DEFAULT_BUFFERS: u32 = 3;
+
+fn buffers_from(said: Option<&str>) -> u32 {
+    said.and_then(|v| v.trim().parse::<i64>().ok()).map_or(DEFAULT_BUFFERS, |n| n.clamp(2, 4) as u32)
+}
+
+fn buffers() -> u32 {
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let said = ["LARP_SWAP_BUFFERS", "LARP_SWAPCHAIN_BUFFERS"].into_iter().find_map(|name| std::env::var(name).ok());
+        buffers_from(said.as_deref())
+    })
+}
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_corner.dxil"));
@@ -283,7 +296,7 @@ impl State {
             _ => 0,
         };
         // Shut down the previous generator before even the first of a manual pair.
-        let mut sample = dlss == 0 && framegen::present(number, 0, None, None, None, size, BUFFERS);
+        let mut sample = dlss == 0 && framegen::present(number, 0, None, None, None, size, buffers());
         let fsr = generator == Some(Generator::Fsr) && streamline::generating() == 0;
         let wants_bare = fsr || (chain.intel.is_some() && generator.is_some()) || (dlss != 0 && over.is_some());
         let bare = if wants_bare && inputs.is_some() {
@@ -415,7 +428,7 @@ impl State {
             break n;
         };
         if dlss != 0 {
-            sample = framegen::present(number, dlss, inputs, bare.map(|(t, _)| t), warped.field, size, BUFFERS);
+            sample = framegen::present(number, dlss, inputs, bare.map(|(t, _)| t), warped.field, size, buffers());
         }
         if let Some(intel) = &mut chain.intel && let Err(why) = intel.before_present() {
             intel.warn(why);
@@ -785,6 +798,7 @@ struct Chain {
 
 impl Chain {
     fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, asked_intel: bool) -> Result<Chain, String> {
+        let count = buffers();
         let hwnd = HWND(window as *mut _);
         // SAFETY: plain creations for a window of this process.
         let mut chain = unsafe {
@@ -798,7 +812,7 @@ impl Chain {
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: count,
                 // The fullscreen client area already fits the picture's aspect ratio.
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
@@ -832,7 +846,7 @@ impl Chain {
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
                 tracing::warn!("PC renderer: DXGI still handles Alt+Enter: {e}");
             }
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: count, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             Chain { swap, intel, asked_intel, window, size, format, tears, views, targets: Vec::new(), white: 0.0, colour: hdr::Colour::default() }
         };
@@ -854,7 +868,7 @@ impl Chain {
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
-            for i in 0..BUFFERS {
+            for i in 0..buffers() {
                 let buffer: ID3D12Resource = self.swap.GetBuffer(i).map_err(err("a window's buffer"))?;
                 let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * i as usize };
                 let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: self.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
@@ -873,7 +887,7 @@ impl Chain {
         // (It has no size before it has all its buffers: if one cannot be had, the next present asks again.)
         self.size = [0; 2];
         // SAFETY: nobody has a buffer any more.
-        unsafe { self.swap.ResizeBuffers(BUFFERS, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
+        unsafe { self.swap.ResizeBuffers(buffers(), size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
         self.colour = hdr::Colour::default();
         self.format = format;
         self.take(device)?;

@@ -23,11 +23,9 @@
 //!   moved and act as hard collection fences.
 
 use super::{
-    Attr, Bin, Effect, FxHashMap, FxHasher, Inst, Module, Op, Term, TypeDef, V, for_each_operand,
-    successors,
+    Attr, Bin, Effect, FxHashMap, Inst, Module, Op, Term, TypeDef, V, for_each_operand, successors,
 };
-
-type FxHashSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<FxHasher>>;
+use crate::fast_hash::FxHashSet;
 
 /// Weighted cost thresholds for hoisting a private dependency cone into a branch.
 const UNIFORM_MIN_COST: u32 = 16;

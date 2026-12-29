@@ -1,0 +1,5 @@
+# Native root SRVs for 2f03a2df10503cef (shift <ud_dword>, then <t_reg> <table_slot> <entry> <max_bytes>)
+# t128 uses shift bits [1:0], t129 uses shift bits [3:2]; raw table SRV t0 space2 uses bits [31:30] of ud[1].z.
+shift 6
+128 0 24 312
+129 1 0 60

@@ -5,7 +5,7 @@
 //! and is closed, waits for a word and writes one; a queue is given lists, signals a fence and shows a picture; a fence says where its word
 //! is. Those are here. A call of any other is said once in the log, with its place in the table and who made it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
 
 use super::engine;
@@ -118,6 +118,20 @@ pub(super) extern "system" fn kept(this: &Head) -> u32 {
     this.references.fetch_add(1, Relaxed) + 1
 }
 
+/// Monotonic counter incremented whenever an engine API object is freed, allowing per-recorder
+/// L1 program caches to detect recycled addresses without taking a shared lock.
+static FREED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn freed() -> u64 {
+    FREED.load(Acquire)
+}
+
+#[cfg(test)]
+pub(super) fn bump_freed() {
+    FREED.fetch_add(1, Release);
+}
+
 /// (`T` is what begins with this head: the last one to let go of it frees it.)
 extern "system" fn let_go<T>(this: *const Head) -> u32 {
     // SAFETY: one of ours, made by [`given`] as a `T`.
@@ -125,6 +139,7 @@ extern "system" fn let_go<T>(this: *const Head) -> u32 {
         let left = (*this).references.fetch_sub(1, AcqRel) - 1;
         if left == 0 {
             drop(Box::from_raw(this.cast_mut().cast::<T>()));
+            FREED.fetch_add(1, Release);
         }
         left
     }

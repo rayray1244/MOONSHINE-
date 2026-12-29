@@ -31,6 +31,12 @@ pub(crate) fn scoped_barriers() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_PC_SCOPED_BARRIERS").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// `LARP_PC_SLIM_LIST_BARRIERS=0` forces an unconditional global `Scope::SHADING` barrier at every list `leave()`.
+pub(crate) fn slim_list_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_SLIM_LIST_BARRIERS").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// What kinds of GPU writes must be made visible before subsequent work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Scope(u8);
@@ -469,6 +475,10 @@ pub(crate) struct Tracker {
     memory: Scope,
     /// Programs ran in the list behind the last barrier of memory.
     ran: bool,
+    /// Conservative flag: true if any command in this list may have written a UAV or RTAS/copy memory
+    /// that requires a global `Scope::SHADING` flush at `leave()`. Pure RTV/DSV/SRV graphics lists
+    /// keep this false so `leave()` emits only their exact texture layout transitions.
+    may_write_uav: bool,
     /// Borrowed resource pointers only live through the current batch.
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
@@ -521,6 +531,9 @@ impl Tracker {
     /// being recorded, and it is no target the part becomes, which binding it sees to).
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
         let to = if written && tex.written() { Layout::Written } else { Layout::Home };
+        if to == Layout::Written {
+            self.may_write_uav = true;
+        }
         if to == Layout::Home && !self.states.contains_key(&tex.id) {
             return;
         }
@@ -537,11 +550,13 @@ impl Tracker {
 
     /// What was written before (shading or copy) is seen by what comes.
     pub(crate) fn memory(&mut self) {
+        self.may_write_uav = true;
         self.memory.merge(Scope::SHADING_AND_COPY);
     }
 
     /// Shader UAV / ClearUAV writes before are seen by subsequent shaders, indirect draws, and copies.
     pub(crate) fn memory_shading(&mut self) {
+        self.may_write_uav = true;
         self.memory.merge(Scope::SHADING);
     }
 
@@ -552,12 +567,20 @@ impl Tracker {
 
     /// Shading, copy, and raytracing writes before are seen by subsequent RTAS builds/copies or shaders.
     pub(crate) fn memory_rtas(&mut self) {
+        self.may_write_uav = true;
         self.memory.merge(Scope::RTAS);
     }
 
     /// A dispatch is recorded.
     pub(crate) fn dispatched(&mut self) {
         self.ran = true;
+        self.may_write_uav = true;
+    }
+
+    /// A graphics draw ran with a pipeline that can write UAVs or heap-indexed views.
+    #[inline]
+    pub(crate) fn drew_uav(&mut self) {
+        self.may_write_uav = true;
     }
 
     /// Dispatches of this list wrote something the next draw does not wait for, as far as anybody said.
@@ -635,13 +658,16 @@ impl Tracker {
 
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
-        (self.memory, self.ran) = (Scope::SHADING_AND_COPY, false);
+        (self.memory, self.ran, self.may_write_uav) = (Scope::SHADING_AND_COPY, false, false);
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             if state.want.iter().any(|w| *w != Layout::Home) {
+                if state.want.contains(&Layout::Written) {
+                    self.may_write_uav = true;
+                }
                 self.counts.entered += 1;
                 let whole = Range::whole(&state.tex);
                 Self::turn(&mut pending, &mut self.memory, state, whole, |want, i| want[i]);
@@ -655,7 +681,14 @@ impl Tracker {
         self.bound.clear();
         self.settled = false;
         // Preserve any pending COPY/RTAS scope from the last command while ensuring shader UAV writes flush cleanly.
-        self.memory.merge(Scope::SHADING);
+        // Skip the unconditional global Scope::SHADING merge on pure RTV/DSV/SRV graphics lists that never bound UAVs.
+        let needs_shading = !slim_list_barriers()
+            || self.may_write_uav
+            || self.ran
+            || self.states.values().any(|s| s.now.contains(&Layout::Written));
+        if needs_shading {
+            self.memory.merge(Scope::SHADING);
+        }
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
@@ -664,12 +697,19 @@ impl Tracker {
         written
     }
 
-    /// Nothing recorded in the list is worth running: it is as if it had not begun (nothing was sent, everything is at home).
-    pub(crate) fn forget(&mut self) {
+    /// Clears queued barrier records for the current emit without resetting list-lifetime UAV tracking.
+    fn clear_pending(&mut self) {
         clear_scratch(&mut self.pending.changes);
         clear_scratch(&mut self.pending.before);
         self.pending.batch = 0;
         self.memory = Scope::NONE;
+    }
+
+    /// Nothing recorded in the list is worth running: it is as if it had not begun (nothing was sent, everything is at home).
+    pub(crate) fn forget(&mut self) {
+        self.clear_pending();
+        self.ran = false;
+        self.may_write_uav = false;
     }
 
     /// The textures that left home in this segment.
@@ -693,6 +733,7 @@ impl Tracker {
     #[inline]
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) -> bool {
         let flushed_memory = !self.memory.is_empty();
+        let flushed_shading = self.memory.has(Scope::SHADING) || self.memory.has(Scope::ALL);
         if flushed_memory {
             self.ran = false;
         }
@@ -700,7 +741,10 @@ impl Tracker {
             if flushed_memory {
                 let compute = is_compute_list(list);
                 self.counts.emitted += u64::from(put(list, self.memory, &[], compute));
-                self.forget();
+                self.clear_pending();
+                if flushed_shading {
+                    self.may_write_uav = false;
+                }
             }
             return flushed_memory;
         }
@@ -714,6 +758,7 @@ impl Tracker {
         starts.push(self.pending.batch);
         let (before, after) = (&mut self.before, &mut self.after);
         let mut emitted_memory = false;
+        let mut flushed_shading = false;
         for (n, &from) in starts.iter().enumerate() {
             let of = &changes[from..starts.get(n + 1).copied().unwrap_or(changes.len())];
             // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
@@ -745,6 +790,7 @@ impl Tracker {
                 mem.merge(Scope::SHADING_AND_COPY);
             }
             emitted_memory |= !mem.is_empty();
+            flushed_shading |= mem.has(Scope::SHADING) || mem.has(Scope::ALL);
             self.counts.emitted += u64::from(put(list, mem, before, compute));
             before.clear();
             if hands != 0 {
@@ -758,7 +804,10 @@ impl Tracker {
         self.counts.textures += changes.len() as u64;
         clear_scratch(before);
         clear_scratch(after);
-        self.forget();
+        self.clear_pending();
+        if flushed_shading {
+            self.may_write_uav = false;
+        }
         emitted_memory
     }
 }
@@ -1308,6 +1357,13 @@ mod tests {
             assert!(t.emit(l));
             t.memory_rtas();
             assert!(t.emit(l));
+            // With all prior writes flushed and no subsequent UAV draw, slim leave() skips the redundant SHADING barrier.
+            t.leave();
+            assert_eq!(t.emit(l), !slim_list_barriers());
+            // A UAV draw (even followed by a copy-only barrier) must still emit a SHADING flush at leave().
+            t.drew_uav();
+            t.memory_copy();
+            assert!(t.emit(l));
             t.leave();
             assert!(t.emit(l));
         });
@@ -1327,6 +1383,7 @@ mod tests {
             assert!(t.emit(&l));
             t.memory_rtas();
             assert!(t.emit(&l));
+            t.dispatched();
             t.leave();
             assert!(t.emit(&l));
             l.Close().expect("closed");

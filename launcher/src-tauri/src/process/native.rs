@@ -99,6 +99,13 @@ fn command_for(exe: &Path, normal: &Command, config: &Config, root: &Path, kind:
         };
     }
     let launch = &config.launch;
+    // Normal's "Async Compute (5 threads)" toggle and Auto-Optimize set `subrender_workers = 5`
+    // alongside `async_compute = true` solely for the console-translation runtime. Native runs
+    // selective async compute (`Beside`) on 6-8 recording threads, so avoid pinning it to 5
+    // unless the user explicitly opted into a custom worker count (6-8, or 5 with async off).
+    if launch.subrender_workers == 0 || (launch.subrender_workers == 5 && launch.async_compute) {
+        child.env_remove("LARP_SUBRENDER_WORKERS");
+    }
     // The normal runtime takes these settings as arguments.
     child.env("LARP_CONSOLE", &launch.console);
     if let Some(mb) = launch.stream_budget {
@@ -322,5 +329,36 @@ mod tests {
         assert!(!chosen(&config, Kind::Play));
         config.launch.renderer = "vulkan".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn native_lets_default_workers_scale_instead_of_forcing_normal_async5() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("app");
+        let exe = root.join(FOLDER).join(EXE);
+        for (workers, async_compute, expected) in [
+            (0u8, true, None),
+            (0, false, None),
+            // Normal's Async Compute (5 threads) preset must NOT pin Native to 5 workers.
+            (5, true, None),
+            // Explicit non-async-5 choices and explicit 6..=8 worker overrides are respected.
+            (5, false, Some("5")),
+            (6, true, Some("6")),
+            (7, true, Some("7")),
+            (8, true, Some("8")),
+        ] {
+            let mut config = config(temp.path());
+            config.launch.subrender_workers = workers;
+            config.launch.async_compute = async_compute;
+            let normal = prepare_command(&config, &root, Kind::Play).unwrap();
+            let child = command_for(&exe, &normal, &config, &root, Kind::Play, true);
+            let envs: std::collections::HashMap<_, _> = child.get_envs().collect();
+            assert_eq!(
+                envs.get(OsStr::new("LARP_SUBRENDER_WORKERS")).copied().flatten(),
+                expected.map(OsStr::new),
+                "workers={workers} async_compute={async_compute}"
+            );
+        }
     }
 }

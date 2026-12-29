@@ -48,11 +48,12 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Memory::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::core::{HSTRING, Interface};
 
 use super::cached::Cached;
@@ -76,16 +77,65 @@ const PER: u64 = STEP / GRANULE;
 /// takes 0.3 ms to make and 0.3 more for each MiB.) And no smaller: with 256 KiB a tenth of them had nothing in it instead of a sixth, but the card
 /// got its lists up to 60 ms late, for Windows looks after each heap at each of them, and the city lost 5 % of its frames.
 const HEAP: u64 = 1 << 20;
-/// Frames such a heap stays with nothing in it.
+/// Granules in one dealt heap.
+const TILES_PER_HEAP: usize = (HEAP / GRANULE) as usize;
+/// Frames such a heap stays with nothing in it when VRAM is ample ...
 const KEPT: u64 = 300;
-/// With fewer free granules than this, heaps are made ahead of need ...
-const LOW: usize = (32 << 20) / GRANULE as usize;
-/// ... and so many heaps with nothing in them stay for good (No less than [`LOW`], or what goes back is made ahead again at once.)
-const SPARE: usize = (48 << 20) / HEAP as usize;
+/// ... and under VRAM pressure (`card::short()`), reclaiming empty heaps promptly without 0-frame thrashing.
+const KEPT_SHORT: u64 = 45;
+/// With fewer free granules than this, heaps are made ahead of need (64 MiB ample, 32 MiB under `card::short()`) ...
+const LOW: usize = (64 << 20) / GRANULE as usize;
+const LOW_SHORT: usize = (32 << 20) / GRANULE as usize;
+/// ... and so many heaps with nothing in them stay warm and act as the refill burst ceiling
+/// (96 MiB ample, 32 MiB under `card::short()`). Always >= [`low`], so what goes back is never re-allocated at once.
+const SPARE: usize = (96 << 20) / HEAP as usize;
+const SPARE_SHORT: usize = (32 << 20) / HEAP as usize;
+/// Wall-clock ceiling for keeping an idle heap when frame cadence is slow.
+const HEAP_MAX_AGE: Duration = Duration::from_secs(5);
 
-/// [`SPARE`], and no more than [`LOW`] while the card is short of memory.
+fn kept_for(short: bool) -> u64 {
+    if short { KEPT_SHORT } else { KEPT }
+}
+
+fn low_for(short: bool) -> usize {
+    if short { LOW_SHORT } else { LOW }
+}
+
+fn low() -> usize {
+    low_for(card::short())
+}
+
+fn spare_for(short: bool) -> usize {
+    if short { SPARE_SHORT } else { SPARE }
+}
+
+/// [`SPARE`], scaled down to [`SPARE_SHORT`] while the card is short of memory.
 fn spare() -> usize {
-    if card::short() { LOW * GRANULE as usize / HEAP as usize } else { SPARE }
+    spare_for(card::short())
+}
+
+fn target_free_for(short: bool) -> usize {
+    spare_for(short) * TILES_PER_HEAP
+}
+
+fn target_free() -> usize {
+    target_free_for(card::short())
+}
+
+/// Hysteresis refill trigger: once `free` drops below `low`, keep refilling up to `target_free` (`spare` heaps)
+/// so streaming bursts stay ahead of the recording thread without waking per single heap.
+fn needs_refill(free: usize, refilling: bool, short: bool) -> bool {
+    let target = target_free_for(short);
+    if free < low_for(short) {
+        free < target
+    } else {
+        refilling && free < target
+    }
+}
+
+/// Whether an empty heap idle since frame `since` and wall-clock `elapsed` should return to the card.
+fn heap_expired(since: u64, now: u64, elapsed: Duration, short: bool) -> bool {
+    since.saturating_add(kept_for(short)) <= now || elapsed >= HEAP_MAX_AGE
 }
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
@@ -335,6 +385,8 @@ struct Backing {
     leaving: VecDeque<(u64, u64)>,
     /// In which frame each of those was left the last time.
     left: HashMap<u64, u64>,
+    /// Background refill burst is active until `free` reaches [`target_free`].
+    refilling: bool,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -650,6 +702,7 @@ impl Space {
                 meant: HashMap::new(),
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
+                refilling: false,
             }),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
@@ -1335,7 +1388,11 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let refill = needs_refill(b.free.len(), b.refilling, card::short());
+            if refill {
+                b.refilling = true;
+            }
+            let to_do = refill || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1350,6 +1407,9 @@ impl Space {
     /// Makes heaps ahead of need and gives those nothing leads to any more back to the card, until the process ends: a heap takes a millisecond
     /// or two either way, which nobody who loads or draws should wait. (Where nobody is in here it happens where it comes up.)
     pub(crate) fn work(&self) {
+        // Keep the pre-allocator above normal priority so saturated recording threads cannot starve heap refills.
+        // SAFETY: setting priority on the current thread is always valid; failure is benign.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
         self.worker.store(true, Release);
         loop {
             if let Err(why) = self.round(true) {
@@ -1365,7 +1425,10 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let short = card::short();
+                let gone = self.past(&mut b);
+                let more = needs_refill(b.free.len(), b.refilling, short);
+                b.refilling = more;
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1379,7 +1442,11 @@ impl Space {
         if more {
             let heap = self.pieces()?;
             self.counts.ahead.fetch_add(1, Relaxed);
-            Self::deal(&mut self.lock(), heap);
+            let mut b = self.lock();
+            Self::deal(&mut b, heap);
+            if b.free.len() >= target_free() {
+                b.refilling = false;
+            }
         }
         Ok(true)
     }
@@ -1409,14 +1476,15 @@ impl Space {
         b.free.extend((0..(HEAP / GRANULE) as u32).map(|t| (n, t)));
     }
 
-    /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
+    /// Heaps nothing was in for [`KEPT`] frames ([`KEPT_SHORT`] under `card::short()`), or for too long by the clock, go back to the card, but for [`spare`].
     fn heaps_go(&self, b: &mut Backing, now: u64) {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
+        let short = card::short();
         // Under the backing lock only the heaps retired below can change this count.
         let mut remaining = None;
         while let Some(&(since, n, at)) = b.empty.front()
-            && (since + KEPT <= now || card::is_done_with(at))
+            && heap_expired(since, now, at.elapsed(), short)
         {
             b.empty.pop_front();
             let tiles = &mut b.heaps[n as usize];
@@ -1472,6 +1540,8 @@ impl Space {
         let began = std::time::Instant::now();
         let (mut fresh, mut over_seam): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
         let mut runs = Runs::default();
+        let mut woken = false;
+        let low_mark = low();
         for (g, over) in Self::touched(address, len) {
             // (Shown in place: that is its memory.)
             if !instead && self.shown_at(g) != 0 {
@@ -1490,6 +1560,11 @@ impl Space {
                     let tile = b.free.pop_first().ok_or("no tile")?;
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
+                    if !woken && b.free.len() < low_mark && self.worker.load(Acquire) {
+                        b.refilling = true;
+                        self.called.notify_one();
+                        woken = true;
+                    }
                 }
                 runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
                 if let Some(second) = &b.second {
@@ -1509,7 +1584,8 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if !woken && needs_refill(b.free.len(), b.refilling, card::short()) && self.worker.load(Acquire) {
+            b.refilling = true;
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -1603,7 +1679,7 @@ impl Space {
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
         for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: 0, tiles: count as u32 });
+            runs.extend(split_window_runs(address, tile, count, heap));
             for t in 0..count {
                 b.places.insert(from + tile + t, (heap, t as u32));
                 runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
@@ -2023,6 +2099,25 @@ impl Space {
             + "; "
             + &self.mapper.line()
     }
+}
+
+/// Splits a contiguous tile range at 2 GiB [`STEP`] window boundaries so frame-data arenas
+/// that straddle a window boundary map both sides cleanly (adapted from Tequila #224, dotab,
+/// GPL-3.0-or-later).
+fn split_window_runs(address: u64, tile: u64, mut count: u64, heap: u32) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut cur = address + tile * GRANULE;
+    let mut from = 0u64;
+    while count != 0 {
+        let to = cur % STEP / GRANULE;
+        let room = PER - to;
+        let take = count.min(room);
+        runs.push(Run { window: cur / STEP, earlier: 0, to: to as u32, heap, from: from as u32, tiles: take as u32 });
+        cur += take * GRANULE;
+        from += take;
+        count -= take;
+    }
+    runs
 }
 
 #[cfg(test)]
@@ -2463,29 +2558,96 @@ mod tests {
         let work = || while space.round(false).expect("a round") {};
         work();
         let low = (LOW as u64 * GRANULE).div_ceil(HEAP);
-        assert_eq!(now(), [low, 0, 0]);
-        // Whoever takes no more than is there makes nothing; what was taken is made up for. Who takes more makes the rest themselves.
+        let target = SPARE as u64;
+        assert_eq!(now(), [target, 0, 0]);
+        // Hysteresis: dipping down to `low` stays above the low watermark so the worker does not churn yet.
         let a = 3u64 << 30;
-        space.hold(a, low * HEAP).expect("held");
-        assert_eq!(now(), [low, 0, 0]);
+        let cushion = target - low;
+        space.hold(a, cushion * HEAP).expect("held");
         work();
-        assert_eq!(now(), [2 * low, 0, 0]);
-        space.hold(a + (1 << 30), (low + 1) * HEAP).expect("held");
-        assert_eq!(now(), [2 * low, 1, 0]);
+        assert_eq!(now(), [target, 0, 0]);
+        // Consuming the remaining pre-allocated heaps still avoids `at_once`, and the worker bursts back up to `target`.
+        space.hold(a + cushion * HEAP, low * HEAP).expect("held");
+        assert_eq!(now(), [target, 0, 0]);
+        work();
+        assert_eq!(now(), [2 * target, 0, 0]);
+        // Who takes more than the spare burst makes the rest themselves.
+        space.hold(a + (1 << 30), (target + 1) * HEAP).expect("held");
+        assert_eq!(now(), [2 * target, 1, 0]);
         // Everything goes, in time; the frames only say so, and the thread does it.
-        space.let_go(a, low * HEAP);
-        space.let_go(a + (1 << 30), (low + 1) * HEAP);
+        space.let_go(a, target * HEAP);
+        space.let_go(a + (1 << 30), (target + 1) * HEAP);
         (0..FRAMES + KEPT).for_each(|_| space.frame());
         gpu.run(|_| {});
         std::thread::sleep(std::time::Duration::from_millis(50));
         space.frame();
-        assert_eq!(now(), [2 * low, 1, 0]);
+        assert_eq!(now(), [2 * target, 1, 0]);
         work();
-        assert_eq!(now(), [2 * low, 1, 2 * low + 1 - SPARE as u64]);
+        assert_eq!(now(), [2 * target, 1, 2 * target + 1 - SPARE as u64]);
         assert_eq!(c.heaps.load(Relaxed), SPARE as u64 * HEAP);
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn watermarks_and_expiry_scale_with_vram_pressure() {
+        // Ample VRAM: 64 MiB low watermark, 96 MiB refill ceiling / spare, 300-frame empty retention.
+        assert_eq!(low_for(false), (64 << 20) / GRANULE as usize);
+        assert_eq!(spare_for(false), 96);
+        assert_eq!(target_free_for(false), 96 * TILES_PER_HEAP);
+        assert_eq!(kept_for(false), 300);
+        // Hysteresis: idle above low, bursts all the way to target once below low.
+        assert!(!needs_refill(target_free_for(false), false, false));
+        assert!(!needs_refill(low_for(false), false, false));
+        assert!(needs_refill(low_for(false) - 1, false, false));
+        assert!(needs_refill(low_for(false), true, false));
+        assert!(needs_refill(target_free_for(false) - 1, true, false));
+        assert!(!needs_refill(target_free_for(false), true, false));
+
+        // Short VRAM (12 GB pressure): 32 MiB low & spare, 45-frame empty retention.
+        assert_eq!(low_for(true), (32 << 20) / GRANULE as usize);
+        assert_eq!(spare_for(true), 32);
+        assert_eq!(target_free_for(true), 32 * TILES_PER_HEAP);
+        assert_eq!(kept_for(true), 45);
+        assert!(needs_refill(low_for(true) - 1, false, true));
+        assert!(!needs_refill(target_free_for(true), true, true));
+
+        // Frame & wall-clock expiry boundaries.
+        assert!(!heap_expired(10, 10 + KEPT - 1, Duration::from_secs(1), false));
+        assert!(heap_expired(10, 10 + KEPT, Duration::from_secs(1), false));
+        assert!(!heap_expired(10, 10 + KEPT_SHORT - 1, Duration::from_secs(1), true));
+        assert!(heap_expired(10, 10 + KEPT_SHORT, Duration::from_secs(1), true));
+        assert!(heap_expired(10, 10, HEAP_MAX_AGE, false));
+        assert!(heap_expired(10, 10, HEAP_MAX_AGE, true));
+    }
+
+    #[test]
+    fn short_vram_retires_empty_heaps_after_45_frames_without_thrashing() {
+        struct ShortGuard;
+        impl Drop for ShortGuard {
+            fn drop(&mut self) {
+                card::PRETEND_SHORT.set(false);
+            }
+        }
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        card::PRETEND_SHORT.set(true);
+        let _guard = ShortGuard;
+        let space = Space::new(&gpu.device).expect("the space");
+        let mut b = space.lock();
+        for n in 0..SPARE_SHORT as u32 + 3 {
+            Space::deal(&mut b, space.heap(HEAP).expect("a heap"));
+            let entry = b.heaps[n as usize].emptied(100, n);
+            b.empty.push_back(entry);
+        }
+        // 44 frames later: still retained (no 0-frame CreateHeap/DestroyHeap thrashing).
+        space.heaps_go(&mut b, 100 + KEPT_SHORT - 1);
+        assert_eq!(b.gone.len(), 0);
+        // At 45 frames: excess 3 heaps retire, leaving exactly SPARE_SHORT (32).
+        space.heaps_go(&mut b, 100 + KEPT_SHORT);
+        assert_eq!(b.gone.len(), 3);
+        assert_eq!(b.empty.len(), SPARE_SHORT);
     }
 
     #[test]
@@ -3096,5 +3258,21 @@ mod tests {
         assert_eq!(s.forget(last), u64::from(n));
         assert!(s.of.is_empty() && s.at.is_empty());
         assert_eq!(s.permanent(u64::from(n)), Some(0));
+    }
+
+    #[test]
+    fn split_window_runs_splits_at_step_boundary() {
+        let base = 0x20f0_0000_00u64;
+        let boundary = (base / STEP + 1) * STEP;
+        let start = boundary - 2 * GRANULE;
+
+        let single = split_window_runs(start, 0, 2, 7);
+        assert_eq!(single.len(), 1);
+        assert_eq!((single[0].window, single[0].to, single[0].from, single[0].tiles, single[0].heap), (start / STEP, (PER - 2) as u32, 0, 2, 7));
+
+        let split = split_window_runs(start, 0, 5, 9);
+        assert_eq!(split.len(), 2);
+        assert_eq!((split[0].window, split[0].to, split[0].from, split[0].tiles, split[0].heap), (start / STEP, (PER - 2) as u32, 0, 2, 9));
+        assert_eq!((split[1].window, split[1].to, split[1].from, split[1].tiles, split[1].heap), (boundary / STEP, 0, 2, 3, 9));
     }
 }

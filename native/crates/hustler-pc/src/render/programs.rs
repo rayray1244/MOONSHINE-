@@ -11,20 +11,111 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
 use super::ahead::{Drawn, Wanted};
-use super::{collect, created};
+use super::{collect, created, objects};
 use super::desc::Pipeline;
 use super::fast::Map;
 use super::pipelines::{LONG, Made, Pipelines};
 use super::slow::{self, On};
 use crate::system::window;
 
+/// Number of cache-line-aligned shards for `by_object` and per-recorder L1 `Recent` sets
+/// (8 shards × 8 MRU ways = 64 hot programs per recording thread; adapted from Tequila #80,
+/// recompdev, GPL-3.0-or-later).
+const SHARD_BITS: u32 = 3;
+const SHARDS: usize = 1 << SHARD_BITS;
+
+#[inline]
+fn object_shard(object: usize) -> usize {
+    (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - SHARD_BITS)) & (SHARDS - 1)
+}
+
+#[derive(Default)]
+#[repr(align(64))]
+struct Shard(RwLock<Map<usize, Known>>);
+
+struct Seen {
+    object: usize,
+    freed: u64,
+    program: Arc<Program>,
+}
+
+/// Per-recorder 64-entry (8×8 MRU) L1 program cache. Hits return `&Program` directly with zero
+/// shared lock acquisitions and zero cross-core `Arc` refcount traffic while [`objects::freed`]
+/// has not advanced (`LARP_PC_PSO_L1_CACHE=0` reverts to single-entry lookup).
+pub(super) struct Recent {
+    sets: Box<[[Option<Seen>; 8]]>,
+    enabled: bool,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let enabled = *ON.get_or_init(|| !std::env::var("LARP_PC_PSO_L1_CACHE").is_ok_and(|v| v.trim() == "0"));
+        Self::new(enabled)
+    }
+}
+
+impl Recent {
+    fn new(enabled: bool) -> Self {
+        let sets: Box<[[Option<Seen>; 8]]> = std::iter::repeat_with(|| std::array::from_fn(|_| None)).take(if enabled { SHARDS } else { 1 }).collect();
+        Self { sets, enabled }
+    }
+
+    /// Resolves `object` into the L1 cache and returns its `(bucket, index)` slot (always index 0 on hit).
+    #[inline]
+    pub(super) fn lookup(&mut self, programs: &Programs, object: usize) -> Option<(u8, u8)> {
+        self.lookup_at(programs, object, objects::freed())
+    }
+
+    #[inline]
+    fn lookup_at(&mut self, programs: &Programs, object: usize, freed: u64) -> Option<(u8, u8)> {
+        let bucket = if self.enabled { object_shard(object) } else { 0 };
+        let set = &mut self.sets[bucket];
+        let index = set.iter().position(|entry| entry.as_ref().is_some_and(|s| s.object == object));
+        let i = index.unwrap_or(set.len() - 1);
+        let stale = index.is_none_or(|idx| set[idx].as_ref().is_none_or(|s| s.freed != freed));
+        if stale {
+            let program = programs.of(object)?;
+            match index.and_then(|idx| set[idx].as_mut()) {
+                Some(s) if Arc::ptr_eq(&s.program, &program) => s.freed = freed,
+                _ => set[i] = Some(Seen { object, freed, program }),
+            }
+        }
+        if i != 0 {
+            set[..=i].rotate_right(1);
+        }
+        Some((bucket as u8, 0))
+    }
+
+    #[inline]
+    pub(super) fn at(&self, bucket: u8, index: u8) -> Option<&Program> {
+        self.sets.get(bucket as usize)?.get(index as usize)?.as_ref().map(|s| &*s.program)
+    }
+}
+
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
 /// Startup frames during which draws keep their full synchronous wait so one-time LUT/atlas init passes never drop.
 const STARTUP_FRAMES: u64 = 16;
-/// Default total synchronous pipeline wait budget per active gameplay frame once startup completes.
-pub(super) const FRAME_WAIT: Duration = Duration::from_millis(250);
+/// Default total synchronous graphics pipeline wait budget per active gameplay frame once startup completes.
+/// Lowered from 250 ms to 20 ms to eliminate 100–460 ms district PSO stalls (compute/RTAS keeps full wait).
+pub(super) const FRAME_WAIT: Duration = Duration::from_millis(20);
+
+fn ahead_limit_with(most: usize, memory: u64) -> usize {
+    if (memory >> 30) >= 22 { most * 7 / 8 } else { most * 3 / 4 }
+}
+
+fn total_system_memory() -> u64 {
+    // SAFETY: plain Win32 query on an initialized struct.
+    unsafe {
+        let mut all = std::mem::zeroed::<MEMORYSTATUSEX>();
+        all.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullTotalPhys }
+    }
+}
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
@@ -93,7 +184,7 @@ pub(crate) struct Programs {
     describe: Describe,
     /// Stable across moves and distinct even when another renderer reuses this address.
     owner: Arc<()>,
-    by_object: RwLock<Map<usize, Known>>,
+    by_object: Box<[Shard]>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
     /// Total synchronous wait budget shared across all PSO misses in one active gameplay frame.
@@ -150,7 +241,7 @@ impl Programs {
             pipelines,
             describe,
             owner: Arc::new(()),
-            by_object: RwLock::default(),
+            by_object: std::iter::repeat_with(Shard::default).take(SHARDS).collect(),
             wait,
             frame_budget: Some(FRAME_WAIT),
             frame: AtomicU64::new(0),
@@ -180,7 +271,8 @@ impl Programs {
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        let limit = ahead_limit_with(self.pipelines.most(), total_system_memory());
+        before.iter().take(limit).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
     }
 
     /// The engine created an object with these words during play: its pipeline is made at once, before a draw waits for it.
@@ -227,7 +319,8 @@ impl Programs {
     }
 
     fn resolve(&self, object: usize, words: Arc<[u8]>) -> Option<Arc<Program>> {
-        if let Some((w, p)) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
+        let shard = &self.by_object[object_shard(object)].0;
+        if let Some((w, p)) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&object)
             && Arc::ptr_eq(w, &words)
         {
             return p.clone();
@@ -246,7 +339,7 @@ impl Programs {
                 None
             }
         };
-        publish(&mut self.by_object.write().unwrap_or_else(|e| e.into_inner()), object, words, program)
+        publish(&mut shard.write().unwrap_or_else(|e| e.into_inner()), object, words, program)
     }
 
     /// The pipeline to draw with now. `None`: not yet, or never (counted).
@@ -267,11 +360,12 @@ impl Programs {
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         let _ = self.pipelines.get(&p.of, quad);
         let began = Instant::now();
-        let there = self.comes(made);
+        let is_compute = p.of.compute.is_some();
+        let there = self.comes(made, is_compute);
         let waited = began.elapsed();
         let waited_us = waited.as_micros() as u64;
         self.counts.waited_us.fetch_add(waited_us, Relaxed);
-        if self.frame.load(Relaxed) >= STARTUP_FRAMES {
+        if !is_compute && self.frame.load(Relaxed) >= STARTUP_FRAMES {
             self.frame_waited_us.fetch_add(waited_us, Relaxed);
         }
         slow::spent(On::Programs, waited);
@@ -289,10 +383,15 @@ impl Programs {
         there.then_some(made)
     }
 
-    /// Maximum synchronous wait allowed for this draw right now.
-    fn wait_limit(&self) -> Duration {
+    /// Maximum synchronous wait allowed for this draw or dispatch right now.
+    /// Compute pipelines keep the full wait so GI/RT/lighting dispatches never drop; post-startup
+    /// graphics draws share the per-frame stall budget so entering new districts stays smooth.
+    fn wait_limit(&self, is_compute: bool) -> Duration {
         if collect::all_is_named() {
             return Duration::ZERO;
+        }
+        if is_compute {
+            return self.wait;
         }
         let Some(budget) = self.frame_budget.filter(|_| self.frame.load(Relaxed) >= STARTUP_FRAMES) else {
             return self.wait;
@@ -303,9 +402,9 @@ impl Programs {
 
     /// Whether it is there within the time a draw waits. The engine takes a frame of half a minute for the end of all things, and the first one of the world
     /// may well wait that long for its pipelines, one after the other: meanwhile it is told that somebody works.
-    fn comes(&self, made: &Made) -> bool {
+    fn comes(&self, made: &Made, is_compute: bool) -> bool {
         const SAYS_SO: Duration = Duration::from_secs(1);
-        let mut left = self.wait_limit();
+        let mut left = self.wait_limit(is_compute);
         while !left.is_zero() {
             window::goes_on();
             let (began, time) = (Instant::now(), left.min(SAYS_SO));
@@ -428,18 +527,63 @@ mod tests {
         let programs = Programs::new(pipelines, Box::new(|_, _| None), Duration::from_secs(5))
             .with_frame_budget(Some(Duration::from_millis(40)));
         // During startup frames, the full per-draw wait is preserved.
-        assert_eq!(programs.wait_limit(), Duration::from_secs(5));
+        assert_eq!(programs.wait_limit(false), Duration::from_secs(5));
+        assert_eq!(programs.wait_limit(true), Duration::from_secs(5));
         for _ in 0..STARTUP_FRAMES {
             programs.frame();
         }
-        // Once active gameplay begins, waits are capped by the shared per-frame budget.
-        assert_eq!(programs.wait_limit(), Duration::from_millis(40));
+        // Once active gameplay begins, graphics waits are capped by the shared per-frame budget while compute keeps full wait.
+        assert_eq!(programs.wait_limit(false), Duration::from_millis(40));
+        assert_eq!(programs.wait_limit(true), Duration::from_secs(5));
         programs.frame_waited_us.fetch_add(25_000, Relaxed);
-        assert_eq!(programs.wait_limit(), Duration::from_millis(15));
+        assert_eq!(programs.wait_limit(false), Duration::from_millis(15));
         programs.frame_waited_us.fetch_add(20_000, Relaxed);
-        assert_eq!(programs.wait_limit(), Duration::ZERO);
+        assert_eq!(programs.wait_limit(false), Duration::ZERO);
+        assert_eq!(programs.wait_limit(true), Duration::from_secs(5));
         // Advancing to the next frame replenishes the budget cleanly.
         programs.frame();
-        assert_eq!(programs.wait_limit(), Duration::from_millis(40));
+        assert_eq!(programs.wait_limit(false), Duration::from_millis(40));
+        assert_eq!(ahead_limit_with(16_384, 16 << 30), 12_288);
+        assert_eq!(ahead_limit_with(16_384, 32 << 30), 14_336);
+    }
+
+    #[test]
+    fn recent_l1_cache_hits_without_relookup_and_revalidates_on_object_free() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let pack = Arc::new(crate::render::pack::tests::pack("programs-recent", &[]));
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let asked = Arc::new(AtomicU64::new(0));
+        let asked_cb = asked.clone();
+        let words: Arc<[u8]> = [&[1, 5][..], &17u64.to_le_bytes(), &[1]].concat().into();
+        let words_cb = words.clone();
+        let programs = Programs::new(
+            pipelines,
+            Box::new(move |programs, obj| {
+                asked_cb.fetch_add(1, Relaxed);
+                programs.resolve(obj, words_cb.clone())
+            }),
+            Duration::from_secs(5),
+        );
+        let mut recent = Recent::new(true);
+        let (b0, i0) = recent.lookup_at(&programs, 0x1000, 1).unwrap();
+        let p0 = recent.at(b0, i0).unwrap() as *const Program;
+        assert_eq!(asked.load(Relaxed), 1);
+        // Same generation: hit directly in L1 without calling describe again.
+        for _ in 0..8 {
+            let (b, i) = recent.lookup_at(&programs, 0x1000, 1).unwrap();
+            assert_eq!(recent.at(b, i).unwrap() as *const Program, p0);
+        }
+        assert_eq!(asked.load(Relaxed), 1);
+        // Generation bump forces one revalidation check, keeping the same Program Arc.
+        let (b1, i1) = recent.lookup_at(&programs, 0x1000, 2).unwrap();
+        assert_eq!(recent.at(b1, i1).unwrap() as *const Program, p0);
+        assert_eq!(asked.load(Relaxed), 2);
+        // Live `objects::freed()` integration.
+        recent.lookup(&programs, 0x1000).unwrap();
+        let before = asked.load(Relaxed);
+        objects::bump_freed();
+        recent.lookup(&programs, 0x1000).unwrap();
+        assert_eq!(asked.load(Relaxed), before + 1);
     }
 }

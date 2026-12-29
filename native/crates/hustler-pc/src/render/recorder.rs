@@ -56,7 +56,7 @@ use super::layouts::{Bound, Range, Tracker};
 use super::listing;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
-use super::programs::{Program, Programs};
+use super::programs::{Program, Programs, Recent};
 use super::rays::Rays;
 use super::records::{self, Says, Words};
 use super::resources::{self, Name, What};
@@ -123,12 +123,13 @@ struct WordsKey {
     numbers: usize,
     halves: usize,
     packed: bool,
+    all_numbers: bool,
 }
 
 impl WordsKey {
-    fn new(packed: bool, numbers: &[(u8, u32)], halves: &[(u8, u32)]) -> Self {
+    fn new(packed: bool, all_numbers: bool, numbers: &[(u8, u32)], halves: &[(u8, u32)]) -> Self {
         let group = |entries: &[(u8, u32)]| if entries.is_empty() { 0 } else { entries.as_ptr() as usize };
-        Self { numbers: group(numbers), halves: group(halves), packed }
+        Self { numbers: group(numbers), halves: group(halves), packed, all_numbers }
     }
 }
 
@@ -846,9 +847,11 @@ pub(crate) struct Recorder {
     /// The targets bound in the list are the context's (views and depth's sampled byte).
     targets_of: Option<([usize; 9], u32)>,
     bound: Vec<Bound>,
-    /// The engine's pipeline record of the last draw, and the program of the API object in use.
+    /// The engine's pipeline record of the last draw, thread-local 64-entry L1 program cache,
+    /// and the active `(object, shard, slot)` entry in `recent`.
     object: usize,
-    program: Option<(usize, Arc<Program>)>,
+    recent: Recent,
+    program: Option<(usize, u8, u8)>,
     runs: Runs,
     word_scratch: Vec<u32>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
@@ -918,6 +921,7 @@ impl Recorder {
             targets_of: None,
             bound: Vec::new(),
             object: 0,
+            recent: Recent::default(),
             program: None,
             runs: Runs::default(),
             word_scratch: Vec::new(),
@@ -1055,6 +1059,7 @@ impl Recorder {
         if self.frame != frame {
             (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
             self.copies.clear();
+            self.trim_idle_bench(frame);
         }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went {
             self.copies.clear();
@@ -1341,7 +1346,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
-            if matches!(work, Work::Indirect { .. }) && self.program.as_ref().is_some_and(|(_, p)| p.draws_far_windows()) {
+            if matches!(work, Work::Indirect { .. }) && self.current_program().is_some_and(Program::draws_far_windows) {
                 r.counts.far_windows.fetch_add(1, Relaxed);
                 if self.tracker.unsaid() {
                     r.counts.far_windows_unsaid.fetch_add(1, Relaxed);
@@ -1387,6 +1392,9 @@ impl Recorder {
             if listing::watches() {
                 self.tell_of_writes(Pipe::Graphics, made, &format!("{work:?}"));
             }
+            if made.plan.may_write_uav() {
+                self.tracker.drew_uav();
+            }
             self.worked = true;
             self.tally.draws += 1;
         }
@@ -1421,7 +1429,7 @@ impl Recorder {
                 return;
             };
             if clock::running().is_some() || crash::on() {
-                let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
+                let names = self.current_program().map(Program::names).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
             }
             if self.tracker.emit(commands(&self.open)) {
@@ -1459,7 +1467,7 @@ impl Recorder {
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
     fn mark_draw(&mut self) {
         if crash::on() {
-            let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
+            let names = self.current_program().map(Program::names).unwrap_or_default();
             self.crumb(|| format!("draw {names}"));
         }
         if let Some(clock) = clock::running()
@@ -1468,10 +1476,10 @@ impl Recorder {
             let mut kind = DefaultHasher::new();
             let by_program = clock::wanted() == 2;
             (self.targets_of, by_program.then_some(self.object)).hash(&mut kind);
-            let (bound, program) = (&self.bound, &self.program);
+            let (bound, recent, program_slot) = (&self.bound, &self.recent, self.program);
             clock.mark(open, kind.finish() | 1 << 63, || {
                 let to: Vec<String> = bound.iter().map(|b| b.says()).collect();
-                let names = program.as_ref().filter(|_| by_program).map(|(_, p)| p.names()).unwrap_or_default();
+                let names = program_slot.filter(|_| by_program).and_then(|(_, b, i)| recent.at(b, i)).map(Program::names).unwrap_or_default();
                 format!("draws {names} to [{}]", to.join(" "))
             });
         }
@@ -1522,7 +1530,7 @@ impl Recorder {
                 Pipe::Async => "A",
             },
             self.ctx,
-            self.program.as_ref().map_or_else(|| "?".to_owned(), |(_, p)| p.names()),
+            self.current_program().map_or_else(|| "?".to_owned(), Program::names),
         );
         if pipe == Pipe::Graphics {
             let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
@@ -1537,7 +1545,7 @@ impl Recorder {
                 let n = usize::from(pipe != Pipe::Graphics);
                 let (_, _, shader, unordered) = pipe.values();
                 let plan = made.plan.clone();
-                let looked = self.program.as_ref().is_some_and(|(_, p)| listing::wanted(&p.names()));
+                let looked = self.current_program().is_some_and(|p| listing::wanted(&p.names()));
                 let mut bytes = String::new();
                 if looked {
                     for stage in &plan.stages {
@@ -1594,7 +1602,7 @@ impl Recorder {
                     let from: Vec<String> = super::hooks::base().map(engine::callers).unwrap_or_default().iter().map(|at| format!("+{at:x}")).collect();
                     listing::look(&format!("{}.{} {what}\ncalled from {}", self.number, self.calls, from.join(" < ")), &bytes);
                     // Its buffers whole, as they are behind it.
-                    let names: String = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join("+");
+                    let names: String = self.current_program().map(Program::names).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join("+");
                     for stage in &plan.stages {
                         for (letter, runs) in [("t", &stage.srvs), ("u", &stage.uavs)] {
                             for (_, v) in runs.iter().flat_map(|run| &run.views) {
@@ -1646,7 +1654,7 @@ impl Recorder {
                 all.extend(number.map(|id| (id, format!("{how}{slot}.{entry}"))));
             }
         }
-        let names = || self.program.as_ref().map_or_else(|| "?".to_owned(), |(_, p)| p.names());
+        let names = || self.current_program().map_or_else(|| "?".to_owned(), Program::names);
         for (id, how) in all.iter().filter(|(id, _)| listing::watched(*id)) {
             tracing::info!("PC renderer: watched: tex{id} {how} in frame {} by {} {call} (list {})", self.r.space.frames(), names(), self.number);
         }
@@ -1669,24 +1677,33 @@ impl Recorder {
         }
     }
 
-    /// The program of an object of the engine's API. The recorder holds it until the next one is asked for or the segment ends; nobody keeps what
-    /// this gives longer than that (another count of it would be another line the threads fight over, see [`Self::shared`]).
+    #[inline]
+    fn current_program(&self) -> Option<&Program> {
+        let (_, b, i) = self.program?;
+        self.recent.at(b, i)
+    }
+
+    /// The program of an object of the engine's API. Served from the recorder's thread-local 64-entry
+    /// L1 [`Recent`] cache with zero shared locks or `Arc` refcount churn on hits; nobody keeps the
+    /// returned reference past the next `program_of` call or segment end.
     fn program_of<'a>(&mut self, object: usize) -> Option<&'a Program> {
-        // SAFETY: as said: `self.program` holds it meanwhile.
-        let of = |p: &Arc<Program>| unsafe { &*Arc::as_ptr(p) };
         if object == 0 {
             self.r.counts.not_made.fetch_add(1, Relaxed);
             return None;
         }
-        if let Some((o, p)) = &self.program
-            && *o == object
+        if let Some((o, b, i)) = self.program
+            && o == object
+            && let Some(p) = self.recent.at(b, i)
         {
-            return Some(of(p));
+            // SAFETY: `self.recent` holds the `Arc<Program>` alive until the next `program_of` call.
+            return Some(unsafe { &*(p as *const Program) });
         }
-        match self.r.programs.of(object) {
-            Some(p) => {
-                let (_, p) = self.program.insert((object, p));
-                Some(of(p))
+        match self.recent.lookup(&self.r.programs, object) {
+            Some((b, i)) => {
+                self.program = Some((object, b, i));
+                let p = self.recent.at(b, i)?;
+                // SAFETY: `self.recent` holds the `Arc<Program>` alive until the next `program_of` call.
+                Some(unsafe { &*(p as *const Program) })
             }
             None => {
                 self.r.why("a pipeline object nobody described");
@@ -2250,10 +2267,11 @@ impl Recorder {
     /// `halves` those it wants shown another way: a table with such an entry gets words of its own.
     unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, halves: &[(u8, u32)]) -> Option<u64> {
         let run = self.tables[n][i].run;
-        if run != NONE && plan.slot_entries.is_empty() && halves.is_empty() {
+        if run != NONE && plan.slot_entries.is_empty() && plan.all_slot_tables.is_empty() && halves.is_empty() {
             return Some(Views::table(run, packed));
         }
         let r = self.shared();
+        let all_numbers = plan.all_slot_tables.binary_search(&title_slot).is_ok();
         let of_table = |all: &[(u8, u32)]| -> (usize, usize) {
             let from = all.partition_point(|&(s, _)| s < title_slot);
             (from, all[from..].partition_point(|&(s, _)| s == title_slot) + from)
@@ -2264,21 +2282,34 @@ impl Recorder {
             return why(r, "a ready table entry exceeds the view heap");
         }
         if n == 1 {
-            for &(_, e) in numbers {
-                // SAFETY: the caller's.
-                let slot = unsafe { self.slot_of(n, i, e) };
-                self.bring(slot);
+            if all_numbers {
+                let table = &self.tables[n][i];
+                // SAFETY: `table.layout` is the engine's descriptor table header while `run != NONE`.
+                let declared = (run != NONE).then(|| unsafe { get::<u16>(table.layout + 8) });
+                if let Some(count) = upload_count(declared, table.cells.len(), halves.last().map(|e| e.1)) {
+                    for e in 0..count {
+                        // SAFETY: the caller's.
+                        let slot = unsafe { self.slot_of(n, i, e) };
+                        self.bring(slot);
+                    }
+                }
+            } else {
+                for &(_, e) in numbers {
+                    // SAFETY: the caller's.
+                    let slot = unsafe { self.slot_of(n, i, e) };
+                    self.bring(slot);
+                }
             }
         }
         let special = if run != NONE {
-            !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
+            all_numbers || !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
         } else {
-            !halves.is_empty() || !numbers.is_empty()
+            all_numbers || !halves.is_empty() || !numbers.is_empty()
         };
         if run != NONE && !special {
             return Some(Views::table(run, packed));
         }
-        let key = WordsKey::new(packed, numbers, halves);
+        let key = WordsKey::new(packed, all_numbers, numbers, halves);
         if let Some(&(_, at)) = self.tables[n][i].words.iter().find(|w| w.0 == key) {
             return Some(at);
         }
@@ -2309,7 +2340,7 @@ impl Recorder {
                     let mut decoded = None;
                     let c = self.cell_for_slot(n, i, e, |v| decoded = Some(v));
                     let half = take_entry(&mut halves, e);
-                    let number = take_entry(&mut numbers, e);
+                    let number = all_numbers || take_entry(&mut numbers, e);
                     *to = if half {
                         let twin = self.ring_slots(1);
                         if c.record != 0 && r.views.twin(twin, c.record) {
@@ -2374,6 +2405,9 @@ impl Recorder {
             }
             if let Some(param) = stage.pool {
                 self.set(n, param, Kind::Unordered, r.rays.pool());
+            }
+            if let Some(param) = stage.rt_counts {
+                self.set(n, param, Kind::Unordered, r.rays.rt_counts());
             }
             for v in &stage.cbvs {
                 let va = match roots.table_at(v.slot) {

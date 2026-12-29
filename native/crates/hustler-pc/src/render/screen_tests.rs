@@ -275,7 +275,12 @@ fn a_window_that_could_not_change_its_size_tries_again() {
     show(&large);
     let s = lock(&screen.0);
     let chain = s.chain.as_ref().unwrap();
-    assert_eq!((s.shown, chain.size, chain.targets.len()), (if s.whys.is_empty() { 4 } else { 3 }, [32, 24], BUFFERS as usize), "{:?}", s.whys);
+    assert_eq!((s.shown, chain.size, chain.targets.len()), (if s.whys.is_empty() { 4 } else { 3 }, [32, 24], buffers() as usize), "{:?}", s.whys);
+    assert_eq!(buffers_from(None), 3);
+    assert_eq!(buffers_from(Some("2")), 2);
+    assert_eq!(buffers_from(Some("4")), 4);
+    assert_eq!(buffers_from(Some("9")), 4);
+    assert_eq!(buffers_from(Some("1")), 2);
 }
 
 const SIZE: [u32; 2] = [16, 4];

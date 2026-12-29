@@ -6,6 +6,12 @@ The native implementation comes from [Hustler by CoinTosser and contributors](ht
 
 Hustler declares GPL-3.0-or-later. New integration code uses GPL-3.0-or-later. Retain each file's own terms, including the GPL-3.0 notices where present. Use the common GPL version 3 terms for the combined work. This software comes without warranty. The title and separately obtained Microsoft and NVIDIA files have their own terms. They are excluded from this source and package.
 
+## MOONSHINE v0.11.0 changes on 2026-12-29
+
+* Full SM 6.6 shader-replace parity in the Native PC renderer (`native/crates/larp-gpu/{shader_replace.rs, packmake.rs}`, `native/crates/hustler-pc/src/render/{bindings.rs, plan.rs, rootsig.rs, rays.rs, recorder.rs}`, `shadermaker`, `vodka-native`) enabling all 73 active promoted SM 6.6 shaders and 164 HLSL replacements in Native mode.
+* Native runtime throughput & 12 GB VRAM optimizations: `Beside` 0x1843 split parity, `Space` streaming headroom & `KEPT_SHORT` tightening, 20 ms post-startup graphics PSO stall budget (`FRAME_WAIT`), slim list-leave barriers (`LARP_PC_SLIM_LIST_BARRIERS`), idle RTAS scratch bench retirement (`trim_idle_bench`), and full `larp-shader` / `larp-gpu` Wave 4–5 compiler/runtime parity.
+* Selectively integrated GPL-3.0-or-later upgrades from **Tequila v0.8.2** (`recompdev/tequila`, `dc9231d`, see root `ATTRIBUTION.md` for full contributor credits): `NtGetNextThread` thread enumeration avoiding Toolhelp stalls (#209, **mayathaim-hue**), 16× AF static samplers (#93, VK v0.9.2 / Tequila), 64-entry per-recorder L1 program cache & 8-shard PSO lookup (#80, **recompdev**), 2 GiB frame-data arena boundary split (#224, **dotab**), severe-fragmentation file-texture heap compaction (`SEVERE_HOLES`), and configurable swap-chain buffer count (`LARP_SWAP_BUFFERS` / `LARP_SWAPCHAIN_BUFFERS`).
+
 ## VODKA Continued changes on 2026-12-28
 
 * In hustler-pc's panels/figures.rs, the F9 panel is the normal renderer's own (`crates/larp-overlay`, by skuzadev and contributors) with this renderer's numbers and the word Native. panels/load.rs counts the busiest thread as `crates/larp-gpu` does. The panel starts in the same corner and at the same opacity as there.

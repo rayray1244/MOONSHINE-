@@ -1,5 +1,6 @@
 //! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 keeps the build's five threads
+//! while still applying the `Beside` async-compute kinds mask).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -297,6 +298,45 @@ mod tests {
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
         assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
         assert_eq!(resolve_workers(None, 8, 12), Some(6));
+    }
+
+    #[test]
+    fn beside_kinds_resolve_defaults_overrides_and_async_off() {
+        const GOOD: u32 = 0x1843;
+        const ALL: u32 = 0xDE4F;
+        // Default: good_kinds (0x1843) when async compute is enabled.
+        assert_eq!(resolve_beside_kinds(None, None, GOOD, ALL), Some(vec![GOOD]));
+        assert_eq!(resolve_beside_kinds(None, Some("1"), GOOD, ALL), Some(vec![GOOD]));
+        // Launcher async_compute = false turns beside off unless LARP_PC_BESIDE overrides.
+        for off in ["0", "off", "OFF", "false", "no"] {
+            assert_eq!(resolve_beside_kinds(None, Some(off), GOOD, ALL), None);
+        }
+        assert_eq!(resolve_beside_kinds(Some("1843"), Some("0"), GOOD, ALL), Some(vec![0x1843]));
+        // Explicit LARP_PC_BESIDE values work identically for 5 and 6..=8 workers.
+        assert_eq!(resolve_beside_kinds(Some("0"), None, GOOD, ALL), None);
+        assert_eq!(resolve_beside_kinds(Some("off"), None, GOOD, ALL), None);
+        assert_eq!(resolve_beside_kinds(Some("on"), None, GOOD, ALL), Some(vec![ALL]));
+        assert_eq!(resolve_beside_kinds(Some("5c43"), None, GOOD, ALL), Some(vec![0x5C43]));
+    }
+
+    #[test]
+    fn five_worker_kinds_patch_writes_good_kinds_on_startup_and_handover() {
+        let mut words = [0xDE4Fu32, 0xDE4Fu32];
+        let at = words.as_mut_ptr() as usize;
+        // SAFETY: `words` is a writable 2-u32 buffer owned by this test.
+        unsafe {
+            patch_initial_kinds(at, 0xDE4F, 0x1843);
+            assert_eq!(words, [0x1843, 0x1843]);
+            // If the engine's static init resets it back to 0xDE4F, handover restores 0x1843.
+            words[0] = 0xDE4F;
+            let state = KindsOnly { kinds_at: at, may: vec![0x1843], turn: AtomicUsize::new(0) };
+            state.apply();
+            assert_eq!(words[0], 0x1843);
+            // If static memory has not been initialized yet (0), startup patch leaves it untouched.
+            let mut uninit = [0u32, 0u32];
+            patch_initial_kinds(uninit.as_mut_ptr() as usize, 0xDE4F, 0x1843);
+            assert_eq!(uninit, [0, 0]);
+        }
     }
 }
 
@@ -853,6 +893,101 @@ fn asked(most: usize) -> Option<usize> {
     resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
+/// `Beside` async-compute kinds filter used when the title keeps its built-in
+/// five recording threads (no context lending needed, since each of the five
+/// workers gets its own dedicated second context, but the kinds mask must still
+/// be narrowed from `all_kinds` `0xDE4F` to `good_kinds` `0x1843`).
+struct KindsOnly {
+    kinds_at: usize,
+    may: Vec<u32>,
+    turn: AtomicUsize,
+}
+
+impl KindsOnly {
+    unsafe fn apply(&self) {
+        let mask = self.may[self.turn.load(Ordering::Relaxed) % self.may.len()];
+        // SAFETY: `kinds_at` points to the engine's writable async-compute kinds word.
+        unsafe { (self.kinds_at as *mut u32).write_volatile(mask) };
+    }
+}
+
+static KINDS_ONLY: OnceLock<KindsOnly> = OnceLock::new();
+
+fn kinds_only_handed_over(_: usize, _: usize) {
+    if let Some(k) = KINDS_ONLY.get() {
+        // SAFETY: called between frames behind `table.handed`; the engine only reads `kinds_at`.
+        unsafe { k.apply() };
+    }
+}
+
+/// If the mapped image already holds `all_kinds` at `kinds_at` (and its frame copy at `+4`),
+/// rewrite it before startup so even frame 0 uses `mask`.
+unsafe fn patch_initial_kinds(kinds_at: usize, all_kinds: u32, mask: u32) {
+    for offset in [0usize, 4] {
+        let ptr = (kinds_at + offset) as *mut u32;
+        // SAFETY: caller guarantees `kinds_at..kinds_at+8` is writable static data in the image.
+        unsafe {
+            if ptr.read_volatile() == all_kinds {
+                ptr.write_volatile(mask);
+            }
+        }
+    }
+}
+
+fn async_compute_enabled(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Resolves the `Beside` async-compute kinds mask from `LARP_PC_BESIDE` and `LARP_ASYNC_COMPUTE`.
+/// Explicit `LARP_PC_BESIDE` always takes precedence; otherwise defaults to `good_kinds` (`0x1843`)
+/// unless `LARP_ASYNC_COMPUTE` explicitly disables async compute.
+fn resolve_beside_kinds(beside_env: Option<&str>, async_env: Option<&str>, good_kinds: u32, all_kinds: u32) -> Option<Vec<u32>> {
+    match beside_env {
+        Some(said) => super::beside::asked(said, all_kinds),
+        None if !async_compute_enabled(async_env) => None,
+        None => super::beside::asked(&format!("{good_kinds:x}"), all_kinds),
+    }
+}
+
+fn with_last_bytes(site: &larp_game::subrender::Site, last: &[u8]) -> Vec<u8> {
+    let mut new = site.old.to_vec();
+    let at = new.len() - last.len();
+    new[at..].copy_from_slice(last);
+    new
+}
+
+/// Applies the `Beside` kinds mask (or off-switch) when keeping the build's five recording threads.
+fn patch_beside_kinds_only(s: &'static Subrender, base: usize) {
+    let beside_env = std::env::var("LARP_PC_BESIDE").ok();
+    let async_env = std::env::var("LARP_ASYNC_COMPUTE").ok();
+    let may = resolve_beside_kinds(beside_env.as_deref(), async_env.as_deref(), s.beside.good_kinds, s.beside.all_kinds);
+    match may {
+        None => {
+            // SAFETY: exact build image mapped at `base`, byte-verified against `s.async_compute.old`, before title runs.
+            match unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &with_last_bytes(&s.async_compute, &[0])) } {
+                Ok(()) => tracing::info!("recording threads: keeping the build's {BUILT}; dispatches beside the drawing: off (not wanted)"),
+                Err(e) => tracing::warn!("recording threads: async compute's switch at title+{:#x} not patched: {e}", s.async_compute.rva),
+            }
+        }
+        Some(may) => {
+            let first = may[0];
+            let kinds_at = base + s.beside.kinds;
+            let _ = KINDS_ONLY.set(KindsOnly { kinds_at, may, turn: AtomicUsize::new(0) });
+            // SAFETY: exact build image mapped at `base`, byte-verified against `s.beside.handed.bytes`, before title runs.
+            match unsafe { larp_loader::call_after(base + s.beside.handed.rva, &s.beside.handed.bytes, kinds_only_handed_over, 0) } {
+                Ok(()) => {
+                    // SAFETY: writable static words in the mapped title image before startup.
+                    unsafe { patch_initial_kinds(kinds_at, s.beside.all_kinds, first) };
+                    tracing::info!(
+                        "recording threads: keeping the build's {BUILT}; dispatches beside the drawing: kinds {first:#x} (5 dedicated contexts)"
+                    );
+                }
+                Err(e) => tracing::warn!("recording threads: beside kinds handover at title+{:#x} not hooked: {e}", s.beside.handed.rva),
+            }
+        }
+    }
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -864,10 +999,14 @@ pub fn recording_threads(base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        patch_beside_kinds_only(s, base);
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
+        patch_beside_kinds_only(s, base);
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
@@ -884,6 +1023,7 @@ pub fn recording_threads(base: usize) {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
+            patch_beside_kinds_only(s, base);
             return;
         }
     };
@@ -901,7 +1041,12 @@ pub fn recording_threads(base: usize) {
         Ok((replayed, beside)) => tracing::info!(
             "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; dispatches beside the drawing: {beside}"
         ),
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+        Err(e) => {
+            tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
+            if super::beside::get().is_none() {
+                patch_beside_kinds_only(s, base);
+            }
+        }
     }
 }
 
@@ -1009,8 +1154,9 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    let kinds = std::env::var("LARP_PC_BESIDE").unwrap_or_else(|_| format!("{:x}", s.beside.good_kinds));
-    let beside = match super::beside::asked(&kinds, s.beside.all_kinds) {
+    let beside_env = std::env::var("LARP_PC_BESIDE").ok();
+    let async_env = std::env::var("LARP_ASYNC_COMPUTE").ok();
+    let beside = match resolve_beside_kinds(beside_env.as_deref(), async_env.as_deref(), s.beside.good_kinds, s.beside.all_kinds) {
         None => Err("not wanted".to_string()),
         Some(may) => unsafe { super::beside::install(&s.beside, base, threads, may) },
     };

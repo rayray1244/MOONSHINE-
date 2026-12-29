@@ -51,6 +51,22 @@ pub(crate) fn filtering(texels: u32) {
     TEXELS.store(texels.min(16), Relaxed);
 }
 
+/// Whether the anisotropic static samplers baked into programs are lifted to 16× AF
+/// ([`super::sampler_places::texels`], adapted from VK v0.9.2 / Tequila #93, GPL-3.0-or-later).
+/// Rollback: `LARP_PC_STATIC_ANISO=0` or `LARP_ANISO_16=0`.
+pub(super) fn programs_finer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = |name: &str| {
+            std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        };
+        if off("LARP_PC_STATIC_ANISO") || off("LARP_ANISO_16") {
+            return false;
+        }
+        std::env::var("LARP_ANISO").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_none_or(|n| n >= 16)
+    })
+}
+
 /// The title writes its upscaling bias into word 12 of material samplers.
 /// Read the settings anew when it makes a sampler, including after a reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

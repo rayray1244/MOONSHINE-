@@ -88,20 +88,82 @@ pub(crate) fn sync(bulk: bool) {
 pub(crate) fn sync(_bulk: bool) {}
 
 /// Binds every "D3D Background Thread" of this process; how many there were.
+/// Uses `NtGetNextThread` (with Toolhelp fallback) to avoid system-wide thread
+/// snapshot stalls (adapted from Tequila #209, mayathaim-hue, GPL-3.0-or-later).
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn bind(mask: usize) -> usize {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, NTSTATUS, STATUS_NO_MORE_ENTRIES, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadAffinityMask, THREAD_QUERY_INFORMATION,
-        THREAD_SET_INFORMATION,
+        GetCurrentProcess, GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadAffinityMask,
+        THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION, THREAD_SYNCHRONIZE, WaitForSingleObject,
     };
+
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtGetNextThread(
+            process: HANDLE,
+            thread: HANDLE,
+            access: u32,
+            attributes: u32,
+            flags: u32,
+            next: *mut HANDLE,
+        ) -> NTSTATUS;
+    }
+
     const NAME: &str = "D3D Background Thread";
+    const ACCESS: u32 = THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION | THREAD_SYNCHRONIZE;
+
+    let try_bind_handle = |thread: HANDLE| -> bool {
+        // SAFETY: open thread handle of this process with query/set rights.
+        unsafe {
+            let mut text: *mut u16 = std::ptr::null_mut();
+            if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
+                let named = NAME.encode_utf16().enumerate().all(|(i, c)| *text.add(i) == c);
+                LocalFree(text.cast());
+                if named && SetThreadAffinityMask(thread, mask) != 0 {
+                    return true;
+                }
+            }
+            false
+        }
+    };
+
+    // Prefer per-process `NtGetNextThread` walk (sub-millisecond, zero global snapshot view mapping).
+    for _ in 0..8 {
+        let mut bound = 0usize;
+        let mut last: HANDLE = std::ptr::null_mut();
+        let complete;
+        loop {
+            let mut next: HANDLE = std::ptr::null_mut();
+            // SAFETY: walks threads of the current process and closes each previous handle once.
+            let (status, ended) = unsafe {
+                let status = NtGetNextThread(GetCurrentProcess(), last, ACCESS, 0, 0, &mut next);
+                let ended = status != 0 && !last.is_null() && WaitForSingleObject(last, 0) != WAIT_TIMEOUT;
+                if !last.is_null() {
+                    CloseHandle(last);
+                }
+                (status, ended)
+            };
+            if status != 0 {
+                complete = status == STATUS_NO_MORE_ENTRIES && !ended;
+                break;
+            }
+            if try_bind_handle(next) {
+                bound += 1;
+            }
+            last = next;
+        }
+        if complete {
+            return bound;
+        }
+    }
+
+    // Fallback to Toolhelp32 if `NtGetNextThread` could not complete cleanly.
     let mut bound = 0;
-    // SAFETY: a snapshot and thread handles opened and closed here, of this process; the
-    // description is the system's string, freed with `LocalFree`.
+    // SAFETY: a snapshot and thread handles opened and closed here, of this process.
     unsafe {
         let me = GetCurrentProcessId();
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -115,13 +177,8 @@ fn bind(mask: usize) -> usize {
             if entry.th32OwnerProcessID == me {
                 let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, entry.th32ThreadID);
                 if !thread.is_null() {
-                    let mut text: *mut u16 = std::ptr::null_mut();
-                    if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
-                        let named = NAME.encode_utf16().enumerate().all(|(i, c)| *text.add(i) == c);
-                        LocalFree(text.cast());
-                        if named && SetThreadAffinityMask(thread, mask) != 0 {
-                            bound += 1;
-                        }
+                    if try_bind_handle(thread) {
+                        bound += 1;
                     }
                     CloseHandle(thread);
                 }

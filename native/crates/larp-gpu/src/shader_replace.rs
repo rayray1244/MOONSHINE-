@@ -177,8 +177,109 @@ impl std::fmt::Display for ReplacementHash {
 
 type ReplacementKey = (ReplacementHash, &'static str);
 
-// Programs written by hand and the bindings they were written for. They are not part of this source, so none is known here.
-const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[];
+macro_rules! promotion_contract {
+    ($stem:literal) => {
+        ($stem, [
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".cbvs"))),
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".srvs"))),
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".tsrvs"))),
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".tuavs"))),
+        ])
+    };
+    ($stem:literal, no_tuavs) => {
+        ($stem, [
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".cbvs"))),
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".srvs"))),
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".tsrvs"))),
+            None,
+        ])
+    };
+    ($stem:literal, no_srvs_tuavs) => {
+        ($stem, [
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".cbvs"))),
+            None,
+            Some(include_str!(concat!("../../../../shaders/replace/", $stem, ".tsrvs"))),
+            None,
+        ])
+    };
+}
+
+// Hand-written promoted SM 6.6 replacements synced 1:1 with root `crates/larp-gpu`.
+const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
+    promotion_contract!("0184869d6e47e5fa.compute"),
+    promotion_contract!("037ba4fa5aecbf89.compute"),
+    promotion_contract!("0a4eca09cad151c0.compute"),
+    promotion_contract!("117143a278e9a631.compute"),
+    promotion_contract!("11bbed94ee7a3243.compute", no_srvs_tuavs),
+    promotion_contract!("19acd330dacc8f32.pixel", no_srvs_tuavs),
+    promotion_contract!("1cd9bc634417a981.pixel", no_tuavs),
+    promotion_contract!("26cf79a814c4a7c8.compute"),
+    promotion_contract!("2862e80ae0bfbd1f.compute"),
+    promotion_contract!("2af15279e972b948.pixel", no_tuavs),
+    promotion_contract!("2da4beb386509b77.compute"),
+    promotion_contract!("2dc364df5d3278b8.compute"),
+    promotion_contract!("2f03a2df10503cef.compute"),
+    promotion_contract!("34992f2b65a789a5.compute"),
+    promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("481d8caa494c661c.compute"),
+    promotion_contract!("488b12f581b37bfc.compute"),
+    promotion_contract!("48e74d16cbfa45e3.pixel", no_tuavs),
+    promotion_contract!("577248728544d74b.compute"),
+    promotion_contract!("5cf00dc39042edaf.compute"),
+    promotion_contract!("5d31643ffcd84085.compute"),
+    promotion_contract!("5e197ce95da2d6ad.compute"),
+    promotion_contract!("6318f669e4f17d65.pixel", no_tuavs),
+    promotion_contract!("63381c3250b287fa.compute"),
+    promotion_contract!("65de113e23fa4fdd.compute"),
+    promotion_contract!("6697dff15287e544.compute"),
+    promotion_contract!("6d7fe7745ab9c6d8.compute"),
+    promotion_contract!("7168dd781ca7efb9.compute"),
+    promotion_contract!("71883e40620a567a.compute"),
+    promotion_contract!("731a39171b568298.compute"),
+    promotion_contract!("756fa3f4e4b4e935.compute"),
+    promotion_contract!("776d835da5ffa646.compute"),
+    promotion_contract!("7c1419b5888b6d38.compute"),
+    promotion_contract!("7c649c422f6208e4.pixel", no_tuavs),
+    promotion_contract!("7e39ed4b99383eeb.pixel", no_tuavs),
+    promotion_contract!("804b342cb4b9d1e9.compute"),
+    promotion_contract!("84eafa50504bc9ef.compute"),
+    promotion_contract!("85f8e9aba7fde2a6.compute"),
+    promotion_contract!("87df99711607dd60.compute"),
+    promotion_contract!("8a7b68076089f7a8.compute"),
+    promotion_contract!("8bbcbda6008eaa37.compute"),
+    promotion_contract!("8cb27ccf2d50c606.compute"),
+    promotion_contract!("90f66a7ce8cd6085.compute"),
+    promotion_contract!("915ed81ea580a276.compute"),
+    promotion_contract!("919bafe017d59512.compute"),
+    promotion_contract!("922e1d0ee1e19a85.compute"),
+    promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!("982f3cccd5c04294.compute"),
+    promotion_contract!("9c6637ef8c1f1d96.compute"),
+    promotion_contract!("a76402b7158613cf.compute"),
+    promotion_contract!("a9a0b814cd938ec0.pixel", no_tuavs),
+    promotion_contract!("ab5455fc6abb804f.compute"),
+    promotion_contract!("b2b1ea29bc3987db.compute"),
+    promotion_contract!("b3077d23eaff71b8.compute"),
+    promotion_contract!("b4939788e50c1ed7.compute"),
+    promotion_contract!("bba90b2f0ff2eada.compute"),
+    promotion_contract!("bc6ca78d5425c179.compute"),
+    promotion_contract!("be6ce5d849d51127.compute"),
+    promotion_contract!("c33149466b5352ed.compute"),
+    promotion_contract!("c7feccae4e01e454.compute"),
+    promotion_contract!("c94c4c7b5775cc2b.pixel", no_tuavs),
+    promotion_contract!("ce30cb330ef34306.compute"),
+    promotion_contract!("d4f7cbbbf181e452.pixel", no_tuavs),
+    promotion_contract!("d9978c76c746d809.compute"),
+    promotion_contract!("d9fcb8a4425fc59b.pixel", no_tuavs),
+    promotion_contract!("db18772fff8e2c62.compute"),
+    promotion_contract!("dd1a1a8167ae636e.compute"),
+    promotion_contract!("df11dcd012cd7382.compute"),
+    promotion_contract!("df3aef23e6df0b24.compute"),
+    promotion_contract!("e5008781a83e9e6d.compute"),
+    promotion_contract!("ede59e0c382bd4d9.compute"),
+    promotion_contract!("f0c91b4d2578f5bf.compute"),
+    promotion_contract!("fd46520032208bed.compute"),
+];
 
 /// A usable file of the folder.
 struct File {
@@ -489,8 +590,13 @@ fn bundled_dir(dir: &Path) -> bool {
         return true;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
-    let Ok(default) = exe.with_file_name("shader-replace").canonicalize() else { return false };
-    dir.canonicalize().is_ok_and(|path| path == default)
+    let Ok(path) = dir.canonicalize() else { return false };
+    let at = exe.parent().unwrap_or(Path::new("."));
+    [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.join("shader-replace").canonicalize().ok())
+        .any(|default| path == default)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -663,8 +769,11 @@ fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let looked: Vec<PathBuf> = [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect();
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -1543,8 +1652,11 @@ fn apply_file(hash: &str, stage: &str, file: &File, host: &mut HostShader) -> bo
     with.promoted_samplers.clear();
     with.promoted_table_uavs.clear();
     with.raw_uav_shift_base = 0;
-    if had_abi_opt {
+    if had_abi_opt || with.root_srvs.contains(&SLOT_WORDS) {
         with.packed_shifts = false;
+        if with.root_srvs.contains(&SLOT_WORDS) && !with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES) {
+            with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
+        }
         if with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
             && !with.root_srvs.contains(&larp_shader::emit::SLOT_SHIFTS)
         {
@@ -1651,17 +1763,21 @@ fn apply_file(hash: &str, stage: &str, file: &File, host: &mut HostShader) -> bo
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
     host.half_accesses = 0;
-    // And it takes every entry of its tables as a view's slot alone: none
-    // is named by its bytes' place for it
-    // (`larp_shader::emit::BYTES_IN_HEAP`).
-    host.slot_views = host
-        .user_data
-        .iter()
-        .filter(|u| u.root == RootType::Table)
-        .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // And when it still reads descriptor tables via `t252`/`t245`, it takes every entry of its
+    // tables as a view's slot alone (`larp_shader::emit::BYTES_IN_HEAP`). Fully promoted shaders
+    // that no longer bind `t252`/`t245` need no `EVERY_ENTRY` entries at all.
+    let reads_tables = host.root_srvs.contains(&SLOT_TABLES) || host.root_srvs.contains(&SLOT_WORDS);
+    host.slot_views = if reads_tables {
+        host.user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
@@ -1877,6 +1993,21 @@ fn note(hash: &str, stage: &'static str, own: bool, why: &'static str) {
     if (native + translated).is_multiple_of(25) {
         tracing::info!(native, translated, "programs in the pipelines made so far");
     }
+}
+
+/// Whether the folder was opened and has a usable replacement for program `hash` of `stage`.
+/// Returns `false` safely when `open()` has not been called (e.g. isolated unit tests).
+pub fn has_loaded(hash: &str, stage: &str) -> bool {
+    let Some(folder) = FOLDER.get().and_then(|f| f.as_ref().ok()) else {
+        return false;
+    };
+    let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+        return false;
+    };
+    let Some(hash) = ReplacementHash::parse(hash) else {
+        return false;
+    };
+    folder.active((hash, stage), crate::host::shadow_od()).is_some()
 }
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.

@@ -182,21 +182,26 @@ float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
 {
     uint shOff = raw_off(shBase, asuint(probeIdx) * 56u);
 
-    // Incremental unpack/FMA in exact 0..8 order to minimize peak live VGPRs.
+    // Chunked 16B load -> unpack -> FMA in exact 0..8 order on all 3 channels (0 ULP exact, -3 peak VGPRs).
     uint4 u0 = shBuf.Load4(shOff);
-    uint4 u1 = shBuf.Load4(min(shOff + 16u, RAW_MAX_OFFSET));
     float3 acc = float3(f16tof32(u0.x), f16tof32(u0.x >> 16u), f16tof32(u0.y)) * b.b0;
-    acc = mad(float3(f16tof32(u0.y >> 16u), f16tof32(u0.w >> 16u), f16tof32(u1.y >> 16u)), b.b1, acc);
-    acc = mad(float3(f16tof32(u0.z), f16tof32(u0.z >> 16u), f16tof32(u0.w)), b.b2, acc);
+    acc.xy = mad(float2(f16tof32(u0.y >> 16u), f16tof32(u0.w >> 16u)), b.b1, acc.xy);
+    acc.xy = mad(float2(f16tof32(u0.z), f16tof32(u0.z >> 16u)), b.b2, acc.xy);
+    float b2z = f16tof32(u0.w);
+
+    uint4 u1 = shBuf.Load4(min(shOff + 16u, RAW_MAX_OFFSET));
+    acc.z = mad(f16tof32(u1.y >> 16u), b.b1, acc.z);
+    acc.z = mad(b2z, b.b2, acc.z);
     acc = mad(float3(f16tof32(u1.x), f16tof32(u1.x >> 16u), f16tof32(u1.y)), b.b3, acc);
     acc = mad(float3(f16tof32(u1.z), f16tof32(u1.z >> 16u), f16tof32(u1.w)), b.b4, acc);
     float r7x = f16tof32(u1.w >> 16u);
 
     uint4 u2 = shBuf.Load4(min(shOff + 32u, RAW_MAX_OFFSET));
-    uint2 u3 = shBuf.Load2(min(shOff + 48u, RAW_MAX_OFFSET));
     acc = mad(float3(f16tof32(u2.x), f16tof32(u2.x >> 16u), f16tof32(u2.y)), b.b5, acc);
     acc = mad(float3(f16tof32(u2.z), f16tof32(u2.z >> 16u), f16tof32(u2.w)), b.b6, acc);
     acc = mad(float3(r7x, f16tof32(u2.y >> 16u), f16tof32(u2.w >> 16u)), b.b7, acc);
+
+    uint2 u3 = shBuf.Load2(min(shOff + 48u, RAW_MAX_OFFSET));
     acc = mad(float3(f16tof32(u3.x), f16tof32(u3.x >> 16u), f16tof32(u3.y)), b.b8, acc);
     return max(0.0f, acc);
 }
@@ -233,16 +238,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         return;
     }
 
-    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
-    float depth = depthTex.Load(int3(pix, 0)).x;
-
-    bool doClear = (depth == 0.0f);
+    // 2. Optional 16x16 tile skip mask (1 uniform load/wave) or depth == 0 -> unified early clear.
+    bool doClear = false;
     uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
-    if ((tileEnable.x != 0u) & (tileEnable.y != 0u) & WaveActiveAnyTrue(!doClear))
+    if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
     {
-        // tileWord is a wave-uniform 16x16 tile origin; load the mask once per wave.
-        bool tileSkipped = (WaveReadLaneFirst(asuint(tileMaskTex.Load(int3((tileWord & 65535u) >> 4u, tileWord >> 20u, 0)).x)) != 0u);
-        doClear = doClear | tileSkipped;
+        // tileWord is a wave-uniform 16x16 tile origin; load the mask once per wave before touching depthTex.
+        doClear = (WaveReadLaneFirst(asuint(tileMaskTex.Load(int3((tileWord & 65535u) >> 4u, tileWord >> 20u, 0)).x)) != 0u);
+    }
+
+    float depth = 0.0f;
+    if (!doClear)
+    {
+        depth = depthTex.Load(int3(pix, 0)).x;
+        doClear = (depth == 0.0f);
     }
 
     if (doClear)
@@ -260,9 +269,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         return;
     }
 
-    // 3. Reconstruct camera ray, full-res depth, normal/roughness, blue noise, and jittered probe grid pos.
-    //    (Defer SSS/translucency decode until after the reservoir loop, and defer heightfield tint,
-    //    worldPos, viewDir, posRel.z until after the SH/translucent loops to minimize peak VGPRs.)
+    // 3. Reconstruct camera ray, full-res depth, normal, blue noise, and jittered probe grid pos.
+    //    (Defer fullPix, rayDir, roughSq, invLinearZ, SSS/translucency decode, heightfield tint,
+    //    worldPos, and viewDir past the reservoir & SH loops to minimize peak VGPRs.)
     const float2 uv = saturate((float2(pix) + 0.5f) * screenParams.zw);
 
     float4 cam8  = asfloat(camBuf.Load4(camBias + 8u));
@@ -274,20 +283,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 fullNdc  = float2(
         mad(cam68.z + cam68.z, (float)fullPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)fullPix.y + 0.5f, 1.0f));
-    float3 rayDir = reconstruct_ray(fullNdc, cam8, cam24, cam40);
+    float3 initRayDir = reconstruct_ray(fullNdc, cam8, cam24, cam40);
 
     bool useAltDepth = (cbMain_d[20].y & 1u) != 0u;
-    float fullDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(fullPix, 0)).x)
-        : depthTex.Load(int3(fullPix, 0)).x;
+    float fullDepth = depth;
+    if (useAltDepth)
+    {
+        fullDepth = abs(altDepthTex.Load(int3(fullPix, 0)).x);
+    }
+    else if (!WaveActiveAllTrue((fullPix.x == pix.x) & (fullPix.y == pix.y)))
+    {
+        fullDepth = depthTex.Load(int3(fullPix, 0)).x;
+    }
 
-    float linearZ    = cam8.x / ((cam8.y + 1.0f) - fullDepth);
-    float invLinearZ = 1.0f / linearZ;
+    float linearZ        = cam8.x / ((cam8.y + 1.0f) - fullDepth);
+    float initInvLinearZ = 1.0f / linearZ;
 
-    float4 normRough = gbufNormRoughTex.Load(int3(pix, 0));
-    float3 N = decode_oct24(normRough.xyz);
-    float  roughLin = (float)(((uint)(255.0f * normRough.w)) & 127u) * 0.00787401572f;
-    float  roughSq  = max(0.00100000005f, roughLin * roughLin);
+    float3 N = decode_oct24(gbufNormRoughTex.Load(int3(pix, 0)).xyz);
 
     const uint giBias = srv_bias(1u);
     uint3 gridMeta = giBuf.Load3(giBias + 1796u); // gridW, gridH, cellSize
@@ -313,11 +325,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         : depthTex.Load(int3(jitPix, 0)).x;
     float  jitZ     = cam8.x / ((cam8.y + 1.0f) - jitDepth);
 
-    // negPlaneD_invZ = -dot(rayDir * linearZ, N) * invLinearZ = -dot(rayDir, N)
-    float negPlaneD_invZ = -dot(rayDir, N);
-    float relPlaneD = abs(mad(dot(jitRay, N), jitZ * invLinearZ, negPlaneD_invZ));
+    // negPlaneD_invZ = -dot(initRayDir * linearZ, N) * initInvLinearZ = -dot(initRayDir, N)
+    float negPlaneD_invZ = -dot(initRayDir, N);
+    float relPlaneD = abs(mad(dot(jitRay, N), jitZ * initInvLinearZ, negPlaneD_invZ));
     float jitAtten  = mad(exp2(-10000.0f * (relPlaneD * relPlaneD)), 0.75f, 0.25f);
-    float2 gridPos  = mad(jitAtten, jitterDir, fullPixF / cellSizeF);
+    float2 gridPos  = mad(jitAtten, jitterDir, fullPixF * (1.0f / cellSizeF));
 
     // 4. Unified 6-pass probe-grid reservoir sampling (2x2 footprint + 2 fallback neighbors).
     const uint probeBase = tsrv_bias(0u);
@@ -335,7 +347,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const int    maxGridX        = (int)gridW - 1;
         const int    maxGridY        = (int)gridH - 1;
         const uint   gridStride      = gridW * gridH;
-        const uint   gridStride12    = gridStride * 12u;
         const float2 gridScale       = float2((float)gridW, (float)gridH) * cam68.zw;
         const float  invSafeZ        = 1.0f / max(9.99999975e-06f, linearZ);
         const float  neg4_3_invSafeZ = -1.33333337f * invSafeZ;
@@ -348,7 +359,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const float3 rayDotN_px = float3(
             (2.0f * dotXN) * cam68.z,
             (-2.0f * dotYN) * cam68.w,
-            (dotZN - dotXN) + dotYN) * invLinearZ;
+            (dotZN - dotXN) + dotYN) * initInvLinearZ;
 
         [loop]
         for (uint pass = 0u; pass < 6u; ++pass)
@@ -375,14 +386,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 cx = select(pass == 4u, curCell.x + stepX, curCell.x);
                 cy = select(pass == 4u, curCell.y,         curCell.y + stepY);
             }
-            uint cellIdx  = (uint)clamp(cy, 0, maxGridY) * gridW + (uint)clamp(cx, 0, maxGridX);
-            uint probeIdx = cellIdx;
-            uint probeOff = cellIdx * 12u;
+            uint probeIdx = (uint)clamp(cy, 0, maxGridY) * gridW + (uint)clamp(cx, 0, maxGridX);
 
             [loop]
             for (int layer = 0; layer < layerCap; ++layer)
             {
-                uint3 pRaw = probeBuf.Load3(raw_off(probeBase, probeOff));
+                uint3 pRaw = probeBuf.Load3(raw_off(probeBase, probeIdx * 12u));
                 float pZ = asfloat(pRaw.y);
                 if (pZ < 0.0f)
                 {
@@ -446,7 +455,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     break;
                 }
                 probeIdx += gridStride;
-                probeOff += gridStride12;
             }
         }
     }
@@ -454,10 +462,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const bool noProbeFound  = (risWeightSum == 0.0f);
     const int  selectedProbe = select(risIdx != -1, risIdx, bestFallbackIdx);
 
-    // 5. Compact material/SSS translucency decode (deferred past reservoir loop to save 6 live VGPRs).
+    // 5. Compact material/SSS translucency decode (recompute fullPix post-reservoir to save 2 VGPRs).
     const uint envBias = srv_bias(2u);
+    float2 sssInvWh = asfloat(cbMain_d[1].zw);
+    float2 sssCamXY = asfloat(camBuf.Load2(camBias + 68u));
+    uint2  sssFullPix = uint2(sssCamXY * saturate(mad(float2((int2)pix), sssInvWh, 0.5f * sssInvWh)));
 
-    uint gbufMatY  = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
+    uint gbufMatY  = asuint(gbufMatTex.Load(int3(sssFullPix, 0)).y);
     bool isFoliage = ((gbufMatY >> 3u) & 1u) != 0u;
 
     bool   hasTrans  = false;
@@ -467,15 +478,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     if (((gbufMatY & 3u) != 1u) & ((gbufMatY & 7u) != 4u))
     {
-        uint  matId  = ((uint)(255.0f * gbufCTex.Load(int3(fullPix, 0)).w)) & 31u;
-        float gbufDw = gbufDTex.Load(int3(fullPix, 0)).w;
+        uint  matId  = ((uint)(255.0f * gbufCTex.Load(int3(sssFullPix, 0)).w)) & 31u;
+        float gbufDw = gbufDTex.Load(int3(sssFullPix, 0)).w;
 
         [branch]
         if (matId == 19u)
         {
             hasTrans = true;
             sssThick = gbufDw;
-            float2 extraZW = gbufExtraTex.Load(int3(fullPix, 0)).zw;
+            float2 extraZW = gbufExtraTex.Load(int3(sssFullPix, 0)).zw;
             uint val16 = ((uint)(255.0f * extraZW.y) << 8u) + (uint)(255.0f * extraZW.x);
             uint profIdx = envBuf.Load(envBias + select(val16 > 32767u, 1504u, 1508u));
 
@@ -501,7 +512,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 bool doScalar = (matId == 5u) | (matId == 27u) | (gbufDw > 0.0f);
                 if (doScalar)
                 {
-                    float oneMinusEy = 1.0f - gbufETex.Load(int3(fullPix, 0)).y;
+                    float oneMinusEy = 1.0f - gbufETex.Load(int3(sssFullPix, 0)).y;
                     float thickIn = select(
                         matId == 27u,
                         (float)(((uint)(255.0f * gbufDw) >> 4u) & 15u) * 0.0666666701f,
@@ -521,23 +532,90 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         isSub3 = hasTrans & ((gbufMatY & 7u) == 3u);
     }
 
-    // 6. 5-tap bent-normal cross filter (branchless parallel L1 loads, pure FP32) and cone-clamped L2 SH basis.
-    float3 bnR = mad(bentNormTex.Load(int3(pixX + 1u, pixY,      0)).xyz, 2.0f, -1.0f);
-    float3 bnL = mad(bentNormTex.Load(int3(pixX - 1u, pixY,      0)).xyz, 2.0f, -1.0f);
-    float3 bnD = mad(bentNormTex.Load(int3(pixX,      pixY + 1u, 0)).xyz, 2.0f, -1.0f);
-    float3 bnU = mad(bentNormTex.Load(int3(pixX,      pixY - 1u, 0)).xyz, 2.0f, -1.0f);
-    float3 bnC = mad(bentNormTex.Load(int3(pixX,      pixY,      0)).xyz, 2.0f, -1.0f);
+    // 6. 5-tap bent-normal cross filter via coalesced 24-lane halo load + WaveReadLaneAt (0 ULP exact)
+    //    and cone-clamped L2 SH basis. Cuts bentNormTex loads 160->56/warp (-65%, 5->2 TEX) & sqrt -65%.
+    float3 bnC  = mad(bentNormTex.Load(int3(pixX, pixY, 0)).xyz, 2.0f, -1.0f);
+    float  lenC = length(bnC);
 
-    float wR = select(dot(bnR, N) > 0.0f, 0.800000012f, 0.0f);
-    float wL = select(dot(bnL, N) > 0.0f, 0.800000012f, 0.0f);
-    float wD = select(dot(bnD, N) > 0.0f, 0.800000012f, 0.0f);
-    float wU = select(dot(bnU, N) > 0.0f, 0.800000012f, 0.0f);
+    uint lane  = WaveGetLaneIndex();
+    uint lx    = lane & 7u;
+    uint ly    = lane >> 3u;
+    uint baseX = WaveReadLaneFirst(pixX);
+    uint baseY = WaveReadLaneFirst(pixY);
+    bool canWaveShuffleBN = (WaveActiveCountBits(true) == 32u)
+        & WaveActiveAllTrue((pixX == baseX + lx) & (pixY == baseY + ly));
 
-    float  invBnW   = 1.0f / (1.0f + wR + wL + wD + wU);
-    float3 bnSum    = mad(bnU, wU, mad(bnD, wD, mad(bnL, wL, mad(bnR, wR, bnC))));
-    float  bnLenAvg = mad(length(bnU), wU, mad(length(bnD), wD, mad(length(bnL), wL, mad(length(bnR), wR, length(bnC))))) * invBnW;
+    float3 bnSum    = bnC;
+    float  bnLenSum = lenC;
+    float  bnWSum   = 1.0f;
+
+    if (canWaveShuffleBN)
+    {
+        float3 bnH  = 0.0f;
+        float  lenH = 0.0f;
+        if (lane < 24u)
+        {
+            uint hx = select(lane < 16u, baseX + lx, select(lane < 20u, baseX - 1u, baseX + 8u));
+            uint hy = select(lane < 8u,  baseY - 1u, select(lane < 16u, baseY + 4u, baseY + (lane & 3u)));
+            bnH  = mad(bentNormTex.Load(int3(hx, hy, 0)).xyz, 2.0f, -1.0f);
+            lenH = length(bnH);
+        }
+
+        uint   rLane  = min(lane + 1u, 31u);
+        uint   rHalo  = 20u + ly;
+        float3 bnR    = select(lx < 7u, WaveReadLaneAt(bnC,  rLane), WaveReadLaneAt(bnH,  rHalo));
+        float  lenR   = select(lx < 7u, WaveReadLaneAt(lenC, rLane), WaveReadLaneAt(lenH, rHalo));
+        float  wR     = select(dot(bnR, N) > 0.0f, 0.800000012f, 0.0f);
+        bnSum    = mad(bnR,  wR, bnSum);
+        bnLenSum = mad(lenR, wR, bnLenSum);
+        bnWSum  += wR;
+
+        uint   lLane  = lane - select(lx > 0u, 1u, 0u);
+        uint   lHalo  = 16u + ly;
+        float3 bnL    = select(lx > 0u, WaveReadLaneAt(bnC,  lLane), WaveReadLaneAt(bnH,  lHalo));
+        float  lenL   = select(lx > 0u, WaveReadLaneAt(lenC, lLane), WaveReadLaneAt(lenH, lHalo));
+        float  wL     = select(dot(bnL, N) > 0.0f, 0.800000012f, 0.0f);
+        bnSum    = mad(bnL,  wL, bnSum);
+        bnLenSum = mad(lenL, wL, bnLenSum);
+        bnWSum  += wL;
+
+        uint   dLane  = min(lane + 8u, 31u);
+        uint   dHalo  = 8u + lx;
+        float3 bnD    = select(ly < 3u, WaveReadLaneAt(bnC,  dLane), WaveReadLaneAt(bnH,  dHalo));
+        float  lenD   = select(ly < 3u, WaveReadLaneAt(lenC, dLane), WaveReadLaneAt(lenH, dHalo));
+        float  wD     = select(dot(bnD, N) > 0.0f, 0.800000012f, 0.0f);
+        bnSum    = mad(bnD,  wD, bnSum);
+        bnLenSum = mad(lenD, wD, bnLenSum);
+        bnWSum  += wD;
+
+        uint   uLane  = lane - select(ly > 0u, 8u, 0u);
+        float3 bnU    = select(ly > 0u, WaveReadLaneAt(bnC,  uLane), bnH);
+        float  lenU   = select(ly > 0u, WaveReadLaneAt(lenC, uLane), lenH);
+        float  wU     = select(dot(bnU, N) > 0.0f, 0.800000012f, 0.0f);
+        bnSum    = mad(bnU,  wU, bnSum);
+        bnLenSum = mad(lenU, wU, bnLenSum);
+        bnWSum  += wU;
+    }
+    else
+    {
+        float3 bnR = mad(bentNormTex.Load(int3(pixX + 1u, pixY,      0)).xyz, 2.0f, -1.0f);
+        float3 bnL = mad(bentNormTex.Load(int3(pixX - 1u, pixY,      0)).xyz, 2.0f, -1.0f);
+        float3 bnD = mad(bentNormTex.Load(int3(pixX,      pixY + 1u, 0)).xyz, 2.0f, -1.0f);
+        float3 bnU = mad(bentNormTex.Load(int3(pixX,      pixY - 1u, 0)).xyz, 2.0f, -1.0f);
+
+        float wR = select(dot(bnR, N) > 0.0f, 0.800000012f, 0.0f);
+        float wL = select(dot(bnL, N) > 0.0f, 0.800000012f, 0.0f);
+        float wD = select(dot(bnD, N) > 0.0f, 0.800000012f, 0.0f);
+        float wU = select(dot(bnU, N) > 0.0f, 0.800000012f, 0.0f);
+
+        bnSum    = mad(bnU, wU, mad(bnD, wD, mad(bnL, wL, mad(bnR, wR, bnC))));
+        bnLenSum = mad(length(bnU), wU, mad(length(bnD), wD, mad(length(bnL), wL, mad(length(bnR), wR, lenC))));
+        bnWSum   = 1.0f + wR + wL + wD + wU;
+    }
+
+    float  invBnW   = 1.0f / bnWSum;
+    float  bentLen  = bnLenSum * invBnW;
     float3 bnDir    = normalize(bnSum);
-    float  bentLen  = bnLenAvg;
 
     float3 shDir   = N;
     float  aoFinal = bentLen;
@@ -547,7 +625,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float2 cbMain224xy = asfloat(cbMain_d[14].xy);
         float  bentPowDef  = asfloat(cbMain_d[31].w);
         float  camScale    = asfloat(cbCam_d[5].y); // +80 .y
-        float  distT       = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
+        float  cam68y      = asfloat(camBuf.Load(camBias + 72u));
+        float  distT       = saturate((0.0500000007f * camScale * cam68y) / linearZ);
         float  pExp        = lerp(cbMain224xy.x, select(isFoliage, cbMain224xy.y, bentPowDef), distT);
         aoFinal            = exp2(pExp * log2(bentLen));
 
@@ -675,7 +754,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         diffIrr = mad(transIrr * transTint, expCur.x, diffIrr);
     }
 
-    // 9. Distant ambient tint, sky fallback, and heightfield tint (computed post-SH to save VGPRs).
+    // 9. Distant ambient tint, sky fallback, and heightfield tint (reconstruct rayDir post-SH to save 3 VGPRs).
+    float4 postCam8  = asfloat(camBuf.Load4(camBias + 8u));
+    float4 postCam24 = asfloat(camBuf.Load4(camBias + 24u));
+    float3 postCam40 = asfloat(camBuf.Load3(camBias + 40u));
+    float4 postCam68 = asfloat(camBuf.Load4(camBias + 68u));
+    float2 postInvWh = asfloat(cbMain_d[1].zw);
+    float2 postUv    = saturate(mad(float2(pix & 65535u), postInvWh, 0.5f * postInvWh));
+    uint2  postFullP = uint2(postCam68.xy * postUv);
+    float2 postNdc   = float2(
+        mad(postCam68.z + postCam68.z, (float)postFullP.x + 0.5f, -1.0f),
+        mad(-(postCam68.w + postCam68.w), (float)postFullP.y + 0.5f, 1.0f));
+    const float3 rayDir      = reconstruct_ray(postNdc, postCam8, postCam24, postCam40);
     const float  foliageMask = select(isFoliage, 1.0f, 0.0f);
     const float3 worldPos    = mad(rayDir, linearZ, -asfloat(cbCam_d[12].xyz));
 
@@ -808,12 +898,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
 
             float3 surfN = N;
-            float  rSq   = roughSq;
+            float  rSq;
             if (sp == 0u)
             {
                 float4 specNR = gbufSpecNormTex.Load(int3(pix, 0));
                 surfN = decode_oct24(specNR.xyz);
                 rSq   = max(0.00100000005f, specNR.w * specNR.w);
+            }
+            else
+            {
+                float roughW   = gbufNormRoughTex.Load(int3(pix, 0)).w;
+                float roughLin = (float)(((uint)(255.0f * roughW)) & 127u) * 0.00787401572f;
+                rSq            = max(0.00100000005f, roughLin * roughLin);
             }
 
             float3 R  = mad(surfN, -2.0f * dot(viewDir, surfN), viewDir);
@@ -879,9 +975,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if (isEvenPix)
     {
         float2 pNdc = float2(
-            mad(cam68.z + cam68.z, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
-            mad(-(cam68.w + cam68.w), (float)((selProbeRaw.x >> 13u) & 8191u) + 0.5f, 1.0f));
-        float pRayZ = mad(cam40.x, pNdc.x, mad(cam40.y, pNdc.y, cam40.z));
+            mad(postCam68.z + postCam68.z, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
+            mad(-(postCam68.w + postCam68.w), (float)((selProbeRaw.x >> 13u) & 8191u) + 0.5f, 1.0f));
+        float pRayZ = mad(postCam40.x, pNdc.x, mad(postCam40.y, pNdc.y, postCam40.z));
         float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), rayDir.z * linearZ);
 
         float invRange = asfloat(cbTile_d[172].w); // +2752 .w

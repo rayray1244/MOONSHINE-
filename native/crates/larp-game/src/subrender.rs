@@ -313,7 +313,9 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         without: Site { rva: 0x43C_3935, old: &[0x0F, 0x85, 0x80, 0x00, 0x00, 0x00] },
         switch: 0xA94_3959,
         all_kinds: 0xDE4F,
-        good_kinds: 0x5C43,
+        // Drops `0x4000 | 0x0400` (Phase 11 water/SSR async compute) which regressed
+        // Native 4K frame times on RTX 5070 (`0x1843`: -0.33 ms vs `0x5C43`, -1.16 ms vs OFF).
+        good_kinds: 0x1843,
         kinds: 0x76B_8FE0,
         handed: CallSite { rva: 0x3D9_5E49, bytes: [0xE8, 0xE2, 0x36, 0x89, 0xFE] },
         contexts: 12,
@@ -457,3 +459,16 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beside_good_kinds_drops_water_and_ssr_phase_bits() {
+        let b = &SUBRENDER.beside;
+        assert_eq!(b.good_kinds, 0x1843);
+        assert_eq!(b.good_kinds & !b.all_kinds, 0, "good_kinds must be a subset of all_kinds");
+        assert_eq!(b.good_kinds & (0x4000 | 0x0400), 0, "Phase 11 water/SSR bits must remain excluded");
+    }
+}

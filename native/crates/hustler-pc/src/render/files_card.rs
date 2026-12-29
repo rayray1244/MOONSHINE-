@@ -63,6 +63,14 @@ const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 /// A texture the card has no room for waits so long for some, and so many bytes of rows wait so at the most.
 const PATIENCE: Duration = Duration::from_secs(10);
 const WAITING: u64 = 128 << 20;
+/// When free space in file heaps reaches this size and at least one third of total capacity,
+/// compact aggressively even while streaming (adapted from Tequila v0.8.2, GPL-3.0-or-later).
+const SEVERE_HOLES: u64 = 256 << 20;
+
+fn severe_holes(all: u64, free: u64) -> bool {
+    free >= SEVERE_HOLES && free.saturating_mul(3) >= all
+}
+
 /// How long the worker sleeps when there is nothing to do, and how often it tidies up.
 const NAP: Duration = Duration::from_millis(100);
 const TIDY: Duration = Duration::from_millis(250);
@@ -749,11 +757,12 @@ impl Card {
                 free += h.bytes - h.used;
                 closing += usize::from(h.closing.is_some());
             }
-            if closing >= if short { 3 } else { 1 } || free < (2 * HEAP[kind]).max(all / if short { 32 } else { 8 }) {
+            let urgent = short || severe_holes(all, free);
+            if closing >= if urgent { 3 } else { 1 } || free < (2 * HEAP[kind]).max(all / if urgent { 32 } else { 8 }) {
                 continue;
             }
             // (Some is lost where the others have it in short stretches.)
-            let full = if short { 7 } else { 6 };
+            let full = if urgent { 7 } else { 6 };
             let fits = |h: &Heap| h.used <= h.bytes / 8 * full && h.used + h.used / 4 <= free - (h.bytes - h.used);
             let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
             let open = |h: &Heap| h.closing.is_none();

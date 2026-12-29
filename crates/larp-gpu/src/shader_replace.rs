@@ -187,25 +187,90 @@ macro_rules! promotion_contract {
             None,
         ])
     };
+    ($stem:literal, no_srvs_tuavs) => {
+        ($stem, [
+            Some(include_str!(concat!("../../../shaders/replace/", $stem, ".cbvs"))),
+            None,
+            Some(include_str!(concat!("../../../shaders/replace/", $stem, ".tsrvs"))),
+            None,
+        ])
+    };
 }
 
 const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
+    promotion_contract!("0184869d6e47e5fa.compute"),
+    promotion_contract!("037ba4fa5aecbf89.compute"),
+    promotion_contract!("0a4eca09cad151c0.compute"),
+    promotion_contract!("117143a278e9a631.compute"),
+    promotion_contract!("11bbed94ee7a3243.compute", no_srvs_tuavs),
+    promotion_contract!("19acd330dacc8f32.pixel", no_srvs_tuavs),
+    promotion_contract!("1cd9bc634417a981.pixel", no_tuavs),
+    promotion_contract!("26cf79a814c4a7c8.compute"),
+    promotion_contract!("2862e80ae0bfbd1f.compute"),
+    promotion_contract!("2af15279e972b948.pixel", no_tuavs),
+    promotion_contract!("2da4beb386509b77.compute"),
     promotion_contract!("2dc364df5d3278b8.compute"),
+    promotion_contract!("2f03a2df10503cef.compute"),
+    promotion_contract!("34992f2b65a789a5.compute"),
     promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("481d8caa494c661c.compute"),
+    promotion_contract!("488b12f581b37bfc.compute"),
     promotion_contract!("48e74d16cbfa45e3.pixel", no_tuavs),
     promotion_contract!("577248728544d74b.compute"),
     promotion_contract!("5cf00dc39042edaf.compute"),
+    promotion_contract!("5d31643ffcd84085.compute"),
+    promotion_contract!("5e197ce95da2d6ad.compute"),
     promotion_contract!("6318f669e4f17d65.pixel", no_tuavs),
+    promotion_contract!("63381c3250b287fa.compute"),
+    promotion_contract!("65de113e23fa4fdd.compute"),
     promotion_contract!("6697dff15287e544.compute"),
     promotion_contract!("6d7fe7745ab9c6d8.compute"),
     promotion_contract!("7168dd781ca7efb9.compute"),
     promotion_contract!("71883e40620a567a.compute"),
+    promotion_contract!("731a39171b568298.compute"),
+    promotion_contract!("756fa3f4e4b4e935.compute"),
+    promotion_contract!("776d835da5ffa646.compute"),
+    promotion_contract!("7c1419b5888b6d38.compute"),
+    promotion_contract!("7c649c422f6208e4.pixel", no_tuavs),
+    promotion_contract!("7e39ed4b99383eeb.pixel", no_tuavs),
+    promotion_contract!("804b342cb4b9d1e9.compute"),
+    promotion_contract!("84eafa50504bc9ef.compute"),
+    promotion_contract!("85f8e9aba7fde2a6.compute"),
+    promotion_contract!("87df99711607dd60.compute"),
+    promotion_contract!("8a7b68076089f7a8.compute"),
+    promotion_contract!("8bbcbda6008eaa37.compute"),
+    promotion_contract!("8cb27ccf2d50c606.compute"),
+    promotion_contract!("90f66a7ce8cd6085.compute"),
+    promotion_contract!("915ed81ea580a276.compute"),
+    promotion_contract!("919bafe017d59512.compute"),
+    promotion_contract!("922e1d0ee1e19a85.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
     promotion_contract!("982f3cccd5c04294.compute"),
+    promotion_contract!("9c6637ef8c1f1d96.compute"),
+    promotion_contract!("a76402b7158613cf.compute"),
+    promotion_contract!("a9a0b814cd938ec0.pixel", no_tuavs),
+    promotion_contract!("ab5455fc6abb804f.compute"),
+    promotion_contract!("b2b1ea29bc3987db.compute"),
+    promotion_contract!("b3077d23eaff71b8.compute"),
+    promotion_contract!("b4939788e50c1ed7.compute"),
+    promotion_contract!("bba90b2f0ff2eada.compute"),
+    promotion_contract!("bc6ca78d5425c179.compute"),
+    promotion_contract!("be6ce5d849d51127.compute"),
+    promotion_contract!("c33149466b5352ed.compute"),
     promotion_contract!("c7feccae4e01e454.compute"),
+    promotion_contract!("c94c4c7b5775cc2b.pixel", no_tuavs),
+    promotion_contract!("ce30cb330ef34306.compute"),
     promotion_contract!("d4f7cbbbf181e452.pixel", no_tuavs),
+    promotion_contract!("d9978c76c746d809.compute"),
+    promotion_contract!("d9fcb8a4425fc59b.pixel", no_tuavs),
+    promotion_contract!("db18772fff8e2c62.compute"),
+    promotion_contract!("dd1a1a8167ae636e.compute"),
     promotion_contract!("df11dcd012cd7382.compute"),
+    promotion_contract!("df3aef23e6df0b24.compute"),
+    promotion_contract!("e5008781a83e9e6d.compute"),
+    promotion_contract!("ede59e0c382bd4d9.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
+    promotion_contract!("fd46520032208bed.compute"),
 ];
 
 /// A usable file of the folder.
@@ -1789,6 +1854,21 @@ fn apply_file(hash: &str, stage: &str, file: &File, host: &mut HostShader) -> bo
         "shader replaced"
     );
     true
+}
+
+/// Whether the folder was opened and has a usable replacement for program `hash` of `stage`.
+/// Returns `false` safely when `open()` has not been called (e.g. isolated unit tests).
+pub fn has_loaded(hash: &str, stage: &str) -> bool {
+    let Some(folder) = FOLDER.get().and_then(|f| f.as_ref().ok()) else {
+        return false;
+    };
+    let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+        return false;
+    };
+    let Some(hash) = ReplacementHash::parse(hash) else {
+        return false;
+    };
+    folder.active((hash, stage), crate::host::shadow_od()).is_some()
 }
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.

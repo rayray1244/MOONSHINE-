@@ -74,6 +74,8 @@ static QUAD_MASK_BINDINGS: LazyLock<Bindings> = LazyLock::new(|| Bindings {
     samplers: Vec::new(),
     halves: Vec::new(),
     slot_entries: Vec::new(),
+    all_slot_tables: Vec::new(),
+    rt_counts: false,
 });
 
 /// How a pipeline draws a list of rectangles (three corners each, the fourth follows from them).
@@ -325,7 +327,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), all_slot_tables: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -1758,7 +1760,7 @@ pub(crate) mod tests {
     /// Without a card: only who makes it, and how.
     #[test]
     fn a_draw_that_waits_hurries_the_thread_that_makes_it() {
-        let plan = || Arc::new(Plan { slot_entries: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 });
+        let plan = || Arc::new(Plan { slot_entries: Vec::new(), all_slot_tables: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 });
         let made = || Arc::new(Made::new(plan(), None, Rectangles::No, None, NAMELESS));
         // SAFETY: this thread's own.
         let mine = || unsafe { GetThreadPriority(GetCurrentThread()) };
@@ -1817,7 +1819,7 @@ pub(crate) mod tests {
         let mut took = [Vec::new(), Vec::new()];
         for n in 0..20 {
             let hurried = n % 2 == 1;
-            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 });
+            let plan = Arc::new(Plan { slot_entries: Vec::new(), all_slot_tables: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 });
             let made = Arc::new(Made::new(plan, None, Rectangles::No, None, NAMELESS));
             made.asked.store(AHEAD, Ordering::Release);
             let (begun, is_begun) = std::sync::mpsc::channel();

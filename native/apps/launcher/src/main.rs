@@ -671,6 +671,14 @@ impl Session {
         if self.windows_10 {
             cmd.env("VODKA_NATIVE_D3D12", self.sdk().join("D3D12"));
         }
+        if let Some(dir) = env::var_os("LARP_SHADER_REPLACE").filter(|v| !v.is_empty()) {
+            cmd.env("LARP_SHADER_REPLACE", dir);
+        } else {
+            let candidate = self.sdk().join("shader-replace");
+            if candidate.is_dir() {
+                cmd.env("LARP_SHADER_REPLACE", candidate);
+            }
+        }
         cmd
     }
 

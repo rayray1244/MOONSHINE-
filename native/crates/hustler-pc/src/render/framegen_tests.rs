@@ -373,7 +373,7 @@ fn xess_framegen_gpu_readback() {
     let chain = state.chain.as_mut().unwrap();
     let window = chain.window;
     chain.change(&gpu.device, RENDER, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-    assert_eq!(chain.targets.len(), BUFFERS as usize);
+    assert_eq!(chain.targets.len(), buffers() as usize);
     for n in 17..21 {
         state.show_with(&planes, Some(Generator::Xess(1)), Some(scene.next(&gpu, n)), true).unwrap();
     }

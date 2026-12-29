@@ -301,7 +301,10 @@ fn make(job: &Job) -> Result<()> {
 /// Itself again for `what`, with the renderer's settings and none that happen to be set here.
 fn again(what: &str, job: &Job) -> Result<Command> {
     let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-    for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("LARP_")) {
+    for (name, _) in std::env::vars_os().filter(|(name, _)| {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        upper.starts_with("LARP_") && upper != "LARP_SHADER_REPLACE"
+    }) {
         command.env_remove(name);
     }
     command.envs(SETTINGS).arg(what).arg(&job.game).arg(&job.pack).arg("--threads").arg(job.threads.to_string());
@@ -393,6 +396,9 @@ fn time_of(seconds: u64) -> String {
 
 /// The parts of `job.work` that are not there yet. `--work settings`: only says the settings.
 fn work(job: &Job) -> Result<()> {
+    if let Err(why) = larp_gpu::shader_replace::open() {
+        eprintln!("[shader-replace] unavailable ({why}); translating without hand-written replacements");
+    }
     let settings = packmake::settings()?;
     if job.work == Path::new("settings") {
         println!("settings: {settings}");

@@ -37,7 +37,7 @@ const FRAMES: u64 = 6;
 /// texture may be evicted under VRAM pressure (`card::short()`), preventing
 /// stale menu/photo/previous-resolution RTs from pushing 12 GB cards into WDDM
 /// shared-memory paging.
-const IDLE_FRAMES: u64 = 240;
+const IDLE_FRAMES: u64 = 90;
 /// Of so many MiB made or given up in one frame the log hears.
 const MANY: u64 = 64;
 /// When so many bytes wait for their frames to pass, they go before the engine makes others ([`Textures::make_room`]).

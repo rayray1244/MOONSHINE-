@@ -4108,7 +4108,7 @@ fn sync_driver_compiler_priority(bulk: bool) {
         use std::collections::HashMap;
         use std::ffi::c_void;
         use std::sync::atomic::AtomicU64;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, NTSTATUS, STATUS_NO_MORE_ENTRIES, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
             Thread32Next,
@@ -4116,13 +4116,22 @@ fn sync_driver_compiler_priority(bulk: bool) {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
         use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
         use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetCurrentProcessId, OpenThread, SetThreadPriority,
+            GetCurrentProcess, GetCurrentProcessId, GetThreadId, OpenThread, SetThreadPriority,
             THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
-            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION, THREAD_SYNCHRONIZE,
+            WaitForSingleObject,
         };
 
         #[link(name = "ntdll", kind = "raw-dylib")]
         unsafe extern "system" {
+            fn NtGetNextThread(
+                process: HANDLE,
+                thread: HANDLE,
+                access: u32,
+                attributes: u32,
+                flags: u32,
+                next: *mut HANDLE,
+            ) -> NTSTATUS;
             fn NtQueryInformationThread(
                 thread: *mut c_void,
                 class: u32,
@@ -4177,27 +4186,61 @@ fn sync_driver_compiler_priority(bulk: bool) {
         let nvcomp = module_range(c"nvgpucomp64.dll");
         let nvwgf = module_range(c"nvwgf2umx.dll");
 
-        // Enumerate all threads belonging to our own process via ToolHelp32.
-        let me = unsafe { GetCurrentProcessId() };
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return;
-        }
+        // Prefer per-process `NtGetNextThread` walk (eliminating system-wide Toolhelp snapshot stalls;
+        // adapted from Tequila #209, mayathaim-hue, GPL-3.0-or-later), falling back to Toolhelp32.
         let mut tids: Vec<u32> = Vec::with_capacity(128);
-        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        if unsafe { Thread32First(snap, &mut entry) } != 0 {
+        let mut walked = false;
+        const WALK_ACCESS: u32 = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
+        for _ in 0..8 {
+            tids.clear();
+            let mut last: HANDLE = std::ptr::null_mut();
             loop {
-                if entry.th32OwnerProcessID == me && entry.th32ThreadID != 0 {
-                    tids.push(entry.th32ThreadID);
-                }
-                entry.dwSize = size_of::<THREADENTRY32>() as u32;
-                if unsafe { Thread32Next(snap, &mut entry) } == 0 {
+                let mut next: HANDLE = std::ptr::null_mut();
+                // SAFETY: walks threads of the current process and closes each previous handle once.
+                let (status, ended) = unsafe {
+                    let status = NtGetNextThread(GetCurrentProcess(), last, WALK_ACCESS, 0, 0, &mut next);
+                    let ended = status != 0 && !last.is_null() && WaitForSingleObject(last, 0) != WAIT_TIMEOUT;
+                    if !last.is_null() {
+                        CloseHandle(last);
+                    }
+                    (status, ended)
+                };
+                if status != 0 {
+                    walked = status == STATUS_NO_MORE_ENTRIES && !ended;
                     break;
                 }
+                let tid = unsafe { GetThreadId(next) };
+                if tid != 0 {
+                    tids.push(tid);
+                }
+                last = next;
+            }
+            if walked {
+                break;
             }
         }
-        unsafe { CloseHandle(snap) };
+        if !walked {
+            tids.clear();
+            let me = unsafe { GetCurrentProcessId() };
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return;
+            }
+            let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            if unsafe { Thread32First(snap, &mut entry) } != 0 {
+                loop {
+                    if entry.th32OwnerProcessID == me && entry.th32ThreadID != 0 {
+                        tids.push(entry.th32ThreadID);
+                    }
+                    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                    if unsafe { Thread32Next(snap, &mut entry) } == 0 {
+                        break;
+                    }
+                }
+            }
+            unsafe { CloseHandle(snap) };
+        }
 
         // UTF-16 prefix for "D3D Background Thread" (D3D12Core.dll background shader compiler pool).
         const D3D_BG_PREFIX: &[u16] = &[

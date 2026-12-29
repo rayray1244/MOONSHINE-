@@ -1,0 +1,5 @@
+# Native root SRVs for 731a39171b568298 (shift <ud_dword>, then <t_reg> <table_slot> <entry> <max_bytes>)
+# Shift word sits in ud[1].w (dword 7), keeping user_data at 8 dwords (ud[1].z = USER_GROUP_BASE).
+shift 7
+128 0 9 1560
+129 1 1 84
