@@ -99,7 +99,7 @@ static const float2 PCSS_RINGS[12] = {
 
 uint table_base(uint t) { return t == 0u ? ud[1].x : ud[1].y; }
 uint list_word(uint t, uint b) { return table_lists.Load(((table_base(t) + b) >> 5u) << 2u); }
-uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
+uint view_shift(uint e) { return (e >> 31u) != 0u ? (e << 4u) : view_shifts.Load(min(e, 2097151u) << 2u); }
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Buffer<uint> heap_buffer(uint i) { Buffer<uint> r = ResourceDescriptorHeap[i]; return r; }
@@ -120,12 +120,21 @@ uint2 cbv_at_index(uint e, uint off)
     return uint2(min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT), min((placed ? (e << 4u) : 0u) + (off & 0xfffffffcu), MAX_BYTE) >> 2u);
 }
 
-uint2 raw_const(uint e, uint sh, uint off) { return uint2(min(e, NULL_SLOT), (off + sh) >> 2u); }
+uint2 raw_const(uint e, uint sh, uint off)
+{
+    bool placed = (e >> 31u) != 0u;
+    uint base = placed ? (e << 4u) : sh;
+    uint slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+    return uint2(slot, (placed ? min(base + off, MAX_BYTE) : (off + base)) >> 2u);
+}
 
 uint2 raw_at(uint e, uint sh, uint off)
 {
-    uint x = off + sh;
-    return uint2(min(e, NULL_SLOT), min(x < sh ? off : x, MAX_BYTE) >> 2u);
+    bool placed = (e >> 31u) != 0u;
+    uint base = placed ? (e << 4u) : sh;
+    uint slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+    uint x = off + base;
+    return uint2(slot, min(x < base ? off : x, MAX_BYTE) >> 2u);
 }
 
 uint view_dword(uint2 w, uint k) { return heap_bab(w.x).Load((w.y + k) << 2u); }

@@ -367,19 +367,21 @@ pub(super) fn legacy_pass() -> blake3::Hash {
     blake3::hash(if crlf { s.replace('\n', "\r\n") } else { s }.as_bytes())
 }
 
+/// Explicit ABI version covering the inline-v2 binding contract across
+/// `pipeline/host.rs`, `draw/inline_bind.rs`, `draw.rs`, and `pipeline.rs`.
+/// Bump this when the inline-v2 runtime/root-signature ABI changes.
+const INLINE_V2_ABI_VERSION: u32 = 1;
+
 fn stage_identity(bytes: &[u8], base: &HostShader, dxil: &[u8]) -> [u8; 32] {
     static PASS: OnceLock<blake3::Hash> = OnceLock::new();
     let mut h = blake3::Hasher::new();
     h.update(
         PASS.get_or_init(|| {
             let mut h = blake3::Hasher::new();
+            h.update(&INLINE_V2_ABI_VERSION.to_le_bytes());
             for source in [
                 include_str!("inline_v2.rs"),
                 include_str!("inline_v2/dxil.rs"),
-                include_str!("host.rs"),
-                include_str!("../draw/inline_bind.rs"),
-                include_str!("../draw.rs"),
-                include_str!("../pipeline.rs"),
             ] {
                 h.update(blake3::hash(source.as_bytes()).as_bytes());
             }

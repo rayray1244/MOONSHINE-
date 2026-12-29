@@ -124,8 +124,9 @@ struct View { uint slot; uint shift; };
 View view_of(uint e)
 {
     View v;
-    v.slot = min(e, NULL_SLOT);
-    v.shift = view_shifts.Load(min(e, 2097151u) << 2u);
+    bool placed = (e >> 31u) != 0u;
+    v.slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+    v.shift = placed ? (e << 4u) : view_shifts.Load(min(e, 2097151u) << 2u);
     return v;
 }
 uint at(View v, uint off) { uint b = off + v.shift; return min(b < v.shift ? off : b, MAX_BYTE); }

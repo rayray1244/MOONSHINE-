@@ -67,5 +67,10 @@ windows = { workspace = true, features = [
 [dev-dependencies]
 windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 
+[features]
+# Periodically flush LLVM PGO counters during -Cprofile-generate training runs
+# (prefer `--cfg pgo_flush` in RUSTFLAGS so trained symbol hashes match release).
+pgo-flush = []
+
 [lints]
 workspace = true

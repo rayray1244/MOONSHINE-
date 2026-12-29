@@ -7,8 +7,8 @@
 //! A chunk of up to 61,441 bytes takes slots of 4 KiB in a page it shares with others of its kind. A larger one takes whole pages, from an address
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use super::memory::{self, PAGE};
@@ -303,9 +303,74 @@ struct Shared {
     used: u16,
 }
 
+/// Lock-free atomic committed-page bitmap (1 bit per 64 KiB [`PAGE`]) over the pool's reserved range.
+///
+/// Ordering invariant: bits are set with `Release` *after* `VirtualAlloc(MEM_COMMIT)` succeeds, and
+/// cleared with `Release` *before* `VirtualFree(MEM_DECOMMIT)` is called. Readers use `Acquire` loads.
+struct CommittedMap {
+    base: usize,
+    pages: u32,
+    bits: Box<[AtomicU64]>,
+}
+
+impl CommittedMap {
+    fn new(base: usize, pages: u32) -> CommittedMap {
+        let words = (pages as usize).div_ceil(64);
+        CommittedMap { base, pages, bits: (0..words).map(|_| AtomicU64::new(0)).collect() }
+    }
+
+    fn set_range(&self, page: u32, pages: u32) {
+        if pages == 0 {
+            return;
+        }
+        if pages == 1 {
+            self.bits[(page / 64) as usize].fetch_or(1u64 << (page % 64), Release);
+            return;
+        }
+        for (word, mask) in Kept::masks(page, pages) {
+            self.bits[word].fetch_or(mask, Release);
+        }
+    }
+
+    fn clear_range(&self, page: u32, pages: u32) {
+        if pages == 0 {
+            return;
+        }
+        if pages == 1 {
+            self.bits[(page / 64) as usize].fetch_and(!(1u64 << (page % 64)), Release);
+            return;
+        }
+        for (word, mask) in Kept::masks(page, pages) {
+            self.bits[word].fetch_and(!mask, Release);
+        }
+    }
+
+    fn is_committed_range(&self, address: u64, len: u64) -> bool {
+        if len == 0 || self.pages == 0 {
+            return false;
+        }
+        let base = self.base as u64;
+        let Some(end) = address.checked_add(len) else {
+            return false;
+        };
+        let pool_end = base.saturating_add(u64::from(self.pages) * PAGE as u64);
+        if address < base || end > pool_end {
+            return false;
+        }
+        let first = ((address - base) / PAGE as u64) as u32;
+        let last = ((end - 1 - base) / PAGE as u64) as u32;
+        let pages = last - first + 1;
+        if pages == 1 {
+            return self.bits[(first / 64) as usize].load(Acquire) & (1u64 << (first % 64)) != 0;
+        }
+        Kept::masks(first, pages).all(|(word, mask)| self.bits[word].load(Acquire) & mask == mask)
+    }
+}
+
 struct Pool {
     at: usize,
     pages: u32,
+    committed: Arc<CommittedMap>,
     free: Free,
     kept: Kept,
     blocks: BTreeMap<u32, Block>,
@@ -336,6 +401,7 @@ impl Pool {
         Pool {
             at,
             pages,
+            committed: Arc::new(CommittedMap::new(at, pages)),
             free: Free::new(pages),
             kept: Kept::new(pages, (KEPT / PAGE) as u32),
             blocks: BTreeMap::new(),
@@ -385,10 +451,13 @@ impl Pool {
             self.counts.no_room += 1;
             return None;
         };
-        if !self.kept.take(page, pages) && !memory::commit(self.address(page), pages as usize * PAGE) {
-            self.free.give(page, order);
-            self.counts.no_room += 1;
-            return None;
+        if !self.kept.take(page, pages) {
+            if !memory::commit(self.address(page), pages as usize * PAGE) {
+                self.free.give(page, order);
+                self.counts.no_room += 1;
+                return None;
+            }
+            self.committed.set_range(page, pages);
         }
         self.charge(pages);
         Some(page)
@@ -407,7 +476,11 @@ impl Pool {
 
     fn rest(&mut self, page: u32, order: usize, pages: u32) {
         let at = self.at;
-        self.kept.give(page, pages, |page, pages| memory::empty(at + page as usize * PAGE, pages as usize * PAGE));
+        let committed = &self.committed;
+        self.kept.give(page, pages, |page, pages| {
+            committed.clear_range(page, pages);
+            memory::empty(at + page as usize * PAGE, pages as usize * PAGE);
+        });
         self.free.give(page, order);
     }
 
@@ -580,8 +653,14 @@ mod place {
 }
 
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+static COMMITTED: OnceLock<Arc<CommittedMap>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
+
+/// Whether `[address, address + len)` lies inside the streamed pool and every covering 64 KiB page is committed.
+pub(crate) fn is_committed_range(address: u64, len: u64) -> bool {
+    COMMITTED.get().is_some_and(|map| map.is_committed_range(address, len))
+}
 
 /// What the pool has to know from others.
 pub struct Asked {
@@ -634,7 +713,13 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             tracing::info!("streamed memory: the engine aims for {} MiB, in a pool of {} MiB", target >> 20, budget >> 20);
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
-        POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
+        let pool = Pool::new(at, bytes, figures, awaited);
+        let committed = Arc::clone(&pool.committed);
+        let ok = POOL.set(Mutex::new(pool)).is_ok();
+        if ok {
+            let _ = COMMITTED.set(committed);
+        }
+        ok
     }
 }
 

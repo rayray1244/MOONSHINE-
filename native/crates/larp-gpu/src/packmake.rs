@@ -24,6 +24,14 @@ use crate::shader_replace::{fingerprint, stage_name};
 /// and never applying hand-written replacements to these two hashes.
 const SUN_TILES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
 
+/// Hashes of the sun shadow tile programs excluded from binding promotion and replacements.
+pub fn sun_tiles() -> BTreeSet<u64> {
+    SUN_TILES
+        .iter()
+        .map(|h| u64::from_str_radix(h, 16).expect("valid 16-hex SUN_TILES hash"))
+        .collect()
+}
+
 /// Places of the stages in the pack.
 const PLACES: [&str; 5] = ["quad", "vertex", "pixel", "compute", "mesh"];
 const QUAD: u8 = 0;
@@ -47,8 +55,9 @@ pub struct Made {
 /// What became of the programs, for the log.
 pub type Counts = BTreeMap<String, usize>;
 
-/// The settings programs are made with, asked of the card. Made under others a program is another one.
-pub fn settings() -> Result<String> {
+/// Adapter LUID and core translator settings (without `shader-replace` or `sun-heap`),
+/// used to decide whether an existing `render.pack` can be updated incrementally.
+pub fn core_settings() -> Result<String> {
     crate::shader_cache::prepare_host_for_cache()?;
     // SAFETY: this process keeps the selected hardware device alive.
     let id = unsafe { crate::host::offline_host()?.device.GetAdapterLuid() };
@@ -56,9 +65,34 @@ pub fn settings() -> Result<String> {
     if std::env::var("VODKA_NATIVE_ADAPTER").is_ok_and(|wanted| wanted != adapter) {
         return Err("The graphics adapter changed during preparation. Retry prepare.".into());
     }
+    Ok(format!("{adapter} {}", crate::shader_cache::settings()))
+}
+
+/// The settings programs are made with, asked of the card. Made under others a program is another one.
+pub fn settings() -> Result<String> {
+    let core = core_settings()?;
     let _ = crate::shader_replace::open();
     let rep = blake3::Hash::from_bytes(crate::shader_replace::identity()).to_hex();
-    Ok(format!("{adapter} {} rep:{} sun-heap", crate::shader_cache::settings(), &rep[..16]))
+    Ok(format!("{core} rep:{} sun-heap", &rep[..16]))
+}
+
+/// Per-hash digests of `larp_shader::emit::rules_for` for every program with non-empty
+/// per-hash rules (truncated to the first 8 bytes of the BLAKE3 digest).
+pub fn rules_digests(game: &BTreeMap<u64, &[u8]>, threads: usize) -> BTreeMap<u64, [u8; 8]> {
+    let items: Vec<(u64, &[u8])> = game.iter().map(|(&hash, &container)| (hash, container)).collect();
+    let results = on_threads(
+        &items,
+        threads,
+        |&(_, container)| container.len(),
+        |&(hash, container)| {
+            let digest = larp_shader::emit::rules_for(container);
+            (digest != [0u8; 32]).then(|| {
+                let short: [u8; 8] = digest[..8].try_into().expect("8 of 32 bytes");
+                (hash, short)
+            })
+        },
+    );
+    results.into_iter().flatten().collect()
 }
 
 fn plain() -> Form {
@@ -172,6 +206,9 @@ fn translated(container: &[u8], quad: bool) -> Result<(HostShader, Vec<u8>)> {
 fn on_threads<T: Sync, R: Send + Sync, K: Ord>(
     items: &[(u64, T)], threads: usize, cost: impl Fn(&(u64, T)) -> K, f: impl Fn(&(u64, T)) -> R + Sync,
 ) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
     let mut jobs: Vec<_> = (0..items.len()).collect();
     jobs.sort_by_cached_key(|&i| (Reverse(cost(&items[i])), items[i].0));
     let results: Vec<_> = items.iter().map(|_| OnceLock::new()).collect();
@@ -416,32 +453,97 @@ pub fn write(to: &Path, mut programs: Vec<Made>) -> Result<()> {
     has(to, programs.len())
 }
 
+/// Opens `path` as a pack and returns its program count if it exists and is structurally valid.
+pub fn pack_len(path: &Path) -> Result<Option<usize>> {
+    Ok(Pack::open(path).map_err(at(path))?.map(|pack| pack.len()))
+}
+
+/// Whether a `base` pack entry must be skipped given `exclude_hashes` and `exclude_pairs`.
+/// Joined mesh halves are stored under `mesh_hash ^ link_key` (not raw `mesh_hash`), so any
+/// non-empty `exclude_pairs` drops all joined-half entries (`form & 2 != 0`) from `base` and
+/// lets freshly built halves in `inputs` replace them cleanly.
+fn excluded_from_base(
+    key: crate::native_pack::Key,
+    exclude_hashes: &BTreeSet<u64>,
+    drop_joined: bool,
+) -> bool {
+    exclude_hashes.contains(&key.0) || (drop_joined && (key.2.number() & 2) != 0)
+}
+
+/// Opens `path` as a pack and returns `(total_entries, kept_entries)` under the same exclusion
+/// filter used by [`join_excluding`].
+pub fn inspect_base(
+    path: &Path,
+    exclude_hashes: &BTreeSet<u64>,
+    exclude_pairs: &BTreeSet<(u64, u64)>,
+) -> Result<Option<(usize, usize)>> {
+    let Some(pack) = Pack::open(path).map_err(at(path))? else {
+        return Ok(None);
+    };
+    let drop_joined = !exclude_pairs.is_empty();
+    let total = pack.len();
+    let kept = pack
+        .keys()
+        .filter(|&key| !excluded_from_base(key, exclude_hashes, drop_joined))
+        .count();
+    Ok(Some((total, kept)))
+}
+
 /// One pack of several, and how many programs it has. A program that is in more than one is taken from the first. Each program's code is
 /// compared with its check on the way.
 pub fn join(to: &Path, from: &[PathBuf]) -> Result<usize> {
-    let mut packs = Vec::new();
-    for path in from {
-        packs.push(Pack::open(path).map_err(at(path))?.ok_or_else(|| format!("{}: it is not there", path.display()))?);
+    join_excluding(to, from, None)
+}
+
+/// One pack of several, optionally reusing unchanged entries from `base`.
+/// Entries from `inputs` are taken first (first-wins), then entries from `base` are copied
+/// skipping any entry whose `hash` is in `exclude_hashes` and (when `exclude_pairs` is non-empty)
+/// any joined-half entry (`form & 2 != 0`) so deleted replacements or removed pairs never leak.
+pub fn join_excluding(
+    out: &Path,
+    inputs: &[PathBuf],
+    base: Option<(&Path, &BTreeSet<u64>, &BTreeSet<(u64, u64)>)>,
+) -> Result<usize> {
+    let mut sources: Vec<(&Path, Pack)> = Vec::with_capacity(inputs.len() + usize::from(base.is_some()));
+    for path in inputs {
+        let pack = Pack::open(path)
+            .map_err(at(path))?
+            .ok_or_else(|| format!("{}: it is not there", path.display()))?;
+        sources.push((path.as_path(), pack));
     }
     let mut all = BTreeMap::new();
-    for (i, pack) in packs.iter().enumerate() {
+    for (i, (_, pack)) in sources.iter().enumerate() {
         for key in pack.keys() {
             all.entry((key.0, key.1, key.2.number())).or_insert((i, key));
         }
     }
+    if let Some((base_path, exclude_hashes, exclude_pairs)) = base {
+        let base_pack = Pack::open(base_path)
+            .map_err(at(base_path))?
+            .ok_or_else(|| format!("{}: it is not there", base_path.display()))?;
+        let base_idx = sources.len();
+        let drop_joined = !exclude_pairs.is_empty();
+        for key in base_pack.keys() {
+            if excluded_from_base(key, exclude_hashes, drop_joined) {
+                continue;
+            }
+            all.entry((key.0, key.1, key.2.number())).or_insert((base_idx, key));
+        }
+        sources.push((base_path, base_pack));
+    }
     let mut list = Writer::new(all.len());
     for (&of, &(i, key)) in &all {
-        let (mark, check, bindings, code) = packs[i].sizes(key).expect("its own key");
+        let (mark, check, bindings, code) = sources[i].1.sizes(key).expect("its own key");
         list.add(of, mark, check, bindings, code);
     }
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(to).map_err(at(to))?);
-    out.write_all(&list.list).map_err(at(to))?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(out).map_err(at(out))?);
+    writer.write_all(&list.list).map_err(at(out))?;
     for &(i, key) in all.values() {
-        out.write_all(&packs[i].face(key).unwrap_or_default()).map_err(at(to))?;
-        out.write_all(&packs[i].code(key).map_err(at(&from[i]))?).map_err(at(to))?;
+        writer.write_all(&sources[i].1.face(key).unwrap_or_default()).map_err(at(out))?;
+        writer.write_all(&sources[i].1.code(key).map_err(at(sources[i].0))?).map_err(at(out))?;
     }
-    out.into_inner().map_err(|e| at(to)(e.into_error()))?.sync_all().map_err(at(to))?;
-    has(to, all.len())?;
+    writer.into_inner().map_err(|e| at(out)(e.into_error()))?.sync_all().map_err(at(out))?;
+    has(out, all.len())?;
     Ok(all.len())
 }
 
@@ -595,5 +697,142 @@ mod tests {
         assert_eq!(pairs(&list), Ok(BTreeSet::from([(1, 2), (8, 9)])));
         assert_eq!(pairs(&list[..list.len() - 3]), Ok(BTreeSet::from([(1, 2)])));
         assert!(pairs(b"something else").is_err());
+    }
+
+    #[test]
+    fn join_excluding_matches_clean_join_bit_for_bit_across_add_edit_delete_and_half_removal() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("packmake-excl-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let joined_form = Form::joined(false).number();
+        let entry = |hash: u64, stage: u8, form: u8, bindings: &[u8], code: &[u8]| Made {
+            hash,
+            stage,
+            form,
+            mark: [stage ^ form; 16],
+            bindings: bindings.to_vec(),
+            code: code.to_vec(),
+        };
+
+        // Initial base pack:
+        // - compute 0x10 (unchanged)
+        // - pixel 0x20 + quad 0x20 (will be edited)
+        // - compute 0x30 (will be deleted, e.g. deleted .interface replacement)
+        // - mesh 0x40 + pixel 0x50 + joined pair (0x40 ^ 0xdead, 0x50) (kept pair)
+        // - mesh 0x60 + pixel 0x70 + joined pair (0x60 ^ 0xbeef, 0x70) (pair will be removed)
+        let base_entries = vec![
+            entry(0x10, 3, 0, b"b10", b"DXBC c10"),
+            entry(0x20, PIXEL, 0, b"b20-old", b"DXBC p20-old"),
+            entry(0x20, QUAD, 0, b"q20-old", b"DXBC q20-old"),
+            entry(0x30, 3, 0, b"b30-del", b"DXBC c30-deleted"),
+            entry(0x40, MESH, 0, b"b40", b"DXBC m40"),
+            entry(0x50, PIXEL, 0, b"b50", b"DXBC p50"),
+            entry(0x40 ^ 0xdead, MESH, joined_form, b"", b"DXBC m40-half"),
+            entry(0x50, PIXEL, joined_form, b"", b"DXBC p50-half"),
+            entry(0x60, MESH, 0, b"b60", b"DXBC m60"),
+            entry(0x70, PIXEL, 0, b"b70", b"DXBC p70"),
+            entry(0x60 ^ 0xbeef, MESH, joined_form, b"", b"DXBC m60-half-removed"),
+            entry(0x70, PIXEL, joined_form, b"", b"DXBC p70-half-removed"),
+        ];
+        let base_pack = folder.join("base.pack");
+        write(&base_pack, base_entries).unwrap();
+        assert_eq!(pack_len(&base_pack), Ok(Some(12)));
+
+        // Delta inputs:
+        // - edited pixel 0x20 (+ quad)
+        // - added compute 0x80
+        // - deleted 0x30 is ABSENT from delta_programs (must NOT leak from base!)
+        // - fresh halves.pack with ONLY kept pair (0x40, 0x50) and newly added pair (0x40, 0x70)
+        let delta_programs = folder.join("delta.pack");
+        write(&delta_programs, vec![
+            entry(0x20, PIXEL, 0, b"b20-new", b"DXBC p20-new"),
+            entry(0x20, QUAD, 0, b"q20-new", b"DXBC q20-new"),
+            entry(0x80, 3, 0, b"b80-add", b"DXBC c80-added"),
+        ]).unwrap();
+        let fresh_halves = folder.join("halves.pack");
+        write(&fresh_halves, vec![
+            entry(0x40 ^ 0xdead, MESH, joined_form, b"", b"DXBC m40-half"),
+            entry(0x50, PIXEL, joined_form, b"", b"DXBC p50-half"),
+            entry(0x40 ^ 0xcafe, MESH, joined_form, b"", b"DXBC m40-half-p70"),
+            entry(0x70, PIXEL, joined_form, b"", b"DXBC p70-half-new"),
+        ]).unwrap();
+
+        let exclude_hashes = BTreeSet::from([0x20, 0x30, 0x80]);
+        let exclude_pairs = BTreeSet::from([(0x60, 0x70)]);
+
+        // Inspect base counts: 12 total, excluding 0x20(2) + 0x30(1) + all 4 joined halves = 5 kept.
+        assert_eq!(inspect_base(&base_pack, &exclude_hashes, &exclude_pairs), Ok(Some((12, 5))));
+
+        let incremental_out = folder.join("incremental.pack");
+        let inc_count = join_excluding(
+            &incremental_out,
+            &[fresh_halves.clone(), delta_programs.clone()],
+            Some((&base_pack, &exclude_hashes, &exclude_pairs)),
+        ).unwrap();
+
+        // Build exact clean reference pack from scratch using `join`.
+        let clean_all = folder.join("clean_all.pack");
+        write(&clean_all, vec![
+            entry(0x10, 3, 0, b"b10", b"DXBC c10"),
+            entry(0x20, PIXEL, 0, b"b20-new", b"DXBC p20-new"),
+            entry(0x20, QUAD, 0, b"q20-new", b"DXBC q20-new"),
+            entry(0x40, MESH, 0, b"b40", b"DXBC m40"),
+            entry(0x50, PIXEL, 0, b"b50", b"DXBC p50"),
+            entry(0x60, MESH, 0, b"b60", b"DXBC m60"),
+            entry(0x70, PIXEL, 0, b"b70", b"DXBC p70"),
+            entry(0x80, 3, 0, b"b80-add", b"DXBC c80-added"),
+        ]).unwrap();
+        let clean_out = folder.join("clean.pack");
+        let clean_count = join(&clean_out, &[fresh_halves, clean_all]).unwrap();
+
+        assert_eq!(inc_count, clean_count);
+        assert_eq!(inc_count, 12);
+        // Bit-for-bit parity!
+        assert_eq!(
+            std::fs::read(&incremental_out).unwrap(),
+            std::fs::read(&clean_out).unwrap(),
+        );
+
+        // Verify deleted entry and removed mesh half are truly absent.
+        let pack = Pack::open(&incremental_out).unwrap().unwrap();
+        assert!(pack.code((0x30, 3, plain())).is_err());
+        assert!(pack.code((0x60 ^ 0xbeef, MESH, Form::joined(false))).is_err());
+        assert_eq!(pack.code((0x20, PIXEL, plain())).unwrap(), b"DXBC p20-new");
+        assert_eq!(pack.code((0x80, 3, plain())).unwrap(), b"DXBC c80-added");
+        assert_eq!(pack.code((0x40 ^ 0xcafe, MESH, Form::joined(false))).unwrap(), b"DXBC m40-half-p70");
+        drop(pack);
+
+        // When exclude_pairs is EMPTY, unchanged joined halves in base are preserved.
+        let keep_halves_out = folder.join("keep_halves.pack");
+        let kept_count = join_excluding(
+            &keep_halves_out,
+            &[delta_programs],
+            Some((&base_pack, &BTreeSet::from([0x20, 0x30]), &BTreeSet::new())),
+        ).unwrap();
+        assert_eq!(kept_count, 12);
+        let kept_pack = Pack::open(&keep_halves_out).unwrap().unwrap();
+        assert_eq!(kept_pack.code((0x60 ^ 0xbeef, MESH, Form::joined(false))).unwrap(), b"DXBC m60-half-removed");
+        assert!(kept_pack.code((0x30, 3, plain())).is_err());
+        drop(kept_pack);
+
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn sun_tiles_and_rules_digests_helpers_return_expected_entries() {
+        let tiles = sun_tiles();
+        assert_eq!(tiles.len(), SUN_TILES.len());
+        assert!(tiles.contains(&0x2f03_a2df_1050_3cef));
+        assert!(tiles.contains(&0x9991_e29f_eaa2_6e3e));
+
+        // Invalid/unruled containers produce no rules entries.
+        let empty = rules_digests(&BTreeMap::new(), 1);
+        assert!(empty.is_empty());
+        let dummy = BTreeMap::from([(1u64, &b"not-a-dxbc-container"[..])]);
+        assert!(rules_digests(&dummy, 2).is_empty());
     }
 }

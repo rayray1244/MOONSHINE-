@@ -41,7 +41,7 @@ function fixture() {
   const canvas = { dataset: {} }
   const system = { classList: { toggle: (_, active) => { system.logs = active } } }
   const frame = { dataset: {} }
-  const panes = Object.fromEntries(['Play', 'Servers', 'Settings', 'Saves', 'Mods', 'System'].map(name => ['pane-' + name, { style: {} }]))
+  const panes = Object.fromEntries(['Play', 'Servers', 'Settings', 'Saves', 'Mods', 'System', 'Trophies'].map(name => ['pane-' + name, { style: {} }]))
   const page = label => ({ render: () => label })
   const state = {
     closeDropdown() {}, syncDropdowns() {}, dropdownTarget: field => field,
@@ -49,7 +49,7 @@ function fixture() {
     boot: { platform: { actions: ['benchmark'] } },
     tab: 'Play', subTab: 'Health', icons: {}, canvas, system, panes, frame, calls,
     showPage: (name, smooth) => { state.shown = name + (smooth ? ' smoothly' : '') }, backToTop: () => calls.push('top'), positionProfileBar() {}, fixedPages: () => !!state.fixed, playPageOn: () => !state.noPlay, playEntry: { hidden: false }, playSheet: { hidden: false }, keepNews: () => false, noteNews() {}, positionMarks: () => calls.push('marks'),
-    playPage: page('play'), serversPage: page('servers'), settingsPage: page('settings'), benchmarkPage: page('benchmark'), savesPage: page('saves'),
+    playPage: page('play'), trophiesPage: page('trophies'), serversPage: page('servers'), settingsPage: page('settings'), benchmarkPage: page('benchmark'), savesPage: page('saves'),
     modsPage: page('mods'), systemPage: page('system'), logsPage: page('logs'),
     pathStates: { dataDir: { state: 'ok' } },
     el(id) {
@@ -67,15 +67,15 @@ function fixture() {
     selectedRuntimes: () => ({ pending: [] }), setupChecks: [], t: (text, ...args) => text.replace(/\{(\d+)\}/g, (_, i) => args[i]),
     refreshSettings() {}, refreshDisplays: () => calls.push('displays'),
     refreshRuntimes: () => calls.push('runtimes'),
-    refreshSaveSources: () => calls.push('saves'), refreshMods: () => calls.push('mods'), refreshServers: () => calls.push('servers'),
+    refreshSaveSources: () => calls.push('saves'), refreshMods: () => calls.push('mods'), refreshServers: () => calls.push('servers'), refreshTrophies: () => calls.push('trophies'),
   }
   const ids = runInNewContext(script, state)
-  assert.deepEqual([...runInNewContext('primary', state)], ['Play', 'Servers', 'Settings', 'Saves', 'Mods', 'System'])
+  assert.deepEqual([...runInNewContext('primary', state)], ['Play', 'Servers', 'Settings', 'Saves', 'Mods', 'System', 'Trophies'])
   const original = state.el
   state.badge = {}
   state.tabSystem = { ...original('tab-System'), setAttribute(k, v) { this[k] = v }, removeAttribute(k) { delete this[k] } }
   state.el = id => id === 'nav-badge-system' ? state.badge : id === 'tab-System' ? state.tabSystem : original(id)
-  assert.deepEqual([...ids], ['Play', 'Servers', 'Settings', 'Benchmark', 'Saves', 'Mods', 'System', 'Logs'])
+  assert.deepEqual([...ids], ['Play', 'Trophies', 'Servers', 'Settings', 'Benchmark', 'Saves', 'Mods', 'System', 'Logs'])
   for (const id of ids) assert.equal(state.normalizeTab(id), id)
   return state
 }
@@ -121,11 +121,11 @@ test('all pages are drawn together, and first-run setup hides the view on Play',
   for (const firstRunPending of [false, true]) {
     const s = Object.assign(fixture(), { firstRunPending })
     s.renderPane()
-    assert.deepEqual(Object.values(s.panes).map(pane => pane.innerHTML), ['play', 'servers', 'settings', 'saves', 'mods', 'system'])
+    assert.deepEqual(Object.values(s.panes).map(pane => pane.innerHTML), ['play', 'servers', 'settings', 'saves', 'mods', 'system', 'trophies'])
     assert.equal(s.frame.dataset.home, String(!firstRunPending))
     for (const pane of Object.values(s.panes)) pane.innerHTML = ''
     s.renderPane('Saves', 'Logs')
-    assert.deepEqual(Object.values(s.panes).map(pane => pane.innerHTML), ['', '', '', 'saves', '', ''], 'only a page that is shown')
+    assert.deepEqual(Object.values(s.panes).map(pane => pane.innerHTML), ['', '', '', 'saves', '', '', ''], 'only a page that is shown')
   }
 })
 
@@ -139,7 +139,7 @@ test('a player can hide Play, but first-run setup brings it back', () => {
   const press = key => s.navigate({ key, ctrlKey: true, preventDefault() {} })
   press('3')
   assert.equal(s.tab, 'Saves', 'the shortcuts follow the menu')
-  press('6')
+  press('7')
   assert.equal(s.tab, 'Saves')
   s.firstRunPending = true
   s.renderPane('Play')

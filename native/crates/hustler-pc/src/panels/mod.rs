@@ -31,6 +31,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use hustler_input::{mnk, pad};
+use larp_overlay::Picture;
+use larp_overlay::achievements::{
+    AchievementHub, TOAST_SIZE, ToastAnim, ToastCorner, ToastItem, ToastSettings, apply_alpha,
+    play_chime, toast_origin, toast_picture_scaled,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP};
 
@@ -69,6 +74,8 @@ enum Event {
     Cycle,
     /// The menu was opened or closed, there are more or fewer figures, or the picture has another size.
     Changed,
+    /// An Xbox achievement toast was queued for display.
+    Toast,
     /// A key went down while the menu is open; again and again as long as it is held.
     Key { vk: u8, again: bool },
 }
@@ -91,9 +98,14 @@ pub fn install() {
         Err(e) => tracing::warn!("panels: there are none: {e}"),
     }
     // Settings are loaded before the worker starts.
-    if FIGURES.load(Relaxed) != 0 {
+    if FIGURES.load(Relaxed) != 0 || AchievementHub::global().pending_toast_count() > 0 {
         tell(Event::Changed);
     }
+}
+
+/// Wake the panel thread when an achievement toast is queued.
+pub(crate) fn wake_toast() {
+    tell(Event::Toast);
 }
 
 /// Wake the worker even if a scene script changed an otherwise static menu.
@@ -402,6 +414,9 @@ struct Panels {
     next: Option<Instant>,
     /// The menu, figures and notice. Only two are visible at a time.
     painted: [Option<Arc<Pane>>; 3],
+    /// Xbox-style achievement toast floating above all other panels.
+    toast: ToastOverlay,
+    toast_pane: Option<Arc<Pane>>,
     /// The size of the picture they were painted for.
     picture: [u32; 2],
     failed: bool,
@@ -421,10 +436,18 @@ impl Panels {
         );
         self.progress.start(hidden, render::pipeline_progress);
         loop {
+            let now = Instant::now();
             let event = if self.menu.is_some() {
                 heard.recv_timeout(Self::PADS)
-            } else if let Some(next) = self.next.into_iter().chain(self.advisor.deadline()).chain(self.progress.next).min() {
-                heard.recv_timeout(next.saturating_duration_since(Instant::now()))
+            } else if let Some(next) = self
+                .next
+                .into_iter()
+                .chain(self.advisor.deadline())
+                .chain(self.progress.next)
+                .chain(self.toast.deadline(now))
+                .min()
+            {
+                heard.recv_timeout(next.saturating_duration_since(now))
             } else {
                 heard.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
@@ -568,7 +591,15 @@ impl Panels {
             || old.banner_changed(self.view) || (!menu && progress_changed);
         let move_panel = notice_changed || before.position != self.style.position || before.scale != self.style.scale;
         let figures_due = figures > 0 && (another || move_panel || figures != self.figures || self.next.is_none_or(|next| now >= next));
-        if !menu_changed && !figures_due && !notice_changed && figures == self.figures {
+        let toast_changed = if picture.contains(&0) {
+            false
+        } else if let Some(next_pane) = self.toast.tick(AchievementHub::global(), picture, now, true) {
+            self.toast_pane = next_pane;
+            true
+        } else {
+            false
+        };
+        if !menu_changed && !figures_due && !notice_changed && !toast_changed && figures == self.figures {
             return;
         }
         self.figures = figures;
@@ -607,7 +638,7 @@ impl Panels {
                 self.hud(&numbers.view(all, self.view.limiter(all, generating)))
             };
         }
-        let panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
+        let panes: Vec<_> = self.painted.iter().rev().flatten().chain(self.toast_pane.iter()).cloned().collect();
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);
@@ -691,6 +722,245 @@ fn done(menu: &mut Menu, act: Act) {
     }
     menu.renew(leaves());
     menu.went(key, went);
+}
+
+// ---------------------------------------------------------------------------
+// Xbox achievement toast pane state machine
+// ---------------------------------------------------------------------------
+
+const TOAST_TICK: Duration = Duration::from_millis(16);
+const TOAST_GAP: Duration = Duration::from_millis(300);
+
+struct ActiveToast {
+    item: ToastItem,
+    settings: ToastSettings,
+    started_at: Instant,
+    viewport: [u32; 2],
+    base: Picture,
+    /// Last published `(at, shift_x, shift_y, alpha_u8)`.
+    last_state: Option<([u32; 2], i32, i32, u8)>,
+    /// Cached full-opacity resting pane so the 4.2s hold plateau does zero copies.
+    hold_pane: Option<Arc<Pane>>,
+}
+
+#[derive(Default)]
+struct ToastOverlay {
+    active: Option<ActiveToast>,
+    next_pop_at: Option<Instant>,
+}
+
+impl ToastOverlay {
+    /// Next wake deadline for `Panels::run`:
+    /// - `None` when idle (thread sleeps infinitely)
+    /// - 16 ms (~60 Hz) during the 0.35s slide-in / 0.35s slide-out fades
+    /// - Exact hold-end timestamp during the 4.20s hold plateau (zero wakeups!)
+    /// - Exact gap-end timestamp during the 0.30s inter-toast gap
+    fn deadline(&self, now: Instant) -> Option<Instant> {
+        let Some(active) = &self.active else {
+            return self.next_pop_at;
+        };
+        let elapsed = now.saturating_duration_since(active.started_at).as_secs_f32();
+        if elapsed < ToastAnim::IN_SECS {
+            Some(now + TOAST_TICK)
+        } else if elapsed < ToastAnim::HOLD_END_SECS {
+            let resting_shown = active
+                .last_state
+                .is_some_and(|(_, sx, sy, a)| sx == 0 && sy == 0 && a == 255);
+            if resting_shown {
+                Some(active.started_at + Duration::from_secs_f32(ToastAnim::HOLD_END_SECS))
+            } else {
+                Some(now)
+            }
+        } else {
+            Some(now + TOAST_TICK)
+        }
+    }
+
+    /// Advance the toast state machine. Returns `Some(pane)` only when the
+    /// displayed toast pane changes (new frame, resting hold arrival, or clear).
+    fn tick(
+        &mut self,
+        hub: &AchievementHub,
+        viewport: [u32; 2],
+        now: Instant,
+        play_audio: bool,
+    ) -> Option<Option<Arc<Pane>>> {
+        if self.active.is_none() {
+            if let Some(at) = self.next_pop_at
+                && now < at
+            {
+                return None;
+            }
+            let item = hub.pop_next_toast()?;
+            let settings = hub.reload_settings();
+            if play_audio && settings.sound {
+                play_chime(item.rare, settings.volume);
+            }
+            let Some(display_scale) = toast_display_scale(viewport, settings.scale) else {
+                self.next_pop_at = (hub.pending_toast_count() > 0).then_some(now + TOAST_GAP);
+                return None;
+            };
+            let base = toast_picture_scaled(&item, &settings, display_scale);
+            self.active = Some(ActiveToast {
+                item,
+                settings,
+                started_at: now,
+                viewport,
+                base,
+                last_state: None,
+                hold_pane: None,
+            });
+            self.next_pop_at = None;
+        }
+
+        let active = self.active.as_mut().expect("active toast populated above");
+        let elapsed = now.saturating_duration_since(active.started_at).as_secs_f32();
+        let (alpha, slide, done) = ToastAnim::sample(elapsed);
+        if done {
+            self.active = None;
+            self.next_pop_at = (hub.pending_toast_count() > 0).then_some(now + TOAST_GAP);
+            return Some(None);
+        }
+
+        if active.viewport != viewport {
+            if let Some(display_scale) = toast_display_scale(viewport, active.settings.scale) {
+                active.base = toast_picture_scaled(&active.item, &active.settings, display_scale);
+                active.viewport = viewport;
+                active.last_state = None;
+                active.hold_pane = None;
+            } else {
+                return active.last_state.take().map(|_| None);
+            }
+        }
+
+        let alpha_u8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let placed = (alpha_u8 > 0).then(|| {
+            toast_placement(
+                viewport,
+                [active.base.width, active.base.height],
+                active.settings.corner,
+                slide,
+            )
+        }).flatten();
+
+        let Some((at, shift_x, shift_y)) = placed else {
+            return active.last_state.take().map(|_| None);
+        };
+
+        let state = (at, shift_x, shift_y, alpha_u8);
+        if active.last_state == Some(state) {
+            return None;
+        }
+        active.last_state = Some(state);
+
+        if shift_x == 0 && shift_y == 0 && alpha_u8 == 255 {
+            let pane = active
+                .hold_pane
+                .get_or_insert_with(|| {
+                    Arc::new(Pane {
+                        at,
+                        size: [active.base.width, active.base.height],
+                        texels: figures::texels(&active.base),
+                    })
+                })
+                .clone();
+            return Some(Some(pane));
+        }
+
+        let pic = compose_toast_picture(&active.base, shift_x, shift_y, alpha);
+        Some(Some(Arc::new(Pane {
+            at,
+            size: [pic.width, pic.height],
+            texels: figures::texels(&pic),
+        })))
+    }
+}
+
+fn toast_display_scale(viewport: [u32; 2], user_scale_pct: u16) -> Option<f32> {
+    let [vw, vh] = viewport;
+    if vw == 0 || vh == 0 {
+        return None;
+    }
+    let user_scale = f32::from(user_scale_pct.clamp(75, 150)) / 100.0;
+    let base = vh as f32 / 720.0;
+    let max_w = (vw as f32 * 0.90) / (TOAST_SIZE.width * user_scale);
+    let max_h = (vh as f32 * 0.40) / (TOAST_SIZE.height * user_scale);
+    let display_scale = base.min(max_w).min(max_h);
+    if !display_scale.is_finite() || display_scale <= 0.0 {
+        return None;
+    }
+    let final_scale = (user_scale * display_scale).clamp(0.5, 4.0);
+    let pw = (TOAST_SIZE.width * final_scale).round() as u32;
+    let ph = (TOAST_SIZE.height * final_scale).round() as u32;
+    if pw == 0 || ph == 0 || pw > vw || ph > vh {
+        return None;
+    }
+    Some(display_scale)
+}
+
+fn toast_placement(
+    viewport: [u32; 2],
+    picture: [u32; 2],
+    corner: ToastCorner,
+    slide_offset_frac: f32,
+) -> Option<([u32; 2], i32, i32)> {
+    let [vw, vh] = viewport;
+    let [pw, ph] = picture;
+    if pw == 0 || ph == 0 || pw > vw || ph > vh {
+        return None;
+    }
+    let (ox, oy) = toast_origin(corner, (vw, vh), (pw, ph), slide_offset_frac);
+    if ox + pw as i32 <= 0 || ox >= vw as i32 || oy + ph as i32 <= 0 || oy >= vh as i32 {
+        return None;
+    }
+    let x = ox.clamp(0, (vw - pw) as i32) as u32;
+    let y = oy.clamp(0, (vh - ph) as i32) as u32;
+    Some(([x, y], ox - x as i32, oy - y as i32))
+}
+
+fn compose_toast_picture(base: &Picture, shift_x: i32, shift_y: i32, alpha: f32) -> Picture {
+    if shift_x == 0 && shift_y == 0 {
+        let mut pic = base.clone();
+        apply_alpha(&mut pic, alpha);
+        return pic;
+    }
+    let w = base.width as usize;
+    let h = base.height as usize;
+    let mut pixels = vec![[0u8; 3]; w * h];
+    let mut alpha_plane = vec![0u8; w * h];
+    let wi = base.width as i32;
+    let hi = base.height as i32;
+
+    let dy_start = shift_y.max(0).min(hi);
+    let dy_end = (hi + shift_y).max(0).min(hi);
+    let dx_start = shift_x.max(0).min(wi);
+    let dx_end = (wi + shift_x).max(0).min(wi);
+
+    if dx_start < dx_end && dy_start < dy_end {
+        let copy_w = (dx_end - dx_start) as usize;
+        let dst_x = dx_start as usize;
+        let src_x = (dx_start - shift_x) as usize;
+        for dy in dy_start..dy_end {
+            let sy = (dy - shift_y) as usize;
+            let dy_u = dy as usize;
+            let src_off = sy * w + src_x;
+            let dst_off = dy_u * w + dst_x;
+            pixels[dst_off..dst_off + copy_w]
+                .copy_from_slice(&base.pixels[src_off..src_off + copy_w]);
+            alpha_plane[dst_off..dst_off + copy_w]
+                .copy_from_slice(&base.alpha[src_off..src_off + copy_w]);
+        }
+    }
+
+    let mut pic = Picture {
+        width: base.width,
+        height: base.height,
+        pixels,
+        alpha: alpha_plane,
+        corner: base.corner,
+    };
+    apply_alpha(&mut pic, alpha);
+    pic
 }
 
 #[cfg(test)]
@@ -852,5 +1122,77 @@ mod tests {
         // Menu header is 46.0 em wide with 1.2 em margin; left-aligned "Settings" (~6.7 em at 1.45x) ends near x = 8.0.
         let tabs_left = 46.0 - 1.2 - total_header_width;
         assert!(tabs_left >= 8.5, "tabs collide with Settings title: left={tabs_left:.2}");
+    }
+
+    #[test]
+    fn toast_overlay_sleeps_when_idle_holds_without_reraster_and_spaces_queued_toasts() {
+        let hub = AchievementHub::new();
+        let mut toast = ToastOverlay::default();
+        let vp = [2560, 1440];
+        let t0 = Instant::now();
+
+        // Idle: infinite sleep (no deadline) and no pane change.
+        assert!(toast.deadline(t0).is_none());
+        assert!(toast.tick(&hub, vp, t0, false).is_none());
+
+        hub.trigger_test_toast(true);
+        hub.trigger_test_toast(false);
+
+        // t = 0.00s: pops toast #1, alpha = 0 (no pane yet), schedules 16ms animation tick.
+        assert!(toast.tick(&hub, vp, t0, false).is_none());
+        assert!(toast.active.is_some());
+        assert_eq!(toast.deadline(t0), Some(t0 + TOAST_TICK));
+
+        // t = 0.175s: mid slide-in builds a valid Pane fitting strictly inside viewport.
+        let pane_in = toast
+            .tick(&hub, vp, t0 + Duration::from_millis(175), false)
+            .expect("slide-in update")
+            .expect("visible slide-in pane");
+        assert!(pane_in.at[0] + pane_in.size[0] <= vp[0]);
+        assert!(pane_in.at[1] + pane_in.size[1] <= vp[1]);
+        assert_eq!(pane_in.texels.len(), (pane_in.size[0] * pane_in.size[1]) as usize);
+
+        // t = 0.40s: enters hold plateau, publishes resting pane once, then sleeps until 4.55s.
+        let hold_t = t0 + Duration::from_millis(400);
+        let pane_hold = toast
+            .tick(&hub, vp, hold_t, false)
+            .expect("hold update")
+            .expect("visible hold pane");
+        assert_eq!(pane_hold.size, pane_in.size);
+        assert_eq!(
+            toast.deadline(hold_t),
+            Some(t0 + Duration::from_secs_f32(ToastAnim::HOLD_END_SECS))
+        );
+
+        // Throughout 4.2s hold plateau: zero updates and zero re-uploads.
+        for ms in [1000, 2500, 4500] {
+            assert!(toast.tick(&hub, vp, t0 + Duration::from_millis(ms), false).is_none());
+        }
+
+        // t = 4.725s: mid fade-out produces faded pane + 16ms tick.
+        let out_t = t0 + Duration::from_millis(4725);
+        assert!(toast.tick(&hub, vp, out_t, false).expect("fade-out update").is_some());
+        assert_eq!(toast.deadline(out_t), Some(out_t + TOAST_TICK));
+
+        // t = 4.95s: done -> clears pane and schedules 0.3s inter-toast gap for toast #2.
+        let done_t = t0 + Duration::from_millis(4950);
+        assert!(toast.tick(&hub, vp, done_t, false).expect("clear update").is_none());
+        assert_eq!(toast.deadline(done_t), Some(done_t + TOAST_GAP));
+        assert_eq!(hub.pending_toast_count(), 1);
+
+        // During gap: does not pop toast #2 yet.
+        assert!(toast.tick(&hub, vp, done_t + Duration::from_millis(150), false).is_none());
+        assert_eq!(hub.pending_toast_count(), 1);
+
+        // After 300ms gap: pops toast #2.
+        let t2 = done_t + Duration::from_millis(310);
+        assert!(toast.tick(&hub, vp, t2, false).is_none());
+        assert_eq!(hub.pending_toast_count(), 0);
+        assert!(toast.active.is_some());
+
+        // After toast #2 finishes: clears pane and returns to infinite sleep.
+        let end_t = t2 + Duration::from_millis(5000);
+        assert!(toast.tick(&hub, vp, end_t, false).expect("final clear").is_none());
+        assert!(toast.deadline(end_t).is_none());
     }
 }

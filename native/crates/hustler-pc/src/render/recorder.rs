@@ -63,7 +63,7 @@ use super::resources::{self, Name, What};
 use super::slow;
 use super::space::{Space, Wants};
 use super::targets::Targets;
-use super::textures::{Shape, Tex, Textures};
+use super::textures::{RecentTextures, Shape, Tex, Textures};
 use super::views::{BLOCK, Blocks, DrawBuffer, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
 use crate::title::get;
@@ -622,6 +622,8 @@ struct Table {
     cells: Vec<Cell>,
     /// A number no other content has (0: there is no table).
     stamp: u64,
+    /// Number of entries already scanned with `bring()` for `all_slot_tables` under this table's current stamp.
+    brought_all: u32,
     /// The special entries, raw shift mode and location of each set of words.
     words: Vec<(WordsKey, u64)>,
 }
@@ -650,6 +652,9 @@ struct Set {
     values: [u64; 64],
     /// Parameters of `values` that were set for this signature.
     valid: u64,
+    /// Parameters of `values` bound as `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs/SRVs
+    /// (`Kind::Constants` and `Kind::Shader`, excluding `DATA_VOLATILE` `words_root`).
+    static_ro_mask: u64,
     /// The signature builder emits the word blocks first, one per stage.
     /// Index by parameter. A length of u8::MAX means no block is bound.
     lengths: [u8; 2],
@@ -658,14 +663,22 @@ struct Set {
 
 impl Default for Set {
     fn default() -> Self {
-        Set { signature: 0, system: false, values: [0; 64], valid: 0, lengths: [u8::MAX; 2], words: [[0; 64]; 2] }
+        Set {
+            signature: 0,
+            system: false,
+            values: [0; 64],
+            valid: 0,
+            static_ro_mask: 0,
+            lengths: [u8::MAX; 2],
+            words: [[0; 64]; 2],
+        }
     }
 }
 
 impl Set {
     /// Another root signature is set: nothing of its arguments is.
     fn anew(&mut self, signature: usize) {
-        (self.signature, self.system, self.valid, self.lengths) = (signature, false, 0, [u8::MAX; 2]);
+        (self.signature, self.system, self.valid, self.static_ro_mask, self.lengths) = (signature, false, 0, 0, [u8::MAX; 2]);
     }
 
     /// Return true when the list already has this value for this signature.
@@ -678,6 +691,23 @@ impl Set {
         self.valid |= bit;
         self.values[param as usize] = value;
         false
+    }
+
+    /// Records `static_ro_mask` for `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs/SRVs and checks cached value.
+    #[inline]
+    fn has_kind(&mut self, param: u32, kind: Kind, value: u64) -> bool {
+        if kind.is_static_ro() {
+            self.static_ro_mask |= 1u64 << param;
+        }
+        self.has_value(param, value)
+    }
+
+    /// Invalidates only `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs/SRVs after a memory barrier,
+    /// leaving `DATA_VOLATILE` descriptor tables (`Kind::Views`), samplers, root UAVs (`Kind::Unordered`),
+    /// and `words_root` (`Kind::VolatileShader`) valid.
+    #[inline]
+    fn invalidate_static_ro(&mut self) {
+        self.valid &= !self.static_ro_mask;
     }
 
     /// The inline constants already match if both length and contents are equal.
@@ -699,8 +729,17 @@ impl Set {
 enum Kind {
     Constants,
     Shader,
+    /// Root SRV marked `DATA_VOLATILE` (`plan.words_root`, `t245, space1`).
+    VolatileShader,
     Unordered,
     Views,
+}
+
+impl Kind {
+    #[inline]
+    fn is_static_ro(self) -> bool {
+        matches!(self, Kind::Constants | Kind::Shader)
+    }
 }
 
 /// The fixed state the list has.
@@ -841,11 +880,20 @@ pub(crate) struct Recorder {
     stamps: u64,
     fixed: Fixed,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
+    /// Raw IB inputs `(object, raw_address, count, stride)` deduped before `reach()` / `space.va()`.
+    last_index: Option<(usize, u64, u32, u32)>,
+    /// Raw VB inputs `(object, place, raw_address, bytes)` per compacted slot deduped before `reach()` / `space.va()`.
+    last_vertex: [Option<(usize, u64, u64, u64)>; 16],
+    /// Per-list 16-entry FIFO of `(address, len, va)` already verified backed in a single stable window.
+    reached: [(u64, u64, u64); 16],
+    reached_next: usize,
     state: usize,
     targets: Targets,
     /// The targets bound in the list are the context's (views and depth's sampled byte).
     targets_of: Option<([usize; 9], u32)>,
     bound: Vec<Bound>,
+    /// Thread-local 64-entry L1 texture cache validated against `Textures::generation`. Cleared in `segment()`.
+    recent_textures: RecentTextures,
     /// The engine's pipeline record of the last draw, thread-local 64-entry L1 program cache,
     /// and the active `(object, shard, slot)` entry in `recent`.
     object: usize,
@@ -855,6 +903,10 @@ pub(crate) struct Recorder {
     word_scratch: Vec<u32>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: CopiedRuns,
+    /// Frame-scoped cache of non-persistent stable buffer views: `records::Words -> (ring_slot, va, short)`.
+    transient_buffers: Map<Words, (u32, u64, u32)>,
+    transient_frame: u64,
+    transient_went: u64,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
     /// The frame in which the piece and the block of the ring were taken.
@@ -909,22 +961,30 @@ impl Recorder {
             inbox,
             said: Vec::new(),
             worked: false,
-            tracker: Tracker::default(),
+            tracker: Tracker::new(compute_queue),
             tally: Tally::default(),
             sets: Default::default(),
             tables: Default::default(),
             stamps: 0,
             fixed: Fixed::default(),
             vertices: Vec::new(),
+            last_index: None,
+            last_vertex: [None; 16],
+            reached: [(0, 0, 0); 16],
+            reached_next: 0,
             state: 0,
             targets_of: None,
             bound: Vec::new(),
+            recent_textures: RecentTextures::default(),
             object: 0,
             recent: Recent::default(),
             program: None,
             runs: Runs::default(),
             word_scratch: Vec::new(),
             copies: CopiedRuns::default(),
+            transient_buffers: Map::default(),
+            transient_frame: 0,
+            transient_went: 0,
             went: 0,
             frame: 0,
             beside: Map::default(),
@@ -1048,6 +1108,10 @@ impl Recorder {
         }
         self.fixed = Fixed::default();
         self.vertices.clear();
+        self.last_index = None;
+        self.last_vertex = [None; 16];
+        self.reached = [(0, 0, 0); 16];
+        self.reached_next = 0;
         self.state = 0;
         self.targets_of = None;
         self.runs.clear();
@@ -1060,8 +1124,14 @@ impl Recorder {
             self.copies.clear();
             self.trim_idle_bench(frame);
         }
-        if std::mem::replace(&mut self.went, r.views.went()) != self.went {
+        let views_went = r.views.went();
+        if std::mem::replace(&mut self.went, views_went) != self.went {
             self.copies.clear();
+        }
+        if frame != self.transient_frame || views_went != self.transient_went {
+            self.transient_buffers.clear();
+            self.transient_frame = frame;
+            self.transient_went = views_went;
         }
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.enter();
@@ -1079,7 +1149,7 @@ impl Recorder {
             if let Some(clock) = clock::running() {
                 clock.mark(&mut open, clock::HOME, || "back to the layouts between lists".into());
             }
-            self.tracker.emit(&open.list);
+            self.tracker.emit_for(&open.list, self.compute_queue);
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
                 read.iter().for_each(|t| self.put_in_place(&open.list, t));
@@ -1130,7 +1200,7 @@ impl Recorder {
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
-        self.tracker.emit(&list);
+        self.tracker.emit_for(&list, self.compute_queue);
         f(self, &list);
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
@@ -1208,6 +1278,12 @@ impl Recorder {
         self.tracker.segment();
         // (Between two segments a recorder keeps no texture alive.)
         self.bound.clear();
+        self.recent_textures.clear();
+        if self.transient_buffers.capacity() > 8192 {
+            self.transient_buffers = Map::default();
+        } else {
+            self.transient_buffers.clear();
+        }
         self.program = None;
         self.object = 0;
     }
@@ -1292,17 +1368,30 @@ impl Recorder {
         } else if matches!(before, 8 | 10) {
             self.tracker.memory_copy();
         }
-        if let Some(tex) = self.r.texture(object, after == WRITTEN) {
+        let open = self.open.is_some();
+        let written = after == WRITTEN;
+        if let Some(tex) = self.recent_textures.resolve(&self.r.textures, object, written, |textures| {
+            match resources::what(object) {
+                Some(What::Texture { desc, .. }) if Shape::of(&desc).drawn() => textures.of(object, &desc),
+                _ => None,
+            }
+        }) {
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
-            self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
+            self.tracker.state(tex, Range::of_barrier(sub, tex), written, open && !target);
         }
     }
 
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
-        if let Some(tex) = self.r.texture(object, written) {
-            self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some());
+        let open = self.open.is_some();
+        if let Some(tex) = self.recent_textures.resolve(&self.r.textures, object, written, |textures| {
+            match resources::what(object) {
+                Some(What::Texture { desc, .. }) if Shape::of(&desc).drawn() => textures.of(object, &desc),
+                _ => None,
+            }
+        }) {
+            self.tracker.state(tex, Range::of_engine(range, tex), written, open);
         }
     }
 
@@ -1354,7 +1443,7 @@ impl Recorder {
                     }
                 }
             }
-            if self.tracker.emit(commands(&self.open)) {
+            if self.tracker.emit_for(commands(&self.open), self.compute_queue) {
                 self.invalidate_views();
             }
             if !self.arguments(Pipe::Graphics, made, quad) {
@@ -1431,7 +1520,7 @@ impl Recorder {
                 let names = self.current_program().map(Program::names).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
             }
-            if self.tracker.emit(commands(&self.open)) {
+            if self.tracker.emit_for(commands(&self.open), self.compute_queue) {
                 self.invalidate_views();
             }
             if !self.arguments(pipe, made, 0) {
@@ -1503,6 +1592,40 @@ impl Recorder {
         if address != 0 && !self.r.space.backed(address, len) {
             self.show_missing(who, address, len);
         }
+    }
+
+    /// Ensures `[address, address + len)` is backed and returns its GPU VA, reusing the per-list
+    /// 16-entry `reached` cache so draws sharing a multi-MiB VB/IB at different offsets skip the
+    /// 64 KiB granule `Acquire` loop.
+    fn reach_va(&mut self, who: &'static str, address: u64, len: u64) -> u64 {
+        if address == 0 {
+            return 0;
+        }
+        let span = len.max(1);
+        let end = address.saturating_add(span);
+        for &(c_addr, c_len, c_va) in &self.reached {
+            if c_va != 0 && address >= c_addr && end <= c_addr.saturating_add(c_len) {
+                return c_va + (address - c_addr);
+            }
+        }
+        let backed = self.r.space.backed(address, len);
+        if !backed {
+            self.show_missing(who, address, len);
+        }
+        let va = self.r.space.va(address);
+        // Only cache ranges backed within a single 1 GiB window (strictly linear VA) and not in
+        // ephemeral `may_go` memory.
+        const STEP: u64 = 1 << 30;
+        if backed
+            && va != 0
+            && end > address
+            && (address / STEP) == ((end - 1) / STEP)
+            && !self.r.space.may_go(address)
+        {
+            self.reached[self.reached_next] = (address, span, va);
+            self.reached_next = (self.reached_next + 1) & 15;
+        }
+        va
     }
 
     fn show_missing(&self, who: &'static str, address: u64, len: u64) {
@@ -1852,14 +1975,23 @@ impl Recorder {
     unsafe fn index_buffer(&mut self, object: usize) {
         // SAFETY: the caller's: an index buffer object of the engine's, or none.
         unsafe {
-            let set = if object == 0 {
-                (0, 0, false)
+            let (key, set) = if object == 0 {
+                let key = (0usize, 0u64, 0u32, 0u32);
+                if self.last_index == Some(key) {
+                    return;
+                }
+                (key, (0u64, 0u32, false))
             } else {
-                let (address, count, stride) = (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff);
-                let address = self.r.space.title_address(address);
-                self.reach("indices", address, u64::from(count) * u64::from(stride));
-                (self.r.space.va(address), count * stride, stride == 4)
+                let (raw_addr, count, stride) = (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff);
+                let key = (object, raw_addr, count, stride);
+                if self.last_index == Some(key) {
+                    return;
+                }
+                let address = self.r.space.title_address(raw_addr);
+                let va = self.reach_va("indices", address, u64::from(count) * u64::from(stride));
+                (key, (va, count * stride, stride == 4))
             };
+            self.last_index = Some(key);
             if self.fixed.index != Some(set) {
                 self.fixed.index = Some(set);
                 let view = D3D12_INDEX_BUFFER_VIEW {
@@ -1875,7 +2007,9 @@ impl Recorder {
     unsafe fn vertex_buffers(&mut self) {
         let count = ctx!(self, at::VERTEX_COUNT, u32).min(16) as usize;
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 16];
+        let mut keys = [None; 16];
         let mut n = 0;
+        let mut all_same = true;
         for i in 0..count {
             let object: usize = ctx!(self, at::VERTEX + 8 * i);
             // (Places with nothing in them are left out and the rest moves up, as the engine does it.)
@@ -1883,20 +2017,33 @@ impl Recorder {
                 continue;
             }
             let place: u64 = ctx!(self, at::VERTEX_PLACE + 8 * i);
-            let (offset, step) = (place >> 32, place as u32);
             // SAFETY: the caller's: a vertex buffer object of the engine's.
-            let (address, elements, stride) =
+            let (raw_addr, elements, stride) =
                 unsafe { (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff) };
             let bytes = u64::from(stride) * u64::from(elements);
-            let address = self.r.space.title_address(address) + offset;
-            self.reach("vertices", address, bytes.saturating_sub(offset).max(1));
-            views[n] = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: self.r.space.va(address),
-                SizeInBytes: bytes.saturating_sub(offset) as u32,
-                StrideInBytes: step,
-            };
+            let key = (object, place, raw_addr, bytes);
+            keys[n] = Some(key);
+            if self.last_vertex[n] == Some(key) && n < self.vertices.len() {
+                views[n] = self.vertices[n];
+            } else {
+                all_same = false;
+                let (offset, step) = (place >> 32, place as u32);
+                let address = self.r.space.title_address(raw_addr) + offset;
+                let size = bytes.saturating_sub(offset);
+                let va = self.reach_va("vertices", address, size.max(1));
+                views[n] = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: va,
+                    SizeInBytes: size as u32,
+                    StrideInBytes: step,
+                };
+            }
             n += 1;
         }
+        if all_same && n == self.vertices.len() {
+            return;
+        }
+        self.last_vertex[..n].copy_from_slice(&keys[..n]);
+        self.last_vertex[n..].fill(None);
         if self.vertices != views[..n] {
             self.vertices.clear();
             self.vertices.extend_from_slice(&views[..n]);
@@ -1935,7 +2082,7 @@ impl Recorder {
         }
         let plan = &made.plan;
         if let Some(param) = plan.words_root {
-            self.set(n, param, Kind::Shader, self.r.views.tables.va);
+            self.set(n, param, Kind::VolatileShader, self.r.views.tables.va);
         }
         if let Some(param) = plan.system
             && !self.sets[n].system
@@ -1953,17 +2100,18 @@ impl Recorder {
         true
     }
 
-    /// Forces subsequent draws/dispatches to re-bind root descriptors after a memory barrier so
-    /// `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs/SRVs start a fresh valid scope strictly after the barrier.
+    /// Forces subsequent draws/dispatches to re-bind `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs/SRVs
+    /// after a memory barrier so they start a fresh valid scope strictly after the barrier, while
+    /// keeping `DATA_VOLATILE` descriptor tables, samplers, root UAVs, and `words_root` valid.
     #[inline]
     pub(super) fn invalidate_views(&mut self) {
-        self.sets[0].valid = 0;
-        self.sets[1].valid = 0;
+        self.sets[0].invalidate_static_ro();
+        self.sets[1].invalidate_static_ro();
     }
 
     #[inline]
     fn set(&mut self, n: usize, param: u32, kind: Kind, value: u64) {
-        if self.sets[n].has_value(param, value) {
+        if self.sets[n].has_kind(param, kind, value) {
             return;
         }
         let list = commands(&self.open);
@@ -1972,11 +2120,11 @@ impl Recorder {
         unsafe {
             match (n, kind) {
                 (0, Kind::Constants) => list.SetGraphicsRootConstantBufferView(param, value),
-                (0, Kind::Shader) => list.SetGraphicsRootShaderResourceView(param, value),
+                (0, Kind::Shader | Kind::VolatileShader) => list.SetGraphicsRootShaderResourceView(param, value),
                 (0, Kind::Unordered) => list.SetGraphicsRootUnorderedAccessView(param, value),
                 (0, Kind::Views) => list.SetGraphicsRootDescriptorTable(param, handle),
                 (_, Kind::Constants) => list.SetComputeRootConstantBufferView(param, value),
-                (_, Kind::Shader) => list.SetComputeRootShaderResourceView(param, value),
+                (_, Kind::Shader | Kind::VolatileShader) => list.SetComputeRootShaderResourceView(param, value),
                 (_, Kind::Unordered) => list.SetComputeRootUnorderedAccessView(param, value),
                 (_, Kind::Views) => list.SetComputeRootDescriptorTable(param, handle),
             }
@@ -1995,7 +2143,7 @@ impl Recorder {
         if !t.dirty && t.stamp != 0 && t.layout == layout.address() && t.ready == ready {
             return;
         }
-        (t.dirty, t.layout, t.ready) = (false, layout.address(), ready);
+        (t.dirty, t.layout, t.ready, t.brought_all) = (false, layout.address(), ready, 0);
         t.words.clear();
         t.cells.clear();
         if ready != 0 {
@@ -2150,30 +2298,77 @@ impl Recorder {
         }
     }
 
+    /// Populates a freshly allocated ring slot for a non-cached transient cell (constants or general view).
+    unsafe fn fill_transient_slot(&mut self, n: usize, i: usize, entry: u32, c: Cell, slot: u32) {
+        // SAFETY: the engine's record of this draw.
+        unsafe {
+            match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
+                Some((_, size)) => {
+                    let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
+                    self.r.views.copied(slot, va, size);
+                }
+                None => {
+                    self.r.views.transient(slot, c.record);
+                }
+            }
+        }
+    }
+
     /// Use only the cell and optional view from this entry's current lookup.
     unsafe fn slot_of_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell, decoded: Option<DrawBuffer>) -> u32 {
         if c.slot != NONE {
             return c.slot;
         }
-        let slot = self.ring_slots(1);
-        // SAFETY: the engine's record of this draw.
-        unsafe {
-            if !decoded.is_some_and(|buffer| self.r.views.draw_buffer(slot, buffer)) {
-                match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
-                    Some((_, size)) => {
-                        let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
-                        self.r.views.copied(slot, va, size);
+        let r = self.shared();
+        if let Some(buffer) = decoded {
+            let record = buffer.record;
+            let address = buffer.view.address;
+            // Frame-scoped cache for non-persistent buffer views backed by a stable window
+            // (`!space.may_go()`): never caches textures and never caches ephemeral `may_go` buffers.
+            if !r.space.may_go(address)
+                && let Some(&(slot, va, short)) = self.transient_buffers.get(&record)
+                && buffer.live()
+            {
+                if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
+                    cell.slot = slot;
+                    if cell.va == 0 {
+                        cell.va = va;
                     }
-                    None => {
-                        self.r.views.transient(slot, c.record);
+                    if cell.short == 0 {
+                        cell.short = short;
                     }
                 }
+                return slot;
             }
+            let slot = self.ring_slots(1);
+            // SAFETY: the engine's record of this draw.
+            let used = unsafe { r.views.draw_buffer(slot, buffer) };
+            let va = if used {
+                let va = r.views.va(slot);
+                if va != 0 && !r.space.may_go(address) {
+                    self.transient_buffers.insert(record, (slot, va, c.short));
+                }
+                va
+            } else {
+                // SAFETY: the engine's record of this draw.
+                unsafe { self.fill_transient_slot(n, i, entry, c, slot) };
+                r.views.va(slot)
+            };
+            if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
+                cell.slot = slot;
+                if cell.va == 0 {
+                    cell.va = va;
+                }
+            }
+            return slot;
         }
+        let slot = self.ring_slots(1);
+        // SAFETY: the engine's record of this draw.
+        unsafe { self.fill_transient_slot(n, i, entry, c, slot) };
         if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
             cell.slot = slot;
             if cell.va == 0 {
-                cell.va = self.r.views.va(slot);
+                cell.va = r.views.va(slot);
             }
         }
         slot
@@ -2285,12 +2480,28 @@ impl Recorder {
                 let table = &self.tables[n][i];
                 // SAFETY: `table.layout` is the engine's descriptor table header while `run != NONE`.
                 let declared = (run != NONE).then(|| unsafe { get::<u16>(table.layout + 8) });
-                if let Some(count) = upload_count(declared, table.cells.len(), halves.last().map(|e| e.1)) {
-                    for e in 0..count {
-                        // SAFETY: the caller's.
-                        let slot = unsafe { self.slot_of(n, i, e) };
-                        self.bring(slot);
+                if let Some(count) = upload_count(declared, table.cells.len(), halves.last().map(|e| e.1))
+                    && count > table.brought_all
+                {
+                    let from = table.brought_all;
+                    // `Views::is_coming(slot)` only tracks persistent slots `0..TITLE` (ring slots can never be coming).
+                    if run != NONE {
+                        for e in from..count {
+                            if let Some(slot) = table.ready_slot(e, |place| r.views.of(place)) {
+                                self.bring(slot);
+                            }
+                        }
+                    } else {
+                        let end = (count as usize).min(table.cells.len());
+                        for c in &table.cells[from as usize..end] {
+                            if c.record != 0
+                                && let Some(place) = self.persistent(c.record)
+                            {
+                                self.bring(r.views.of(place));
+                            }
+                        }
                     }
+                    self.tables[n][i].brought_all = count;
                 }
             } else {
                 for &(_, e) in numbers {

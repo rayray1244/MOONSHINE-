@@ -21,9 +21,7 @@ mod patch;
 /// and `rt.rs`. They are left out on purpose, because almost every update touches those files:
 /// the manifest's trial finds such a change, and a wrong entry only costs a warm-up. So is
 /// `pipeline/make.rs`: of a name it has only the key, and an entry under another key is not found.
-const PIPELINE_CODE: [&str; 25] = [
-    "build.rs",
-    "Cargo.toml",
+const PIPELINE_CODE: [&str; 21] = [
     "src/pipeline.rs",
     "src/pipeline/host.rs",
     "src/pipeline/blobs.rs",
@@ -32,8 +30,6 @@ const PIPELINE_CODE: [&str; 25] = [
     "src/pipeline/inline_v2.rs",
     "src/pipeline/inline_v2",
     "src/shader_cache.rs",
-    "src/shader_replace.rs",
-    "src/retired_shaders.rs",
     "src/sampler.rs",
     "src/mip_bias.rs",
     "src/halves.rs",

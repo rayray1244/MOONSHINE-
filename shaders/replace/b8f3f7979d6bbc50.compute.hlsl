@@ -166,9 +166,10 @@ void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
 
     // 0x80, 0xa4, 0xdc-0xf8: table 1 +0x0, the floats at bytes 68 and 72.
     uint se = list_word(table1, 0u);
-    uint ss = view_shift(se);
-    ByteAddressBuffer sv = ResourceDescriptorHeap[min(se, NULL_SLOT)];
-    float2 edge = asfloat(sv.Load2(68u + ss));
+    bool se_heap = (se >> 31u) != 0u;
+    uint ss = se_heap ? (se << 4u) : view_shift(se);
+    ByteAddressBuffer sv = ResourceDescriptorHeap[min(se_heap ? HEAP_VIEW_SLOT : se, NULL_SLOT)];
+    float2 edge = asfloat(sv.Load2(min(68u + ss, MAX_BYTE)));
     bool in_x = edge.x > float(x << 4u);
     bool in_y = edge.y > float(y << 4u);
 
@@ -199,7 +200,7 @@ void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
         }
     }
 
-    uint value = (y << 8u) | x | (word << 16u);
+    uint value = x | (y << 9u) | ((word << 16u) & 0xfffe0000u);
 
     // Only the primary (0..15) and optional secondary (18..21) ranks survive the scan.
     uint2 below = 0u;

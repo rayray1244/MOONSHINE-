@@ -23,5 +23,8 @@ blake3.workspace = true
 hustler-pc.workspace = true
 mimalloc.workspace = true
 
+[features]
+pgo-flush = ["hustler-pc/pgo-flush"]
+
 [lints]
 workspace = true

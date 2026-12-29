@@ -1,0 +1,9 @@
+# Tier-3 1-DWORD descriptor-table SRVs for 3711fdad456538a1 (<t_reg> <table_slot> <entry> <shape>)
+# Raw table SRVs t0..t4 pack 2-bit alignment shifts at bits [31:22] of ud[0].x.
+0 0 86 raw
+1 0 51 raw
+2 0 14 raw
+3 0 35 raw
+4 0 89 raw
+5 0 158 tex2darray
+6 0 98 tex2d

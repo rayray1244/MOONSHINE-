@@ -368,26 +368,87 @@ fn output_hash(dir: &Path) -> Result<String> {
     )
 }
 
+const LIVE_DIR: &str = "live";
+const LIVE_PREV_DIR: &str = "live.prev";
+const STAGING_PREFIX: &str = "staging-";
+
+fn is_valid_id(id: &str) -> bool {
+    id == LIVE_DIR || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_valid_hex_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn meta_path(pack: &Path) -> PathBuf {
+    let mut os = pack.as_os_str().to_os_string();
+    os.push(".meta");
+    PathBuf::from(os)
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            Ok(())
+        }
+    }
+}
+
+fn copy_if_exists(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::copy(src, dst) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn reuse_pack(base: &Path, dst: &Path) -> io::Result<()> {
+    link_or_copy(base, dst)?;
+    copy_if_exists(&base.with_extension("pack.txt"), &dst.with_extension("pack.txt"))?;
+    copy_if_exists(&meta_path(base), &meta_path(dst))?;
+    Ok(())
+}
+
 // Each preparation writes a new generation. This file is the only publication point.
-fn publish(root: &Path, id: &str, key: &str, output: &str, nvidia: bool) -> Result<()> {
+fn publish(
+    root: &Path,
+    id: &str,
+    key: &str,
+    output: &str,
+    nvidia: bool,
+    pack_key: Option<&str>,
+) -> Result<()> {
     let path = root.join("current.new");
-    let choice = if nvidia { "nvidia\n" } else { "" };
-    fs::write(&path, format!("{id}\n{key}\n{output}\n{choice}"))?;
+    let body = match pack_key {
+        Some(pk) => {
+            let choice = if nvidia { "nvidia" } else { "no-nvidia" };
+            format!("{id}\n{key}\n{output}\n{choice}\n{pk}\n")
+        }
+        None => {
+            let choice = if nvidia { "nvidia\n" } else { "" };
+            format!("{id}\n{key}\n{output}\n{choice}")
+        }
+    };
+    fs::write(&path, body)?;
     File::options().write(true).open(&path)?.sync_all()?;
     fs::rename(path, root.join("current"))?;
     Ok(())
 }
 
 struct Generation {
+    id: String,
     dir: PathBuf,
     key: String,
     output: String,
     nvidia: bool,
+    pack_key: Option<String>,
 }
 
 impl Generation {
-    // Read the choice and the hashes from the same atomic publication.
-    // Earlier three-line records still require an explicit --nvidia.
+    // Read the choice and the hashes from the same atomic publication (read-only).
+    // Earlier 3-line and 4-line v0.11.x records parse with `pack_key = None`.
     fn read(root: &Path) -> Result<Option<Self>> {
         let note = match fs::read_to_string(root.join("current")) {
             Ok(note) => note,
@@ -397,22 +458,48 @@ impl Generation {
         let invalid = "Invalid native generation. Run prepare again.";
         let mut lines = note.lines();
         let id = lines.next().ok_or(invalid)?;
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_valid_id(id) {
             return Err(invalid.into());
         }
         let key = lines.next().ok_or(invalid)?.to_owned();
         let output = lines.next().ok_or(invalid)?.to_owned();
-        let nvidia = match (lines.next(), lines.next()) {
-            (None, None) => false,
-            (Some("nvidia"), None) => true,
+        let (nvidia, pack_key) = match (lines.next(), lines.next(), lines.next()) {
+            (None, None, None) => (false, None),
+            (Some("nvidia"), None, None) => (true, None),
+            (Some("no-nvidia"), None, None) => (false, None),
+            (Some("nvidia"), Some(pk), None) if is_valid_hex_digest(pk) => (true, Some(pk.to_owned())),
+            (Some("no-nvidia"), Some(pk), None) if is_valid_hex_digest(pk) => {
+                (false, Some(pk.to_owned()))
+            }
             _ => return Err(invalid.into()),
         };
         Ok(Some(Self {
+            id: id.to_owned(),
             dir: root.join(id),
             key,
             output,
             nvidia,
+            pack_key,
         }))
+    }
+
+    // Load under `session.lock`, recovering an interrupted `live` swap if needed.
+    fn load(root: &Path) -> Result<Option<Self>> {
+        let loaded = Self::read(root)?;
+        if let Some(ref g) = loaded
+            && g.id == LIVE_DIR
+        {
+            let live = root.join(LIVE_DIR);
+            let live_prev = root.join(LIVE_PREV_DIR);
+            if !live.exists() && live_prev.is_dir() {
+                fs::rename(&live_prev, &live).map_err(|e| {
+                    format!(
+                        "Cannot restore interrupted native live folder ({e}). Run prepare again."
+                    )
+                })?;
+            }
+        }
+        Ok(loaded)
     }
 
     fn selected(self, key: &str) -> Result<PathBuf> {
@@ -424,6 +511,155 @@ impl Generation {
         }
         Ok(self.dir)
     }
+}
+
+fn locate_base_pack(root: &Path, prev: Option<&Generation>) -> (Option<PathBuf>, Option<String>) {
+    if let Some(g) = prev {
+        let candidate = g.dir.join("render.pack");
+        if candidate.is_file() {
+            return (Some(candidate), g.pack_key.clone());
+        }
+    }
+    let live_pack = root.join(LIVE_DIR).join("render.pack");
+    if live_pack.is_file() {
+        return (Some(live_pack), None);
+    }
+    (None, None)
+}
+
+fn cleanup_root(root: &Path, keep_id: &str) {
+    let _ = fs::remove_dir_all(root.join(LIVE_PREV_DIR));
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name == keep_id {
+            continue;
+        }
+        let is_staging = name.starts_with(STAGING_PREFIX);
+        let is_legacy = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_staging || is_legacy {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn promote_live(
+    root: &Path,
+    staging: &Path,
+    key: &str,
+    output: &str,
+    nvidia: bool,
+    pack_key: &str,
+) -> Result<()> {
+    promote_live_with(root, staging, key, output, nvidia, pack_key, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+fn promote_live_with(
+    root: &Path,
+    staging: &Path,
+    key: &str,
+    output: &str,
+    nvidia: bool,
+    pack_key: &str,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    let live = root.join(LIVE_DIR);
+    let live_prev = root.join(LIVE_PREV_DIR);
+    let had_live = live.exists();
+    if had_live {
+        if live_prev.exists() {
+            fs::remove_dir_all(&live_prev).map_err(|e| {
+                format!(
+                    "Cannot clear previous native backup folder ({e}). Close the game and retry prepare."
+                )
+            })?;
+        }
+        rename(&live, &live_prev).map_err(|e| {
+            format!(
+                "Cannot update native live folder because it is in use ({e}). Close the game and retry prepare."
+            )
+        })?;
+    }
+    if let Err(e) = rename(staging, &live) {
+        if had_live {
+            let _ = rename(&live_prev, &live);
+        }
+        return Err(format!("Cannot promote staged native folder into live ({e}).").into());
+    }
+    if let Err(e) = publish(root, LIVE_DIR, key, output, nvidia, Some(pack_key)) {
+        if had_live && fs::rename(&live, staging).is_ok() {
+            let _ = fs::rename(&live_prev, &live);
+        }
+        return Err(e);
+    }
+    cleanup_root(root, LIVE_DIR);
+    Ok(())
+}
+
+struct StagingGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+struct Keys {
+    full: String,
+    pack: String,
+    adapter: String,
+}
+
+fn compute_keys(
+    game: &Path,
+    bin: &Path,
+    options: &str,
+    nvidia: bool,
+    optional: &[&str],
+) -> Result<(String, String)> {
+    let pack_inputs = [
+        game.join(PROGRAM),
+        game.join("shaders.rpf"),
+        bin.join("shadermaker.exe"),
+    ];
+    let pack_key = digest(&pack_inputs, options.as_bytes())?;
+    let mut full_extra = pack_key.as_bytes().to_vec();
+    full_extra.push(nvidia.into());
+    for package in optional {
+        full_extra.push(0);
+        full_extra.extend_from_slice(package.as_bytes());
+    }
+    let runtime_inputs = [
+        bin.join("hustler.exe"),
+        bin.join("hustler_game.dll"),
+        bin.join("packtool.exe"),
+    ];
+    let full_key = digest(&runtime_inputs, &full_extra)?;
+    Ok((full_key, pack_key))
 }
 
 // The game's virtual drive expects ordinary Win32 paths. Keep the canonical
@@ -819,7 +1055,7 @@ impl Session {
         cmd
     }
 
-    fn key(&self) -> Result<(String, String)> {
+    fn key(&self) -> Result<Keys> {
         let settings = self
             .tool("shadermaker.exe")
             .arg("settings")
@@ -833,8 +1069,6 @@ impl Session {
             )
             .into());
         }
-        let mut inputs = vec![self.game.join(PROGRAM), self.game.join("shaders.rpf")];
-        inputs.extend(TOOLS.map(|name| self.bin.join(name)));
         // The adapter LUID identifies one device on this boot. Pass it to
         // every worker and game process, but key persistent files by settings.
         let text = std::str::from_utf8(&settings.stdout)?.trim();
@@ -845,21 +1079,50 @@ impl Session {
         {
             return Err("Invalid graphics adapter or shader settings".into());
         }
-        let mut extra = options.as_bytes().to_vec();
-        extra.push(self.nvidia.into());
-        for package in &self.optional {
-            extra.extend_from_slice(package.as_bytes());
-        }
-        Ok((digest(&inputs, &extra)?, adapter.to_owned()))
+        let (full, pack) = compute_keys(
+            &self.game,
+            &self.bin,
+            options,
+            self.nvidia,
+            &self.optional,
+        )?;
+        Ok(Keys {
+            full,
+            pack,
+            adapter: adapter.to_owned(),
+        })
     }
 
-    fn prepare(&self, key: &str, adapter: &str) -> Result<()> {
-        let id = format!(
-            "{:032x}",
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    fn build_pack(&self, pack: &Path, adapter: &str, base_pack: Option<&Path>) -> Result<()> {
+        let mut make = self.tool("shadermaker.exe");
+        make.env("VODKA_NATIVE_ADAPTER", adapter)
+            .arg("make")
+            .arg(&self.game)
+            .arg(pack)
+            .arg("--cache")
+            .arg(self.root.join("cache"));
+        if let Some(base) = base_pack {
+            make.arg("--base-pack").arg(base);
+        }
+        run(&mut make)?;
+        // created.bin includes speculative pipelines with no usable plain shader.
+        // The native validator checks actual drawn.bin dependencies.
+        run(self.tool("packtool.exe").arg("check").arg(pack))
+    }
+
+    fn prepare(&self, keys: &Keys) -> Result<()> {
+        let prev = Generation::load(&self.root).ok().flatten();
+        let (base_pack, prev_pack_key) = locate_base_pack(&self.root, prev.as_ref());
+
+        let nonce = format!(
+            "{:032x}-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+            std::process::id()
         );
-        let dir = self.root.join(&id);
+        let dir = self.root.join(format!("{STAGING_PREFIX}{nonce}"));
         fs::create_dir(&dir)?;
+        let mut guard = StagingGuard::new(dir.clone());
+
         let sdk = self.sdk();
         run(self
             .tool("hustler.exe")
@@ -883,26 +1146,51 @@ impl Session {
                 .arg(package))
             .map_err(|e| format!("{e}. Install the pinned SDK files or use prepare --fetch."))?;
         }
+
         let pack = dir.join("render.pack");
-        run(self
-            .tool("shadermaker.exe")
-            .env("VODKA_NATIVE_ADAPTER", adapter)
-            .arg("make")
-            .arg(&self.game)
-            .arg(&pack)
-            .arg("--cache")
-            .arg(self.root.join("cache")))?;
-        // created.bin includes speculative pipelines with no usable plain shader.
-        // The native validator checks actual drawn.bin dependencies.
-        run(self.tool("packtool.exe").arg("check").arg(&pack))?;
-        run(self
+        let mut reused_fast_path = false;
+        if prev_pack_key.as_deref() == Some(keys.pack.as_str())
+            && let Some(base) = base_pack.as_deref()
+            && run(self.tool("packtool.exe").arg("check").arg(base)).is_ok()
+        {
+            reuse_pack(base, &pack)?;
+            println!("Reused existing render.pack in 0s (shader inputs unchanged).");
+            reused_fast_path = true;
+        } else {
+            self.build_pack(&pack, &keys.adapter, base_pack.as_deref())?;
+        }
+
+        if let Err(err) = run(self
             .runtime(&dir, true)
-            .env("VODKA_NATIVE_ADAPTER", adapter))?;
-        let (new_key, new_adapter) = self.key()?;
-        if key != new_key || adapter != new_adapter {
+            .env("VODKA_NATIVE_ADAPTER", &keys.adapter))
+        {
+            if reused_fast_path {
+                eprintln!(
+                    "Reused render.pack failed validation ({err}); rebuilding incrementally."
+                );
+                let _ = fs::remove_file(&pack);
+                let _ = fs::remove_file(pack.with_extension("pack.txt"));
+                let _ = fs::remove_file(meta_path(&pack));
+                self.build_pack(&pack, &keys.adapter, base_pack.as_deref())?;
+                run(self
+                    .runtime(&dir, true)
+                    .env("VODKA_NATIVE_ADAPTER", &keys.adapter))?;
+            } else {
+                return Err(err);
+            }
+        }
+
+        let new_keys = self.key()?;
+        if keys.full != new_keys.full
+            || keys.pack != new_keys.pack
+            || keys.adapter != new_keys.adapter
+        {
             return Err("Inputs changed during preparation. Retry prepare.".into());
         }
-        publish(&self.root, &id, key, &output_hash(&dir)?, self.nvidia)
+        let output = output_hash(&dir)?;
+        promote_live(&self.root, &dir, &keys.full, &output, self.nvidia, &keys.pack)?;
+        guard.disarm();
+        Ok(())
     }
 
     fn execute(mut self) -> Result<()> {
@@ -943,10 +1231,14 @@ impl Session {
             if self.fetch && self.windows_10 {
                 self.fetch_packages()?;
             }
-            let (key, adapter) = self.key()?;
-            return self.prepare(&key, &adapter);
+            let keys = self.key()?;
+            return self.prepare(&keys);
         }
-        let current = Generation::read(&self.root);
+        let current = if self.action == Action::Plan {
+            Generation::read(&self.root)
+        } else {
+            Generation::load(&self.root)
+        };
         // Hosted selection follows the current adapter and installed SDK. Standalone
         // generation records retain the choice made during preparation.
         if !self.hosted {
@@ -994,7 +1286,7 @@ impl Session {
                 let details = if mode == "1" { "full" } else { mode };
                 println!("GPU crash diagnostics requested: {details}");
             }
-            let mut preview = self.runtime(&self.root.join("<generation>"), false);
+            let mut preview = self.runtime(&self.root.join(LIVE_DIR), false);
             if self.bindings.is_some() {
                 preview.env("LARP_MNK_BINDINGS", "<shared bindings>");
             }
@@ -1008,15 +1300,15 @@ impl Session {
             );
             return Ok(());
         }
-        let (key, adapter) = self.key()?;
+        let keys = self.key()?;
         let select = |current: Result<Option<Generation>>| {
-            current?.ok_or("Run native prepare first")?.selected(&key)
+            current?.ok_or("Run native prepare first")?.selected(&keys.full)
         };
         let dir = match select(current) {
             Err(why) if self.hosted => {
                 println!("{why} {PREPARING}");
-                self.prepare(&key, &adapter)?;
-                select(Generation::read(&self.root))?
+                self.prepare(&keys)?;
+                select(Generation::load(&self.root))?
             }
             found => found?,
         };
@@ -1053,7 +1345,7 @@ impl Session {
                         cmd
                     }
                 };
-                cmd.env("VODKA_NATIVE_ADAPTER", &adapter);
+                cmd.env("VODKA_NATIVE_ADAPTER", &keys.adapter);
                 cmd
             },
             log,

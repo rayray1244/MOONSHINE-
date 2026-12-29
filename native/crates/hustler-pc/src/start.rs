@@ -23,11 +23,30 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBo
 use crate::system::{self, Game};
 use crate::{engine, mods, panels, render, scale, scene, session, settings, title};
 
+#[allow(unexpected_cfgs)]
+fn maybe_start_pgo_flusher() {
+    #[cfg(any(feature = "pgo-flush", pgo_flush))]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
+                let rc = unsafe { __llvm_profile_write_file() };
+                tracing::info!(rc, "pgo: flushed llvm profile data");
+            }
+        });
+    }
+}
+
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
 pub fn begin() -> usize {
     larp_core::logging::init();
     tracing::info!("the game's PC version, build {}", option_env!("HUSTLER_BUILD_ID").unwrap_or("dev"));
+    maybe_start_pgo_flusher();
     let why = match std::panic::catch_unwind(set_up) {
         Ok(Ok(Some(entry))) => {
             // Includes the interactive first-run collector. Offline compilation

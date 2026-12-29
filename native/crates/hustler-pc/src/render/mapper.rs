@@ -59,6 +59,11 @@ pub(crate) struct Mapper {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     pending: Mutex<Pending>,
+    /// Lock-free mirror of `!pending.rows.is_empty()`, updated under `pending` lock (`Release`).
+    has_pending: AtomicBool,
+    /// Lock-free mirror of `pending.value - 1` (last batch fence value claimed by `tell()`),
+    /// published with `Release` BEFORE clearing `has_pending` under `pending` lock.
+    last_value: AtomicU64,
     /// There is something for the thread.
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
@@ -249,6 +254,8 @@ impl Mapper {
             queue,
             fence,
             pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false, wanted: false }),
+            has_pending: AtomicBool::new(false),
+            last_value: AtomicU64::new(0),
             some: Condvar::new(),
             telling: Mutex::new(()),
             works: AtomicBool::new(false),
@@ -275,6 +282,7 @@ impl Mapper {
         }
         let mut p = self.pending();
         p.rows.extend(rows.iter().map(|&row| Asked { buffer: buffer.clone(), heap: heap.cloned(), row }));
+        self.has_pending.store(true, Release);
         let asleep = std::mem::take(&mut p.asleep);
         drop(p);
         self.asked.fetch_add(rows.len() as u64, Relaxed);
@@ -297,9 +305,15 @@ impl Mapper {
             if p.rows.is_empty() {
                 return Ok(());
             }
+            let value = p.value;
             p.value += 1;
             p.wanted = false;
-            (std::mem::take(&mut p.rows), p.value - 1)
+            let asked = std::mem::take(&mut p.rows);
+            // Publish `last_value` BEFORE clearing `has_pending` so any lock-free reader
+            // observing `has_pending == false` (Acquire) is guaranteed to see `last_value >= value`.
+            self.last_value.store(value, Release);
+            self.has_pending.store(false, Release);
+            (asked, value)
         };
         let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
         let rows: Vec<_> = asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)).collect();
@@ -414,10 +428,23 @@ impl Mapper {
         if let Some(twins) = &self.twins {
             twins.before(queue)?;
         }
-        let n = self.hurried()?;
-        if n <= *last_waited {
-            return Ok(());
-        }
+        // Lock-free fast-path: `tell()` stores `last_value` (Release) BEFORE clearing
+        // `has_pending` (Release) under `pending`, and `map()` stores `has_pending = true`
+        // (Release) under `pending`. Loading `has_pending` (Acquire) BEFORE `last_value`
+        // (Acquire) guarantees no pending rows or newly claimed fence value can be missed.
+        let n = if !self.has_pending.load(Acquire) {
+            let n = self.last_value.load(Acquire);
+            if n <= *last_waited {
+                return Ok(());
+            }
+            n
+        } else {
+            let n = self.hurried()?;
+            if n <= *last_waited {
+                return Ok(());
+            }
+            n
+        };
         let done = self.done();
         if done >= n {
             *last_waited = done;
@@ -657,6 +684,41 @@ pub(super) mod tests {
             m.before_for(&gpu.queue, &mut q1_last).expect("first wait on q1");
             assert_eq!(m.waits.load(Relaxed), waits + 2);
             assert_eq!(q0_last, q1_last);
+        }
+        // Lock-free fast-path: once drained, before_for must not acquire `m.pending`,
+        // yet any subsequent `map()` must force every queue to wait on the new fence value.
+        {
+            let n = m.sent();
+            let since = std::time::Instant::now();
+            while m.has_pending.load(Acquire) || m.done() < n {
+                assert!(since.elapsed() < Duration::from_secs(5), "worker did not drain pending");
+                std::thread::yield_now();
+            }
+            assert_eq!(m.last_value.load(Acquire), n);
+            let mut q0_last = n;
+            {
+                let _pending = m.pending.lock().unwrap();
+                let waits = m.waits.load(Relaxed);
+                m.before_for(&gpu.queue, &mut q0_last).expect("lock-free fast-path on already-waited queue");
+                assert_eq!(m.waits.load(Relaxed), waits);
+                let mut q2_last = 0u64;
+                m.before_for(&gpu.queue, &mut q2_last).expect("lock-free fast-path on completed fence");
+                assert!(q2_last >= n);
+                assert_eq!(m.waits.load(Relaxed), waits);
+            }
+            let telling = m.telling.lock().unwrap();
+            m.map(&buffer, Some(&heap), &[row(13, 0, 1)]);
+            assert!(m.has_pending.load(Acquire));
+            let waits = m.waits.load(Relaxed);
+            m.before_for(&gpu.queue, &mut q0_last).expect("new mapping forces wait");
+            assert_eq!(m.waits.load(Relaxed), waits + 1);
+            assert_eq!(q0_last, n + 1);
+            drop(telling);
+            let since = std::time::Instant::now();
+            while m.done() < n + 1 {
+                assert!(since.elapsed() < Duration::from_secs(5), "worker did not complete follow-up mapping");
+                std::thread::yield_now();
+            }
         }
         println!("{}", m.line());
         let said = gpu.complaints();

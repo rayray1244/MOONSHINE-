@@ -1,0 +1,9 @@
+# Native root SRVs for 43e24028d4a1faef (shift <ud_dword>, then <t_reg> <table_slot> <entry> <max_bytes>)
+# Shift word sits in free ud[0].x (dword 0), keeping user_data at 20 DW on NVIDIA (16 DW non-NV)
+# and total PS root signature at 33 DW <= 35 DW (20 ud + 4 CBVs + 8 root SRVs + 1 .tsrvs bundle).
+# Root SRV shifts occupy bits [7:0]; raw table SRV t0 occupies bits [31:30] (zero overlap).
+shift 0
+128 0 50 552
+129 0 55 1736
+130 1 3 84
+131 1 1 24

@@ -293,13 +293,13 @@ void comp_main()
     uint _283 = 80u + _255;
     float _291 = asfloat(row_256.w);
     tile = WaveReadLaneFirst(tile);
-    uint _295 = (tile & 255u) << 4u;
-    uint _296 = ((tile >> 8u) & 255u) << 4u;
+    uint _295 = (tile & 511u) << 4u;
+    uint _296 = ((tile >> 9u) & 255u) << 4u;
     uint _297 = _295 + (_103 << 1u);
     uint _298 = _296 + ((_106 << 1u) + ((_94 << 3u) & 8u));
     bool _301 = asfloat(row_256.x) > float(_297);
     bool _302 = _273 > float(_298);
-    uint _303 = tile >> 16u;
+    uint _303 = (tile >> 16u) | 1u;
     if (!(_301 ? (!_302) : true))
     {
         uint _310 = (((_108 + 352u) >> 5u) << 2u);

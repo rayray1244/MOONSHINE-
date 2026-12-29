@@ -20,6 +20,7 @@ import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { refreshServers, serversPage } from './pages/servers'
+import { refreshTrophies, trophiesPage } from './pages/trophies'
 import { gameFileWarning, launchNotices, playHeading, playPage, shaderDrawer, updateFactsBar, updateHomeFacts, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
@@ -81,6 +82,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 
 const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
   Play: { label: 'Play', icon: icons.play, page: playPage },
+  Trophies: { label: 'Trophies', icon: icons.trophy, page: trophiesPage },
   Servers: { label: 'RP Servers', icon: icons.servers, page: serversPage },
   Settings: { label: 'Settings', icon: icons.settings, page: settingsPage },
   Benchmark: { label: 'Benchmark', icon: icons.benchmark, page: benchmarkPage },
@@ -154,6 +156,8 @@ function getTopbarSubtitle(tab: Tab = 'Settings'): string {
   switch (tab) {
     case 'Play':
       return playHeading()[1]
+    case 'Trophies':
+      return t('Track all 54 Xbox achievements and configure in-game toast notifications.')
     case 'Servers':
       return t('Create, host, mod, and join private GTA VI RP servers.')
     case 'System':
@@ -417,7 +421,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   scheduleColorSave()
 }
 
-const primary: Tab[] = ['Play', 'Servers', 'Settings', 'Saves', 'Mods', 'System']
+const primary: Tab[] = ['Play', 'Servers', 'Settings', 'Saves', 'Mods', 'System', 'Trophies']
 const subTabs: Partial<Record<Tab, string[]>> = {
   get System() {
     return state.boot?.platform.actions.includes('benchmark')
@@ -520,7 +524,7 @@ function updateHints(): void {
 
 export function navigate(event: KeyboardEvent): boolean {
   if (event.isComposing || event.altKey || state.editingProfile) return false
-  if (event.ctrlKey && /^[1-6]$/.test(event.key)) {
+  if (event.ctrlKey && /^[1-7]$/.test(event.key)) {
     const page = primary.filter(id => id !== 'Play' || playShown())[Number(event.key) - 1]
     if (page) openPage(page, true)
   } else if (!event.ctrlKey && !event.metaKey && !event.shiftKey && /^[qe]$/i.test(event.key) &&
@@ -660,6 +664,7 @@ function normalizeTab(value: string): Tab {
     case 'Console': return 'Logs'
     case 'Benchmark': return subTabs.System?.includes(value) ? value : 'System'
     case 'Play': return playShown() ? 'Play' : 'Settings'
+    case 'Trophies':
     case 'Servers':
     case 'Settings':
     case 'Saves':
@@ -700,6 +705,7 @@ function goTo(next: Tab, sub: string, focus: boolean, smooth: boolean): void {
     if (state.tab === 'Saves') void refreshSaveSources()
     if (state.tab === 'Mods') void refreshMods()
     if (state.tab === 'Servers') void refreshServers()
+    if (state.tab === 'Trophies') void refreshTrophies()
   }
   showPage(primaryTab(), smooth)
   if (turned) {
@@ -1180,7 +1186,7 @@ function mountShell(): void {
         </nav>
         <div class="grow" data-tauri-drag-region></div>
         <div class="nav-tools" role="group" aria-label="${tx('Tools')}">
-          ${(['Servers', 'Mods', 'System'] as Tab[]).map(id => `<button type="button" class="nv-icon" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="page-${id}"
+          ${(['Trophies', 'Servers', 'Mods', 'System'] as Tab[]).map(id => `<button type="button" class="nv-icon" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="page-${id}"
             aria-selected="${id === primaryTab()}" aria-label="${tx(pages[id].label)}" title="${tx(pages[id].label)}">${pages[id].icon}${
               id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>' : ''
             }</button>`).join('')}
@@ -1223,6 +1229,10 @@ function mountShell(): void {
           <section class="page" id="page-Servers" data-page="Servers" role="tabpanel" aria-labelledby="tab-Servers">
             <div class="page-title" aria-hidden="true">${tx('RP Servers')}</div>
             <div class="pane" id="pane-Servers"></div>
+          </section>
+          <section class="page" id="page-Trophies" data-page="Trophies" role="tabpanel" aria-labelledby="tab-Trophies">
+            <div class="page-title" aria-hidden="true">${tx('Trophies')}</div>
+            <div class="pane" id="pane-Trophies"></div>
           </section>
           ${actionbar()}
         </div>

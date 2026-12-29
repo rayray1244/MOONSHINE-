@@ -33,6 +33,7 @@ pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
 type This = *const Object;
 
 static PROFILE: u8 = 0;
+static ACHIEVEMENTS: u8 = 0;
 static TEXT: u8 = 0;
 
 extern "system" fn profile_card_async(
@@ -47,6 +48,20 @@ extern "system" fn profile_card_async(
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const PROFILE).cast(), 0, none, none.cast())
+}
+
+extern "system" fn achievements_async(
+    _: This,
+    block: *mut AsyncBlock,
+    _user: *const c_void,
+    title_id: u32,
+) -> HRESULT {
+    tracing::debug!(title_id = format_args!("{title_id:08X}"), "achievements ui: nothing to show");
+    xasync::finished(block, (&raw const ACHIEVEMENTS).cast(), S_OK)
+}
+extern "system" fn achievements_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const ACHIEVEMENTS).cast(), 0, none, none.cast())
 }
 
 /// The title treats `E_ABORT` as cancelled and goes on; any
@@ -231,8 +246,8 @@ static VTABLE: Methods<20> = Methods([
     missing::<6> as *const (),        // 0x30
     profile_card_async as *const (),  // 0x38
     profile_card_result as *const (), // 0x40
-    missing::<9> as *const (),        // 0x48 achievements
-    missing::<10> as *const (),       // 0x50
+    achievements_async as *const (),  // 0x48 XGameUiShowAchievementsAsync
+    achievements_result as *const (), // 0x50 XGameUiShowAchievementsResult
     missing::<11> as *const (),       // 0x58 player picker
     missing::<12> as *const (),       // 0x60
     missing::<13> as *const (),       // 0x68
@@ -243,3 +258,22 @@ static VTABLE: Methods<20> = Methods([
     text_entry_size as *const (),     // 0x90
     text_entry_result as *const (),   // 0x98
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_achievements_async_and_result_succeed_cleanly() {
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let hr_async = achievements_async(&OBJECT, &mut block, std::ptr::null(), 0x7952_987A);
+        assert_eq!(hr_async, S_OK);
+        let hr_result = achievements_result(&OBJECT, &mut block);
+        assert_eq!(hr_result, S_OK);
+    }
+}

@@ -112,6 +112,48 @@ fn root_parameters_require_a_first_write_after_each_reset() {
 }
 
 #[test]
+fn static_ro_mask_invalidates_only_static_root_cbvs_and_srvs_after_barriers() {
+    let mut set = Set::default();
+    set.anew(0x100);
+    assert!(!set.has_kind(0, Kind::Constants, 0x1000));
+    assert!(!set.has_kind(1, Kind::Shader, 0x2000));
+    assert!(!set.has_kind(2, Kind::VolatileShader, 0x3000));
+    assert!(!set.has_kind(3, Kind::Unordered, 0x4000));
+    assert!(!set.has_kind(4, Kind::Views, 0x5000));
+    assert!(!set.has_kind(5, Kind::Views, 0x6000));
+    assert_eq!(set.static_ro_mask, (1u64 << 0) | (1u64 << 1));
+
+    // Before a barrier, every bound parameter hits the cache.
+    assert!(set.has_kind(0, Kind::Constants, 0x1000));
+    assert!(set.has_kind(1, Kind::Shader, 0x2000));
+    assert!(set.has_kind(2, Kind::VolatileShader, 0x3000));
+    assert!(set.has_kind(3, Kind::Unordered, 0x4000));
+    assert!(set.has_kind(4, Kind::Views, 0x5000));
+    assert!(set.has_kind(5, Kind::Views, 0x6000));
+
+    // After a memory barrier, DATA_STATIC_WHILE_SET_AT_EXECUTE root CBVs/SRVs MUST be invalidated,
+    // while DATA_VOLATILE tables, samplers, root UAVs, and `words_root` stay valid.
+    set.invalidate_static_ro();
+    assert!(!set.has_kind(0, Kind::Constants, 0x1000));
+    assert!(!set.has_kind(1, Kind::Shader, 0x2000));
+    assert!(set.has_kind(2, Kind::VolatileShader, 0x3000));
+    assert!(set.has_kind(3, Kind::Unordered, 0x4000));
+    assert!(set.has_kind(4, Kind::Views, 0x5000));
+    assert!(set.has_kind(5, Kind::Views, 0x6000));
+
+    // Re-binding restores them as valid until the next barrier.
+    assert!(set.has_kind(0, Kind::Constants, 0x1000));
+    assert!(set.has_kind(1, Kind::Shader, 0x2000));
+
+    // Switching root signatures resets both `valid` and `static_ro_mask`.
+    set.anew(0x200);
+    assert_eq!(set.static_ro_mask, 0);
+    assert!(!set.has_kind(0, Kind::Views, 0x7000));
+    set.invalidate_static_ro();
+    assert!(set.has_kind(0, Kind::Views, 0x7000));
+}
+
+#[test]
 fn root_words_match_each_parameter_only_in_the_current_signature_and_list() {
     let mut set = Set::default();
     let mut words = [7; 64];
@@ -586,6 +628,7 @@ fn table_words_reuse_only_their_own_fresh_buffer() {
     let reused = || d.r.views.counts.reused_buffers();
     for slot_entries in [vec![], vec![(TABLE_A, 0)]] {
         let plan = Plan { slot_entries, all_slot_tables: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 };
+        d.rec.transient_buffers.clear();
         d.rec.tables[0][0] = Table { run: NONE, cells: entries.to_vec(), ..Table::default() };
         let before = reused();
         // SAFETY: the desk owns both records and the buffer stays live.
@@ -704,6 +747,61 @@ fn ready_table_words_change_with_the_numbered_entries() {
     let zero_copy = unsafe { d.rec.words(0, 0, TABLE_A, false, &all_plan, &[]).expect("all_slot_tables words") };
     assert_eq!(zero_copy, Views::table(20, false));
     assert_eq!(d.rec.tally.ready_copied, 2);
+
+    // On compute (`n == 1`), `all_slot_tables` must only `bring()` persistent entries (memoized on the table)
+    // and never allocate ring slots or strip arena short-words for built-table CBVs.
+    let cbv_record = d.m.of(constant_record(ARENA + 0x40, 64)) as u64;
+    let built_cells = vec![
+        Cell { record: cbv_record, known: false, ..EMPTY },
+        Cell { record: d.record(20) as u64, known: false, ..EMPTY },
+    ];
+    d.rec.tables[1][0] = Table { run: NONE, cells: built_cells, ..Table::default() };
+    let ring_before = d.rec.ring;
+    // SAFETY: built table records and persistent views remain live.
+    let at = unsafe { d.rec.words(1, 0, TABLE_A, false, &all_plan, &[]).expect("compute built all_slot_tables words") };
+    assert_eq!(d.rec.ring, ring_before, "arena CBV in all_slot_tables must not allocate a ring slot");
+    assert_eq!(d.rec.tables[1][0].brought_all, 2);
+    assert_eq!(d.rec.tables[1][0].cells[0].slot, NONE);
+    assert_ne!(d.rec.tables[1][0].cells[0].short & super::super::views::BYTES, 0, "arena CBV must keep bit-31 short word");
+    // SAFETY: reading the two words just written into the mapped tables buffer.
+    let first_word = unsafe { ((d.r.views.tables.cpu + at as usize) as *const u32).read_volatile() };
+    assert_eq!(first_word, d.rec.tables[1][0].cells[0].short);
+    d.quiet();
+}
+
+#[test]
+fn transient_buffer_views_reuse_ring_slots_within_frame_and_clear_on_segment() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(mut d) = Desk::new("transient-buf-cache", &[], &[]) else { return };
+    let object = api::buffer(HIGH + 256, 256);
+    let desc = [41, 1, 0x1688, 0, 0, 0, 16, 0, 0, 0];
+    let record = records::of_object(false, Name::of(object), Some(&desc), records::NOWHERE).unwrap();
+    let cell = Cell { record: d.m.of(record) as u64, known: false, ..EMPTY };
+    d.rec.tables[0][0] = Table { run: NONE, cells: vec![cell], ..Table::default() };
+    d.rec.tables[0][1] = Table { run: NONE, cells: vec![cell], ..Table::default() };
+    d.rec.tables[0][2] = Table { run: NONE, cells: vec![cell], ..Table::default() };
+
+    let reused = || d.r.views.counts.reused_buffers();
+    let before = reused();
+    // SAFETY: the desk owns the records and the buffer stays live.
+    unsafe {
+        let s0 = d.rec.slot_of(0, 0, 0);
+        assert_eq!(reused(), before + 1);
+        assert_eq!(d.r.views.va(s0), d.r.space.va(HIGH + 256));
+
+        // Second table in the same frame hits `transient_buffers` and reuses `s0` with zero new descriptor creation.
+        let s1 = d.rec.slot_of(0, 1, 0);
+        assert_eq!(s1, s0);
+        assert_eq!(reused(), before + 1);
+        assert_eq!(d.rec.tables[0][1].cells[0].va, d.r.space.va(HIGH + 256));
+
+        // `segment()` clears the transient buffer cache so a subsequent lookup allocates fresh.
+        d.rec.segment();
+        let s2 = d.rec.slot_of(0, 2, 0);
+        assert_ne!(s2, s0);
+        assert_eq!(reused(), before + 2);
+    }
+    assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
     d.quiet();
 }
 

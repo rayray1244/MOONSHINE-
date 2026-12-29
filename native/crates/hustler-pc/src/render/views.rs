@@ -448,8 +448,17 @@ impl Counts {
 
 /// A buffer decoded while resolving a single draw entry. Never stored in a table.
 pub(super) struct DrawBuffer {
-    view: BufferView,
+    pub(super) record: Words,
+    pub(super) view: BufferView,
     owner: Option<Name>,
+}
+
+impl DrawBuffer {
+    /// Whether the owning engine object (if any) is still a live buffer.
+    #[inline]
+    pub(super) fn live(&self) -> bool {
+        self.owner.is_none_or(|owner| matches!(owner.what(), Some(What::Buffer { .. })))
+    }
 }
 
 /// See the module.
@@ -756,7 +765,7 @@ impl Views {
 
     /// Writes a buffer view into a slot of either region. `false`: the card has no such view, the slot holds none.
     pub(crate) fn buffer(&self, slot: u32, v: &BufferView) -> bool {
-        let Some((mut window, mut at)) = self.space.place_of_any(v.address) else {
+        let Some((mut window, mut at, mut room, va)) = self.space.window_place_room_va(v.address) else {
             self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
             self.nothing(slot, v.unordered, decode::BUFFER);
             return false;
@@ -765,7 +774,6 @@ impl Views {
             Form::Raw => (DXGI_FORMAT_R32_TYPELESS, 4, true),
             Form::Typed { format, texel } => (DXGI_FORMAT(format as i32), u64::from(texel), false),
         };
-        let mut room = self.space.room(v.address);
         if element == 12
             && at % 12 != 0
             && let Some(other) = self.space.on_twelve(v.address, 12 * u64::from(v.count))
@@ -819,7 +827,7 @@ impl Views {
                 }
             }
         }
-        self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
+        self.says(slot, va + u64::from(v.shift), 0, v.shift, v.stride);
         true
     }
 
@@ -1337,9 +1345,7 @@ impl Views {
     /// The owner slot, if any, must still be readable as in `raw_bytes`.
     pub(super) unsafe fn draw_buffer(&self, slot: u32, decoded: DrawBuffer) -> bool {
         debug_assert!(Self::of_ring(slot));
-        if let Some(owner) = decoded.owner
-            && !matches!(owner.what(), Some(What::Buffer { .. }))
-        {
+        if !decoded.live() {
             return false;
         }
         let v = decoded.view;
@@ -1371,7 +1377,7 @@ impl Views {
         // Placed descriptors translate the address too. Object descriptors
         // use the original address, so keep their old path if it differs.
         if owner.is_none() || address == memory {
-            decoded(DrawBuffer { view: v, owner });
+            decoded(DrawBuffer { record: *record, view: v, owner });
         }
         (v.form == Form::Raw).then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)))
     }

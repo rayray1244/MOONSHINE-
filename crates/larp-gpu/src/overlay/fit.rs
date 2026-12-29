@@ -2,6 +2,7 @@
 //! go to the same layout that measured the picture.
 
 use super::PanelPosition;
+use larp_overlay::achievements::{TOAST_SIZE, ToastCorner, toast_origin};
 use larp_overlay::{Notice, Point, Size, settings::SIZE};
 
 // F9 and notices share a type scale. Keep the smallest HUD body text
@@ -135,6 +136,67 @@ pub(super) fn notice((width, height): (u32, u32), room: Room, view: &Notice) -> 
         }
     }
     None
+}
+
+/// On-screen placement of an achievement toast texture, clamped inside the
+/// viewport so partially offscreen slide-in/out frames reuse a fixed texture
+/// size via `(shift_x, shift_y)` pixel offset inside the buffer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ToastPlacement {
+    pub fit: Fit,
+    pub shift_x: i32,
+    pub shift_y: i32,
+}
+
+/// Display scale passed to [`larp_overlay::achievements::toast_picture_scaled`]
+/// so the toast matches 720p reference proportions on 1080p/1440p/4K outputs
+/// while shrinking cleanly on narrow or small viewports.
+pub(super) fn toast_display_scale((width, height): (u32, u32), user_scale_pct: u16) -> Option<f32> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let user_scale = f32::from(user_scale_pct.clamp(75, 150)) / 100.0;
+    let base = height as f32 / 720.0;
+    let max_w = (width as f32 * 0.90) / (TOAST_SIZE.width * user_scale);
+    let max_h = (height as f32 * 0.40) / (TOAST_SIZE.height * user_scale);
+    let display_scale = base.min(max_w).min(max_h);
+    if !display_scale.is_finite() || display_scale <= 0.0 {
+        return None;
+    }
+    let final_scale = (user_scale * display_scale).clamp(0.5, 4.0);
+    let pw = (TOAST_SIZE.width * final_scale).round() as u32;
+    let ph = (TOAST_SIZE.height * final_scale).round() as u32;
+    if pw == 0 || ph == 0 || pw > width || ph > height {
+        return None;
+    }
+    Some(display_scale)
+}
+
+/// Place a pre-rendered toast picture on `viewport` using
+/// [`larp_overlay::achievements::toast_origin`]. Returns `None` when the toast
+/// is completely offscreen or larger than `viewport`.
+pub(super) fn toast(
+    viewport: (u32, u32),
+    picture: (u32, u32),
+    corner: ToastCorner,
+    slide_offset_frac: f32,
+) -> Option<ToastPlacement> {
+    let (vw, vh) = viewport;
+    let (pw, ph) = picture;
+    if pw == 0 || ph == 0 || pw > vw || ph > vh {
+        return None;
+    }
+    let (ox, oy) = toast_origin(corner, viewport, picture, slide_offset_frac);
+    if ox + pw as i32 <= 0 || ox >= vw as i32 || oy + ph as i32 <= 0 || oy >= vh as i32 {
+        return None;
+    }
+    let fit_x = ox.clamp(0, (vw - pw) as i32) as u32;
+    let fit_y = oy.clamp(0, (vh - ph) as i32) as u32;
+    Some(ToastPlacement {
+        fit: Fit { x: fit_x, y: fit_y, scale: 1.0, most: pw as f32 },
+        shift_x: ox - fit_x as i32,
+        shift_y: oy - fit_y as i32,
+    })
 }
 
 #[cfg(test)]
@@ -343,5 +405,42 @@ mod tests {
                 assert_eq!(notice(output, room, &view), notice(output, Room::default(), &view));
             }
         }
+    }
+
+    #[test]
+    fn toast_fit_places_resting_and_sliding_frames_within_viewport() {
+        for output in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let ds = toast_display_scale(output, 100).unwrap();
+            let pic = (
+                (TOAST_SIZE.width * ds).round() as u32,
+                (TOAST_SIZE.height * ds).round() as u32,
+            );
+            for corner in [
+                ToastCorner::BottomCenter,
+                ToastCorner::BottomRight,
+                ToastCorner::BottomLeft,
+                ToastCorner::TopRight,
+                ToastCorner::TopLeft,
+                ToastCorner::TopCenter,
+            ] {
+                let resting = toast(output, pic, corner, 0.0).unwrap();
+                assert_eq!((resting.shift_x, resting.shift_y), (0, 0));
+                assert!(resting.fit.x + pic.0 <= output.0);
+                assert!(resting.fit.y + pic.1 <= output.1);
+
+                // Mid-slide partially offscreen still fits inside viewport via shift.
+                let mid = toast(output, pic, corner, 0.5).unwrap();
+                assert!(mid.fit.x + pic.0 <= output.0);
+                assert!(mid.fit.y + pic.1 <= output.1);
+                let (ox, oy) = toast_origin(corner, output, pic, 0.5);
+                assert_eq!(mid.fit.x as i32 + mid.shift_x, ox);
+                assert_eq!(mid.fit.y as i32 + mid.shift_y, oy);
+
+                // Fully slid offscreen yields None.
+                assert!(toast(output, pic, corner, 1.0).is_none());
+            }
+        }
+        assert!(toast_display_scale((0, 720), 100).is_none());
+        assert!(toast_display_scale((100, 40), 100).is_none());
     }
 }

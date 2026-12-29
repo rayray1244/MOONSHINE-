@@ -336,3 +336,85 @@ fn all_kinds_of_lists_in_any_order() {
     live.iter_mut().for_each(|(asks, _)| p.give_back(asks.list()));
     assert!(is_empty(&p) && WRONG.get() == 0);
 }
+
+#[test]
+fn committed_bitmap_tracks_single_and_multi_word_boundaries() {
+    let base = 0x10_0000_0000usize;
+    let map = CommittedMap::new(base, 200);
+    let page = PAGE as u64;
+    let addr = |p: u64| base as u64 + p * page;
+
+    // Empty / out-of-range / overflow / zero-length queries never report committed.
+    assert!(!CommittedMap::new(base, 0).is_committed_range(addr(0), 1));
+    assert!(!map.is_committed_range(addr(0), 0));
+    assert!(!map.is_committed_range(addr(0) - 1, 1));
+    assert!(!map.is_committed_range(addr(0) - 1, 2));
+    assert!(!map.is_committed_range(addr(200), 1));
+    assert!(!map.is_committed_range(addr(199), page + 1));
+    assert!(!map.is_committed_range(u64::MAX - 8, 16));
+    assert!(!map.is_committed_range(addr(0), page));
+
+    // Single-page bit at word boundaries (0, 63, 64, 199).
+    for p in [0u32, 63, 64, 199] {
+        map.set_range(p, 1);
+        assert!(map.is_committed_range(addr(u64::from(p)), 1));
+        assert!(map.is_committed_range(addr(u64::from(p)) + page - 1, 1));
+        assert!(map.is_committed_range(addr(u64::from(p)), page));
+    }
+    // Pages 63 and 64 are adjacent across the word 0 -> word 1 seam.
+    assert!(map.is_committed_range(addr(63) + page - 1, 2));
+    assert!(map.is_committed_range(addr(63), 2 * page));
+    assert!(!map.is_committed_range(addr(62) + page - 1, 2));
+    assert!(!map.is_committed_range(addr(63), 2 * page + 1));
+
+    // Clear page 64: seam crossing fails while page 63 remains committed.
+    map.clear_range(64, 1);
+    assert!(map.is_committed_range(addr(63), page));
+    assert!(!map.is_committed_range(addr(63) + page - 1, 2));
+    assert!(!map.is_committed_range(addr(64), 1));
+
+    // Multi-word range [60, 132) spans words 0, 1, and 2.
+    map.set_range(60, 72);
+    assert!(map.is_committed_range(addr(60), 72 * page));
+    assert!(map.is_committed_range(addr(60) + 123, 72 * page - 246));
+    assert!(!map.is_committed_range(addr(59) + page - 1, 2));
+    assert!(!map.is_committed_range(addr(60), 73 * page));
+
+    // Punch a hole in the middle word (pages 95..97) and verify neighbors remain committed.
+    map.clear_range(95, 2);
+    assert!(!map.is_committed_range(addr(60), 72 * page));
+    assert!(map.is_committed_range(addr(60), 35 * page));
+    assert!(!map.is_committed_range(addr(94) + page - 1, 2));
+    assert!(!map.is_committed_range(addr(95), page));
+    assert!(!map.is_committed_range(addr(96), page));
+    assert!(map.is_committed_range(addr(97), 35 * page));
+
+    // Clearing a zero-length range is a no-op; re-setting the hole restores the full range.
+    map.clear_range(97, 0);
+    map.set_range(95, 2);
+    assert!(map.is_committed_range(addr(60), 72 * page));
+}
+
+#[test]
+fn pool_updates_committed_bitmap_across_commit_keep_and_eviction() {
+    let mut p = pool(8 * MB, 8 * MB);
+    // Keep at most 2 pages warm so the third returned page evicts and decommits the first.
+    p.kept.most = 2;
+    let mut a = Asks::new(&[], &[2 * PAGE]);
+    let mut b = Asks::new(&[], &[2 * PAGE]);
+    assert!(p.hand_out(a.list()));
+    assert!(p.hand_out(b.list()));
+    assert!(p.committed.is_committed_range(a.at(0) as u64, (2 * PAGE) as u64));
+    assert!(p.committed.is_committed_range(b.at(0) as u64, (2 * PAGE) as u64));
+    assert!(!p.committed.is_committed_range(a.at(0) as u64, (5 * PAGE) as u64));
+
+    // Returning `a` keeps its 2 pages warm (still committed in Windows and in the bitmap).
+    p.give_back(a.list());
+    assert!(p.committed.is_committed_range(a.at(0) as u64, (2 * PAGE) as u64));
+
+    // Returning `b` overflows `kept.most == 2`, evicting and decommitting `a`'s pages while `b` stays kept.
+    p.give_back(b.list());
+    assert!(!p.committed.is_committed_range(a.at(0) as u64, PAGE as u64));
+    assert!(!p.committed.is_committed_range((a.at(0) + PAGE) as u64, PAGE as u64));
+    assert!(p.committed.is_committed_range(b.at(0) as u64, (2 * PAGE) as u64));
+}

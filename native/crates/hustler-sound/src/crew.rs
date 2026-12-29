@@ -11,7 +11,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadInformation, SetThreadPriority, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_TIME_CRITICAL,
+    ThreadPowerThrottling,
+};
 
 use crate::{Sound, lock};
 
@@ -131,6 +135,7 @@ impl Sound {
     }
 
     fn run(&self) {
+        disable_ecoqos();
         // SAFETY: the thread's own handle and a priority there is.
         if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } {
             tracing::warn!("sound: a decoding thread keeps the usual priority: {e}");
@@ -157,6 +162,37 @@ impl Sound {
                 Job::Voice(_) => {}
             }
         }
+    }
+}
+
+/// Disables EcoQoS execution-speed throttling on audio decoder threads unless
+/// `LARP_DISABLE_ECOQOS=0` is explicitly set.
+fn disable_ecoqos() {
+    let off = std::env::var("LARP_DISABLE_ECOQOS").ok().is_some_and(|v| {
+        let s = v.trim();
+        s.eq_ignore_ascii_case("0")
+            || s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("no")
+    });
+    if off {
+        return;
+    }
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the thread's own pseudo-handle and a valid power-throttling state struct.
+    if let Err(e) = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    } {
+        tracing::debug!("sound: host declined disabling thread power throttling: {e}");
     }
 }
 

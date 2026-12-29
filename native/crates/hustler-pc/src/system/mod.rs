@@ -1,5 +1,6 @@
 //! The game's side of the system: what it asked of the console, asked of Windows (docs/PC_SYSTEM.md).
 mod absent;
+mod achievements;
 mod alone;
 pub mod census;
 mod ending;
@@ -20,10 +21,10 @@ pub(crate) mod restart;
 mod saves;
 mod services;
 mod store;
-mod streamed;
+pub(crate) mod streamed;
 mod streams;
 mod tasks;
-mod threads;
+pub(crate) mod threads;
 mod title;
 mod user;
 pub(crate) mod window;
@@ -162,6 +163,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         files::install(base, &game.folder, &game.temporary, &game.storage)?;
         streams::install(base)?;
         services::install(base, game)?;
+        achievements::install(hash, base);
         memory::install(base)?;
         heap_check::install(base)?;
         heap_watch::install(base)?;

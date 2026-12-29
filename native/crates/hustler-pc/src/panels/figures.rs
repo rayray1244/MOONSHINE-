@@ -104,7 +104,7 @@ impl Figures {
 
 /// The MOONSHINE release version shown on the in-game overlay.
 fn version() -> &'static str {
-    "0.11.1"
+    "0.12.0"
 }
 
 /// Where the panel lies and how large it is, as in the normal renderer (`larp-gpu`, `overlay/fit.rs`).

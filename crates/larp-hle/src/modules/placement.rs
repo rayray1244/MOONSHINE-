@@ -246,8 +246,341 @@ fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
         .collect();
     let under = largest_cache_mask(&caches, fast);
     let preferred = if under & fast != 0 { under & fast } else { fast };
-    // A second equal-class cache domain is not an efficiency core.
+    // `preferred` isolates the 3D V-Cache or primary CCD when `preferred != fast`,
+    // allowing background workers to offload onto the non-preferred CCD.
     Some((preferred, fast))
+}
+
+type GetCpuSetsFn = unsafe extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32;
+type SetCpuSetsFn = unsafe extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+
+struct CpuSetApi {
+    get: GetCpuSetsFn,
+    set: SetCpuSetsFn,
+}
+
+/// Dynamically resolves Windows 10+ CPU Set APIs from `kernel32.dll`.
+/// Returns `None` on older Windows / Wine builds lacking either export.
+fn cpu_set_api() -> Option<&'static CpuSetApi> {
+    static API: OnceLock<Option<CpuSetApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        let get = crate::host::function("kernel32.dll", "GetSystemCpuSetInformation")?;
+        let set = crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets")?;
+        // SAFETY: documented System32 `kernel32.dll` export signatures.
+        Some(unsafe {
+            CpuSetApi {
+                get: std::mem::transmute::<usize, GetCpuSetsFn>(get),
+                set: std::mem::transmute::<usize, SetCpuSetsFn>(set),
+            }
+        })
+    })
+    .as_ref()
+}
+
+fn set_thread_cpu_sets(thread: *mut c_void, ids: &[u32]) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let Some(api) = cpu_set_api() else { return false };
+    let Ok(count) = u32::try_from(ids.len()) else { return false };
+    // SAFETY: valid thread handle and contiguous slice of `count` CPU Set IDs.
+    unsafe { (api.set)(thread, ids.as_ptr(), count) != 0 }
+}
+
+fn clear_thread_cpu_sets(thread: *mut c_void) -> bool {
+    let Some(api) = cpu_set_api() else { return false };
+    // SAFETY: valid thread handle; count 0 with null pointer clears thread CPU-set selection.
+    unsafe { (api.set)(thread, std::ptr::null(), 0) != 0 }
+}
+
+/// One logical processor described by `GetSystemCpuSetInformation`, enriched with
+/// its L3 cache domain and size from `GetLogicalProcessorInformationEx(RelationCache)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CpuSetEntry {
+    id: u32,
+    group: u16,
+    logical: u8,
+    core: u8,
+    llc: u32,
+    efficiency: u8,
+    l3_size: u64,
+}
+
+/// Multi-group L3 cache descriptor parsed from `RelationCache`.
+struct L3Domain {
+    size: u64,
+    groups: Vec<(u16, u64)>,
+}
+
+fn host_l3_domains() -> Vec<L3Domain> {
+    const ENTRY: usize = 56;
+    let mut domains = Vec::new();
+    for entry in described(CACHE).unwrap_or_default() {
+        if entry.len() < ENTRY || entry[8] != 3 {
+            continue;
+        }
+        let size = word(&entry, 12, 4);
+        let group_count = (word(&entry, 38, 2) as usize).max(1);
+        let mut groups = Vec::with_capacity(group_count);
+        for g in 0..group_count {
+            let base = 40 + g * 16;
+            if base + 16 > entry.len() {
+                break;
+            }
+            let mask = word(&entry, base, 8);
+            let group = word(&entry, base + 8, 2) as u16;
+            if mask != 0 {
+                groups.push((group, mask));
+            }
+        }
+        if groups.is_empty() {
+            continue;
+        }
+        groups.sort_unstable();
+        groups.dedup();
+        if !domains.iter().any(|d: &L3Domain| d.size == size && d.groups == groups) {
+            domains.push(L3Domain { size, groups });
+        }
+    }
+    domains.sort_unstable_by_key(|d| {
+        d.groups
+            .iter()
+            .map(|&(g, m)| (g, m.trailing_zeros()))
+            .min()
+            .unwrap_or((u16::MAX, u32::MAX))
+    });
+    domains
+}
+
+fn query_host_cpu_sets() -> Option<Vec<CpuSetEntry>> {
+    use windows_sys::Win32::System::SystemInformation::{
+        CpuSetInformation, SYSTEM_CPU_SET_INFORMATION, SYSTEM_CPU_SET_INFORMATION_ALLOCATED,
+        SYSTEM_CPU_SET_INFORMATION_ALLOCATED_TO_TARGET_PROCESS,
+    };
+    let api = cpu_set_api()?;
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let mut len = 0u32;
+    // SAFETY: queries required byte length for system CPU sets.
+    unsafe { (api.get)(std::ptr::null_mut(), 0, &mut len, process, 0) };
+    if len == 0 {
+        return None;
+    }
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    let cap = u32::try_from(words.len() * 8).ok()?;
+    // SAFETY: `words` is 8-byte aligned and holds `cap` writable bytes.
+    let ok = unsafe { (api.get)(words.as_mut_ptr().cast(), cap, &mut len, process, 0) };
+    if ok == 0 || len == 0 || (len as usize) > words.len() * 8 {
+        return None;
+    }
+    // SAFETY: `words` contains `len` bytes initialized by `GetSystemCpuSetInformation`.
+    let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len as usize) };
+    let domains = host_l3_domains();
+    let mut cpus = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= bytes.len() {
+        let size = u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        if size < size_of::<SYSTEM_CPU_SET_INFORMATION>() || offset + size > bytes.len() {
+            break;
+        }
+        // SAFETY: `offset + size <= bytes.len()` and `size >= size_of::<SYSTEM_CPU_SET_INFORMATION>()`.
+        let info = unsafe {
+            bytes
+                .as_ptr()
+                .add(offset)
+                .cast::<SYSTEM_CPU_SET_INFORMATION>()
+                .read_unaligned()
+        };
+        if info.Type == CpuSetInformation {
+            // SAFETY: `info.Type == CpuSetInformation` selects `Anonymous.CpuSet`.
+            let cs = unsafe { info.Anonymous.CpuSet };
+            // SAFETY: `AllFlags` is the raw byte view of the bitfield union.
+            let flags = unsafe { cs.Anonymous1.AllFlags };
+            let foreign = (flags & SYSTEM_CPU_SET_INFORMATION_ALLOCATED as u8) != 0
+                && (flags & SYSTEM_CPU_SET_INFORMATION_ALLOCATED_TO_TARGET_PROCESS as u8) == 0;
+            if !foreign && cs.LogicalProcessorIndex < 64 {
+                let bit = 1u64 << cs.LogicalProcessorIndex;
+                let (llc, l3_size) = domains
+                    .iter()
+                    .enumerate()
+                    .find(|(_, d)| d.groups.iter().any(|&(g, m)| g == cs.Group && (m & bit) != 0))
+                    .map_or_else(
+                        || (((u32::from(cs.Group)) << 8) | u32::from(cs.LastLevelCacheIndex), 0),
+                        |(idx, d)| (idx as u32, d.size),
+                    );
+                cpus.push(CpuSetEntry {
+                    id: cs.Id,
+                    group: cs.Group,
+                    logical: cs.LogicalProcessorIndex,
+                    core: cs.CoreIndex,
+                    llc,
+                    efficiency: cs.EfficiencyClass,
+                    l3_size,
+                });
+            }
+        }
+        offset += size;
+    }
+    if cpus.is_empty() {
+        return None;
+    }
+    // On single-group hosts, respect explicit process affinity restrictions (e.g. Process Lasso / `start /affinity`).
+    if cpus.iter().all(|c| c.group == 0) {
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) != 0 && allowed != 0 {
+            let allowed = allowed as u64;
+            cpus.retain(|c| ((allowed >> c.logical) & 1) != 0);
+        }
+    }
+    (!cpus.is_empty()).then_some(cpus)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CpuSetPlan {
+    placement: Placement,
+    frame_sets: Vec<u32>,
+    primary_sets: Vec<u32>,
+    bg_sets: Vec<u32>,
+    bg_mask: u64,
+    frame_count: usize,
+}
+
+impl CpuSetPlan {
+    fn has_frame_binding(&self) -> bool {
+        self.placement.bound.is_some() || !self.frame_sets.is_empty()
+    }
+}
+
+/// Partitions logical CPUs into frame/title vs background CPU sets across single-
+/// and multi-group hosts. On uniform single-CCD hosts in `Mode::Fast`, returns
+/// empty `frame_sets` and `bg_sets` so placement is a 100% zero-op.
+fn partition_cpu_sets(cpus: &[CpuSetEntry], mode: Mode) -> CpuSetPlan {
+    if cpus.is_empty() {
+        return CpuSetPlan::default();
+    }
+    let total = cpus.len();
+    let max_eff = cpus.iter().map(|c| c.efficiency).max().unwrap_or(0);
+    let fast: Vec<&CpuSetEntry> = cpus.iter().filter(|c| c.efficiency == max_eff).collect();
+
+    // Group fast CPUs by LLC domain: llc -> (l3_size, count, lowest (group, logical)).
+    let mut domains: BTreeMap<u32, (u64, usize, (u16, u8))> = BTreeMap::new();
+    for &c in &fast {
+        domains
+            .entry(c.llc)
+            .and_modify(|(sz, count, pos)| {
+                *sz = (*sz).max(c.l3_size);
+                *count += 1;
+                *pos = (*pos).min((c.group, c.logical));
+            })
+            .or_insert((c.l3_size, 1, (c.group, c.logical)));
+    }
+
+    let preferred: Vec<&CpuSetEntry> = if domains.len() <= 1 {
+        fast
+    } else {
+        let max_l3 = domains.values().map(|&(sz, _, _)| sz).max().unwrap_or(0);
+        let min_l3 = domains.values().map(|&(sz, _, _)| sz).min().unwrap_or(0);
+        let asymmetric = max_l3 > min_l3 && max_l3 > 0;
+        let mut candidates: Vec<(u32, usize, (u16, u8))> = domains
+            .iter()
+            .filter(|&(_, &(sz, _, _))| !asymmetric || sz == max_l3)
+            .map(|(&llc, &(_, count, pos))| (llc, count, pos))
+            .collect();
+        candidates.sort_unstable_by_key(|&(_, _, pos)| pos);
+        let chosen_llcs: Vec<u32> = if candidates.len() == 1 {
+            vec![candidates[0].0]
+        } else if let Some(&(llc, _, _)) = candidates.iter().find(|&&(_, count, _)| count >= CONSOLE_PROCESSORS) {
+            vec![llc]
+        } else {
+            candidates.into_iter().map(|(llc, _, _)| llc).collect()
+        };
+        fast.into_iter().filter(|c| chosen_llcs.contains(&c.llc)).collect()
+    };
+
+    // One primary logical CPU per physical core `(group, core)` in `preferred`.
+    let mut primary_by_core: BTreeMap<(u16, u8), &CpuSetEntry> = BTreeMap::new();
+    for &c in &preferred {
+        primary_by_core
+            .entry((c.group, c.core))
+            .and_modify(|existing| {
+                if c.logical < existing.logical {
+                    *existing = c;
+                }
+            })
+            .or_insert(c);
+    }
+    let physical = primary_by_core.len();
+    let primary: Vec<&CpuSetEntry> = primary_by_core.into_values().collect();
+
+    let strict_ids = |slice: &[&CpuSetEntry]| -> Vec<u32> {
+        if !slice.is_empty() && slice.len() < total {
+            slice.iter().map(|c| c.id).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let group0_mask = |slice: &[&CpuSetEntry], non_empty: bool| -> Option<usize> {
+        if !non_empty || !slice.iter().all(|c| c.group == 0 && c.logical < 64) {
+            return None;
+        }
+        let mask = slice.iter().fold(0u64, |all, c| all | (1u64 << c.logical));
+        (mask != 0).then_some(mask as usize)
+    };
+
+    let pref_sets = strict_ids(&preferred);
+    let primary_sets = strict_ids(&primary);
+    let primary_mask = group0_mask(&primary, !primary_sets.is_empty());
+
+    let (frame_slice, frame_sets): (&[&CpuSetEntry], Vec<u32>) = match mode {
+        Mode::Fast => (&preferred, pref_sets),
+        Mode::Primary => {
+            if !primary_sets.is_empty() {
+                (&primary, primary_sets.clone())
+            } else {
+                (&preferred, pref_sets)
+            }
+        }
+        Mode::Title | Mode::Free => (&[], Vec::new()),
+    };
+
+    let frame_mask = group0_mask(frame_slice, !frame_sets.is_empty());
+    let frame_count = frame_sets.len();
+
+    let (bg_sets, bg_mask) = if frame_sets.is_empty() {
+        (Vec::new(), 0)
+    } else {
+        let pref_ids: std::collections::HashSet<u32> = preferred.iter().map(|c| c.id).collect();
+        let bg: Vec<&CpuSetEntry> = cpus.iter().filter(|c| !pref_ids.contains(&c.id)).collect();
+        if bg.len() >= 4 && preferred.len() >= 4 {
+            let ids = bg.iter().map(|c| c.id).collect();
+            let g0 = bg
+                .iter()
+                .filter(|c| c.group == 0 && c.logical < 64)
+                .fold(0u64, |all, c| all | (1u64 << c.logical));
+            let mask = if g0.count_ones() >= 4 { g0 } else { 0 };
+            (ids, mask)
+        } else {
+            (Vec::new(), 0)
+        }
+    };
+
+    CpuSetPlan {
+        placement: Placement {
+            bound: frame_mask,
+            primary: primary_mask,
+            physical,
+        },
+        frame_sets,
+        primary_sets,
+        bg_sets,
+        bg_mask,
+        frame_count,
+    }
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -284,11 +617,14 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if let Some(mask) = bound_to() {
-        larp_gpu::set_frame_threads(mask.count_ones() as usize);
-        larp_gpu::driver_threads::set_frame_processors(mask as u64);
+    let p = plan();
+    if p.has_frame_binding() {
+        larp_gpu::set_frame_threads(p.frame_count);
+        if let Some(mask) = p.placement.bound {
+            larp_gpu::driver_threads::set_frame_processors(mask as u64);
+        }
         larp_gpu::on_frame_thread(frame_thread);
-        if background_ecores_mask().is_some() {
+        if background_ecores_count() >= 4 {
             larp_gpu::on_background_thread(bind_background_ecores);
         }
         #[cfg(feature = "diagnostics")]
@@ -297,9 +633,9 @@ pub fn start() {
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
-fn spare_cores(allowed: u64, fast: u64) -> u64 {
-    let slow = allowed & !fast;
-    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
+fn spare_cores(allowed: u64, preferred: u64) -> u64 {
+    let slow = allowed & !preferred;
+    if slow.count_ones() >= 4 && (allowed & preferred).count_ones() >= 4 { slow } else { 0 }
 }
 
 fn background_ecores_enabled() -> bool {
@@ -324,52 +660,118 @@ fn background_ecores_mask() -> Option<usize> {
     }
 }
 
-/// Number of background E-cores available for offload (0 when disabled or non-hybrid).
+/// Number of background E-cores / non-V-Cache CCD logical processors available
+/// for offload (0 when disabled or uniform single-CCD).
 pub(crate) fn background_ecores_count() -> usize {
-    background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
+    if !background_ecores_enabled() {
+        return 0;
+    }
+    let p = plan();
+    if p.bg_sets.len() >= 4 {
+        p.bg_sets.len()
+    } else {
+        background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
+    }
 }
 
-/// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
-/// thread onto non-frame E-cores so background decompression/compiles never preempt
-/// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
+/// Soft-binds (`ecores_only = true`) or unbinds (`false`) the current background
+/// worker thread onto non-frame E-cores / non-V-Cache CCD via `SetThreadSelectedCpuSets`
+/// (with `SetThreadAffinityMask` fallback on older Windows / Wine) so background
+/// decompression/compiles never preempt frame threads without hard-starving if
+/// E-cores saturate.
 pub(crate) fn bind_background_ecores(ecores_only: bool) {
-    let Some(bg_mask) = background_ecores_mask() else { return };
-    // Restore the worker's original affinity on bulk loads. Its inherited
-    // mask may be narrower than the process-wide mask.
-    thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-    let previous = OLD.get();
-    if ecores_only == (previous != 0) { return; }
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
-    if old == 0 {
-        tracing::debug!("thread placement: background affinity request declined");
+    if !background_ecores_enabled() {
         return;
     }
-    OLD.set(if ecores_only { old } else { 0 });
+    let p = plan();
+    let has_sets = cpu_set_api().is_some() && p.bg_sets.len() >= 4;
+    let bg_mask = background_ecores_mask();
+    if !has_sets && bg_mask.is_none() {
+        return;
+    }
+    // 0 = unbound, 1 = soft CPU sets, 2 = hard affinity mask fallback.
+    thread_local! {
+        static MODE: Cell<u8> = const { Cell::new(0) };
+        static OLD: Cell<usize> = const { Cell::new(0) };
+    }
+    let current = MODE.get();
+    if ecores_only == (current != 0) {
+        return;
+    }
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ecores_only && !LOGGED.swap(true, Relaxed) {
-        tracing::info!(
-            ecores = listed(bg_mask as u64),
-            count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
-        );
+    if ecores_only {
+        if has_sets && set_thread_cpu_sets(current_thread(), &p.bg_sets) {
+            MODE.set(1);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!(
+                    count = p.bg_sets.len(),
+                    "thread placement: background decompression & in-world pipeline workers soft-offloaded via CPU sets (LARP_BG_ECORES=1)"
+                );
+            }
+            return;
+        }
+        let Some(bg_mask) = bg_mask else { return };
+        let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+        let old = set(current_thread(), bg_mask);
+        if old == 0 {
+            tracing::debug!("thread placement: background affinity request declined");
+            return;
+        }
+        OLD.set(old);
+        MODE.set(2);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                ecores = listed(bg_mask as u64),
+                count = bg_mask.count_ones(),
+                "thread placement: background decompression & in-world pipeline workers offloaded to E-cores/non-V-Cache CCD (LARP_BG_ECORES=1)"
+            );
+        }
+    } else {
+        match current {
+            1 => {
+                if clear_thread_cpu_sets(current_thread()) {
+                    MODE.set(0);
+                } else {
+                    tracing::debug!("thread placement: background CPU-set reset declined");
+                }
+            }
+            2 => {
+                let previous = OLD.get();
+                let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+                if set(current_thread(), previous) == 0 {
+                    tracing::debug!("thread placement: background affinity restore declined");
+                    return;
+                }
+                OLD.set(0);
+                MODE.set(0);
+            }
+            _ => {}
+        }
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Placement {
     bound: Option<usize>,
     primary: Option<usize>,
     physical: usize,
 }
 
+fn plan() -> &'static CpuSetPlan {
+    static CHOSEN: OnceLock<CpuSetPlan> = OnceLock::new();
+    CHOSEN.get_or_init(chosen_plan)
+}
+
 fn placement() -> Placement {
-    static CHOSEN: OnceLock<Placement> = OnceLock::new();
-    *CHOSEN.get_or_init(chosen)
+    plan().placement
 }
 
 fn bound_to() -> Option<usize> {
     placement().bound
+}
+
+fn has_frame_binding() -> bool {
+    plan().has_frame_binding()
 }
 
 pub(crate) fn physical_fast_cores() -> usize {
@@ -407,9 +809,48 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     }
 }
 
-fn chosen() -> Placement {
+fn chosen_plan() -> CpuSetPlan {
+    let m = mode();
+    if let Some(cpus) = query_host_cpu_sets() {
+        let part = partition_cpu_sets(&cpus, m);
+        if matches!(m, Mode::Title | Mode::Free) {
+            let total_physical: std::collections::BTreeSet<(u16, u8)> =
+                cpus.iter().map(|c| (c.group, c.core)).collect();
+            if !total_physical.is_empty() {
+                larp_gpu::list::set_stream_topology(total_physical.len(), 0);
+            }
+            return part;
+        }
+        if !part.has_frame_binding() {
+            larp_gpu::list::set_stream_topology(part.placement.physical, 0);
+            tracing::info!(
+                logical = cpus.len(),
+                "thread placement: the host's cores are all alike to the process; nothing is bound"
+            );
+            return part;
+        }
+        BACKGROUND_MASK.store(part.bg_mask, Relaxed);
+        let bg_count = if background_ecores_enabled() && part.bg_sets.len() >= 4 {
+            part.bg_sets.len()
+        } else {
+            0
+        };
+        larp_gpu::list::set_stream_topology(part.placement.physical, bg_count);
+        tracing::info!(
+            frame_sets = part.frame_sets.len(),
+            bg_sets = bg_count,
+            total = cpus.len(),
+            bound = ?part.placement.bound.map(|b| listed(b as u64)),
+            background = ?(part.bg_mask != 0 && background_ecores_enabled()).then(|| listed(part.bg_mask)),
+            "thread placement: selected title and background processors via CPU sets"
+        );
+        return part;
+    }
+
+    // Legacy fallback when GetSystemCpuSetInformation / SetThreadSelectedCpuSets
+    // are unavailable (older Windows or Wine).
     let cores = classed_cores().unwrap_or_default();
-    if matches!(mode(), Mode::Title | Mode::Free) && !cores.is_empty() {
+    if matches!(m, Mode::Title | Mode::Free) && !cores.is_empty() {
         larp_gpu::list::set_stream_topology(cores.len(), 0);
     }
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
@@ -417,15 +858,15 @@ fn chosen() -> Placement {
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return Placement::default();
+        return CpuSetPlan::default();
     }
-    let Some((better, fast)) = better(&cores) else {
+    let Some((preferred, fast)) = better(&cores) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return Placement::default();
+        return CpuSetPlan::default();
     };
-    let selected = select_cores(&cores, allowed as u64, better, fast, mode());
-    if matches!(mode(), Mode::Title | Mode::Free) {
-        return selected;
+    let selected = select_cores(&cores, allowed as u64, preferred, fast, m);
+    if matches!(m, Mode::Title | Mode::Free) {
+        return CpuSetPlan { placement: selected, ..CpuSetPlan::default() };
     }
     let physical = selected.physical;
     let Some(wanted) = selected.bound else {
@@ -434,17 +875,32 @@ fn chosen() -> Placement {
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
-        return selected;
+        return CpuSetPlan { placement: selected, ..CpuSetPlan::default() };
     };
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
-    larp_gpu::list::set_stream_topology(physical, background_ecores_count());
+    // Pass `preferred` (not `fast`) so dual-CCD AMD X3D (7950X3D/9950X3D) offloads
+    // background workers onto the non-V-Cache CCD rather than yielding BACKGROUND_MASK == 0.
+    let bg = spare_cores(allowed as u64, preferred);
+    BACKGROUND_MASK.store(bg, Relaxed);
+    let bg_count = if background_ecores_enabled() && bg.count_ones() >= 4 {
+        bg.count_ones() as usize
+    } else {
+        0
+    };
+    larp_gpu::list::set_stream_topology(physical, bg_count);
     tracing::info!(
         bound = listed(wanted as u64),
         free = listed(allowed as u64),
-        background = ?background_ecores_mask().map(|m| listed(m as u64)),
+        background = ?(bg_count != 0).then(|| listed(bg)),
         "thread placement: selected title and background processors"
     );
-    selected
+    CpuSetPlan {
+        placement: selected,
+        frame_sets: Vec::new(),
+        primary_sets: Vec::new(),
+        bg_sets: Vec::new(),
+        bg_mask: bg,
+        frame_count: wanted.count_ones() as usize,
+    }
 }
 
 /// Whose a bound thread is.
@@ -458,9 +914,26 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to the selected frame/title processors, if any.
+/// Uses soft CPU-set scheduling when available, falling back to `SetThreadAffinityMask`.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let p = plan();
+    if !p.has_frame_binding() {
+        return;
+    }
+    if !p.frame_sets.is_empty() && set_thread_cpu_sets(thread, &p.frame_sets) {
+        BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+        return;
+    }
+    let Some(mask) = p.placement.bound else {
+        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: the host refused to bind a thread via CPU sets; it runs on all of the process's processors"
+            );
+        }
+        return;
+    };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -513,7 +986,22 @@ impl AudioCores {
 }
 
 fn bind_audio(thread: *mut c_void, policy: AudioCores) {
-    if let Some(mask) = policy.mask(placement()) {
+    let p = plan();
+    let sets: &[u32] = match policy {
+        AudioCores::Fast => &p.frame_sets,
+        AudioCores::Primary => {
+            if !p.primary_sets.is_empty() {
+                &p.primary_sets
+            } else {
+                &p.frame_sets
+            }
+        }
+        AudioCores::All => return,
+    };
+    if !sets.is_empty() && set_thread_cpu_sets(thread, sets) {
+        return;
+    }
+    if let Some(mask) = policy.mask(p.placement) {
         // SAFETY: a host thread handle and a subset of the process mask.
         if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
             tracing::debug!("audio: host declined thread affinity");
@@ -751,7 +1239,7 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
-    let bind_before_start = bound_to().is_some();
+    let bind_before_start = has_frame_binding();
     let track = priority_boost() == PriorityBoost::Title;
     let host_flags = if bind_before_start || track { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
@@ -779,17 +1267,16 @@ pub extern "system" fn CreateThread(
 /// better cores); in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
-            bound
-        }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+    if has_frame_binding() {
+        SAID.call_once(|| {
+            tracing::debug!(
+                asked = listed(mask as u64),
+                "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+            )
+        });
+        bound_to().unwrap_or(if mask != 0 { mask } else { 1 })
+    } else {
+        host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask)
     }
 }
 
@@ -910,9 +1397,12 @@ pub extern "system" fn SetThreadGroupAffinity(
 /// (the bound P-core / L3-domain pool when fast or primary mode binds, else total
 /// logical processors).
 pub fn effective_frame_threads() -> usize {
-    bound_to()
-        .map(|m| m.count_ones() as usize)
-        .unwrap_or_else(|| larp_core::processors().map_or(8, |n| n.get()))
+    let p = plan();
+    if p.frame_count != 0 {
+        p.frame_count
+    } else {
+        larp_core::processors().map_or(8, |n| n.get())
+    }
 }
 
 /// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
@@ -1676,5 +2166,114 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    fn synthetic_cpu(id: u32, group: u16, logical: u8, core: u8, llc: u32, efficiency: u8, l3_mb: u64) -> super::CpuSetEntry {
+        super::CpuSetEntry {
+            id,
+            group,
+            logical,
+            core,
+            llc,
+            efficiency,
+            l3_size: l3_mb << 20,
+        }
+    }
+
+    #[test]
+    fn asymmetric_x3d_dual_ccd_partitions_vcache_frame_and_non_vcache_background() {
+        // Ryzen 9 9950X3D / 7950X3D: CCD0 = 8C/16T 96 MiB L3, CCD1 = 8C/16T 32 MiB L3, equal EfficiencyClass.
+        let mut cpus = Vec::new();
+        for i in 0..16u8 {
+            cpus.push(synthetic_cpu(256 + u32::from(i), 0, i, i / 2, 0, 0, 96));
+        }
+        for i in 16..32u8 {
+            cpus.push(synthetic_cpu(256 + u32::from(i), 0, i, i / 2, 1, 0, 32));
+        }
+        let part = super::partition_cpu_sets(&cpus, Mode::Fast);
+        assert!(part.has_frame_binding());
+        assert_eq!(part.frame_sets.len(), 16);
+        assert_eq!(part.bg_sets.len(), 16);
+        assert_eq!(part.frame_count, 16);
+        assert_eq!(part.placement.physical, 8);
+        assert_eq!(part.placement.bound, Some(0x0000_ffff));
+        assert_eq!(part.bg_mask, 0xffff_0000);
+        assert!(part.frame_sets.iter().all(|&id| (256..272).contains(&id)));
+        assert!(part.bg_sets.iter().all(|&id| (272..288).contains(&id)));
+
+        // Legacy fallback mask path must also offload non-V-Cache CCD when passed `preferred`.
+        let preferred = largest_cache_mask(&[(96 << 20, 0x0000_ffff), (32 << 20, 0xffff_0000)], 0xffff_ffff);
+        assert_eq!(preferred, 0x0000_ffff);
+        assert_eq!(super::spare_cores(0xffff_ffff, preferred), 0xffff_0000);
+
+        // Mode::Primary restricts frame threads to 8 physical CCD0 cores while keeping CCD1 as background.
+        let primary = super::partition_cpu_sets(&cpus, Mode::Primary);
+        assert_eq!(primary.frame_sets.len(), 8);
+        assert_eq!(primary.bg_sets.len(), 16);
+        assert_eq!(primary.placement.bound, Some(0x5555));
+        assert_eq!(primary.bg_mask, 0xffff_0000);
+    }
+
+    #[test]
+    fn uniform_single_ccd_9800x3d_and_6c12t_are_zero_op_in_fast_mode() {
+        // Ryzen 7 9800X3D: 8C/16T single 96 MiB L3 CCD.
+        let r9800x3d: Vec<_> = (0..16u8)
+            .map(|i| synthetic_cpu(256 + u32::from(i), 0, i, i / 2, 0, 0, 96))
+            .collect();
+        let part = super::partition_cpu_sets(&r9800x3d, Mode::Fast);
+        assert!(!part.has_frame_binding());
+        assert!(part.frame_sets.is_empty());
+        assert!(part.bg_sets.is_empty());
+        assert_eq!(part.placement.bound, None);
+        assert_eq!(part.bg_mask, 0);
+        assert_eq!(part.frame_count, 0);
+        assert_eq!(part.placement.physical, 8);
+        // Primary audio/mode still knows the 8 primary logical CPUs.
+        assert_eq!(part.primary_sets.len(), 8);
+
+        // Uniform 6C/12T (e.g. Ryzen 5 7600 / i5-12400F): also zero-op in Mode::Fast.
+        let six_core: Vec<_> = (0..12u8)
+            .map(|i| synthetic_cpu(256 + u32::from(i), 0, i, i / 2, 0, 0, 32))
+            .collect();
+        let part6 = super::partition_cpu_sets(&six_core, Mode::Fast);
+        assert!(!part6.has_frame_binding());
+        assert!(part6.frame_sets.is_empty());
+        assert!(part6.bg_sets.is_empty());
+        assert_eq!(part6.bg_mask, 0);
+    }
+
+    #[test]
+    fn hybrid_intel_and_multigroup_cpus_partition_via_cpu_sets() {
+        // Intel 8P+16E (16 P-threads + 16 E-threads).
+        let mut intel = Vec::new();
+        for i in 0..16u8 {
+            intel.push(synthetic_cpu(256 + u32::from(i), 0, i, i / 2, 0, 1, 36));
+        }
+        for i in 0..16u8 {
+            intel.push(synthetic_cpu(272 + u32::from(i), 0, 16 + i, 8 + i, 0, 0, 36));
+        }
+        let part = super::partition_cpu_sets(&intel, Mode::Fast);
+        assert!(part.has_frame_binding());
+        assert_eq!(part.frame_sets.len(), 16);
+        assert_eq!(part.bg_sets.len(), 16);
+        assert_eq!(part.placement.bound, Some(0x0000_ffff));
+        assert_eq!(part.bg_mask, 0xffff_0000);
+
+        // Multi-group >64 logical CPUs (2 groups x 64T = 128T across 8 equal 16T CCDs).
+        let mut multigroup = Vec::new();
+        let mut id = 256u32;
+        for group in 0..2u16 {
+            for logical in 0..64u8 {
+                let llc = u32::from(group) * 4 + u32::from(logical / 16);
+                multigroup.push(synthetic_cpu(id, group, logical, logical / 2, llc, 0, 32));
+                id += 1;
+            }
+        }
+        let mg = super::partition_cpu_sets(&multigroup, Mode::Fast);
+        assert!(mg.has_frame_binding());
+        assert_eq!(mg.frame_sets.len(), 16);
+        assert_eq!(mg.bg_sets.len(), 112);
+        assert_eq!(mg.frame_count, 16);
+        assert_eq!(mg.placement.bound, Some(0x0000_ffff));
     }
 }

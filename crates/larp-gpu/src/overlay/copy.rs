@@ -231,6 +231,7 @@ pub(crate) fn record(
     {
         return None;
     }
+    super::places::tick_toast((width, height));
     let pass = blend::pass(&host.device)?;
     let pipeline = pass.pipeline(&host.device, format)?;
     let white = if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
@@ -272,7 +273,7 @@ pub(crate) fn record(
             Place::Corner => room.reserve(output.position, panel.fit, f.Width, f.Height),
             Place::Top => room.top_bottom = panel.fit.y + f.Height,
             Place::Middle => batch.menu = Some(job),
-            Place::Alert => {}
+            Place::Alert | Place::Toast => {}
         }
         batch.panels.push((panel, first));
     }
@@ -313,7 +314,7 @@ mod tests {
             assert!(!hud(full, 100).intersects(&small));
             assert!(!hud(compact, 75).intersects(&large));
         }
-        assert_eq!(PLACES.last(), Some(&Place::Middle));
+        assert_eq!(PLACES, [Place::Corner, Place::Top, Place::Alert, Place::Middle, Place::Toast]);
     }
 
     #[test]
@@ -393,8 +394,10 @@ mod tests {
         ask_panel_position(PanelPosition::TopLeft);
         for percent in [0, 75, 115, 500, 100] {
             ask_menu_scale(percent);
-            assert_eq!(snapshot()[3].percent, percent.clamp(75, 115));
-            assert_eq!(&snapshot()[..3], &initial[..3]);
+            let out = snapshot();
+            assert_eq!(out[3].percent, percent.clamp(75, 115));
+            assert_eq!(&out[..3], &initial[..3]);
+            assert_eq!(out[4], initial[4]);
         }
         for percent in [0, 40, 100, 500, 80] {
             ask_overlay_opacity(percent);

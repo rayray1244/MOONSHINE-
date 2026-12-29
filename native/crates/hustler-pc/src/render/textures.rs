@@ -10,7 +10,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicU8, AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -421,10 +421,181 @@ struct Gone {
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
 
+/// Number of cache-line-aligned shards for `by_object` and per-recorder L1 [`RecentTextures`] sets
+/// (8 shards × 8 MRU ways = 64 hot textures per recording thread, matching `programs.rs`).
+const SHARD_BITS: u32 = 3;
+const SHARDS: usize = 1 << SHARD_BITS;
+
+#[inline]
+fn object_shard(object: usize) -> usize {
+    (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - SHARD_BITS)) & (SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct Shard<T>(RwLock<Map<usize, Arc<T>>>);
+
+impl<T> Default for Shard<T> {
+    fn default() -> Self {
+        Self(RwLock::default())
+    }
+}
+
+/// 8-shard cache-line-aligned object map with a monotonic mutation generation counter.
+struct ObjectTable<T> {
+    shards: Box<[Shard<T>]>,
+    generation: AtomicU64,
+}
+
+impl<T> ObjectTable<T> {
+    fn new() -> Self {
+        Self {
+            shards: std::iter::repeat_with(Shard::default).take(SHARDS).collect(),
+            generation: AtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, object: usize) -> &RwLock<Map<usize, Arc<T>>> {
+        &self.shards[object_shard(object)].0
+    }
+
+    #[inline]
+    fn shards(&self) -> &[Shard<T>] {
+        &self.shards
+    }
+
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.generation.load(Acquire)
+    }
+
+    /// Must be called after mutating a shard while holding (or right before dropping) its write lock
+    /// so readers loading `generation()` before reading a shard are strictly linearizable.
+    #[inline]
+    fn bump(&self) {
+        self.generation.fetch_add(1, Release);
+    }
+
+    #[inline]
+    fn get(&self, object: usize) -> Option<Arc<T>> {
+        self.shard(object).read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+    }
+
+    #[cfg(test)]
+    fn insert(&self, object: usize, value: Arc<T>) -> Option<Arc<T>> {
+        let mut all = self.shard(object).write().unwrap_or_else(|e| e.into_inner());
+        let prev = all.insert(object, value);
+        self.bump();
+        prev
+    }
+
+    #[cfg(test)]
+    fn remove(&self, object: usize) -> Option<Arc<T>> {
+        let mut all = self.shard(object).write().unwrap_or_else(|e| e.into_inner());
+        let prev = all.remove(&object);
+        if prev.is_some() {
+            self.bump();
+        }
+        prev
+    }
+}
+
+struct Seen<T> {
+    object: usize,
+    value: Option<Arc<T>>,
+}
+
+/// Per-recorder 64-entry (8×8 MRU) L1 texture cache validated against [`Textures::generation`].
+/// Hits return `&Arc<Tex>` directly with zero shared lock acquisitions and zero cross-core
+/// `Arc` refcount bouncing. Must be cleared in `Recorder::segment()` so idle textures reclaim cleanly.
+pub(crate) struct RecentMap<T> {
+    sets: Box<[[Option<Seen<T>>; 8]]>,
+    generation: u64,
+}
+
+pub(crate) type RecentTextures = RecentMap<Tex>;
+
+impl<T> Default for RecentMap<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> RecentMap<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            sets: std::iter::repeat_with(|| std::array::from_fn(|_| None)).take(SHARDS).collect(),
+            generation: 0,
+        }
+    }
+
+    /// Drops every cached `Arc` so no recorder pins textures alive across segments.
+    pub(crate) fn clear(&mut self) {
+        for set in &mut self.sets {
+            for slot in set.iter_mut() {
+                *slot = None;
+            }
+        }
+        self.generation = 0;
+    }
+
+    #[inline]
+    fn resolve_in(
+        &mut self,
+        table: &ObjectTable<T>,
+        cur_gen: u64,
+        object: usize,
+        create_if_missing: bool,
+        create: impl FnOnce() -> Option<Arc<T>>,
+    ) -> Option<&Arc<T>> {
+        if self.generation != cur_gen {
+            if self.generation != 0 {
+                self.clear();
+            }
+            self.generation = cur_gen;
+        }
+        let bucket = object_shard(object);
+        let set = &mut self.sets[bucket];
+        if let Some(idx) = set.iter().position(|e| e.as_ref().is_some_and(|s| s.object == object)) {
+            if idx != 0 {
+                set[..=idx].rotate_right(1);
+            }
+            if create_if_missing && set[0].as_ref().is_some_and(|s| s.value.is_none()) {
+                let value = create();
+                set[0] = Some(Seen { object, value });
+            }
+        } else {
+            let value = table.get(object).or_else(|| if create_if_missing { create() } else { None });
+            set.rotate_right(1);
+            set[0] = Some(Seen { object, value });
+        }
+        set[0].as_ref().and_then(|s| s.value.as_ref())
+    }
+}
+
+impl RecentMap<Tex> {
+    /// Looks up `object` in the L1 cache (revalidating whenever `textures.generation()` advances).
+    /// When `create_if_missing` is `true` and the object has no live texture yet, calls `create`
+    /// without returning a stale cached `None`.
+    #[inline]
+    pub(crate) fn resolve(
+        &mut self,
+        textures: &Textures,
+        object: usize,
+        create_if_missing: bool,
+        create: impl FnOnce(&Textures) -> Option<Arc<Tex>>,
+    ) -> Option<&Arc<Tex>> {
+        let cur_gen = textures.generation();
+        let tex = self.resolve_in(&textures.by_object, cur_gen, object, create_if_missing, || create(textures))?;
+        textures.touch(tex);
+        Some(tex)
+    }
+}
+
 /// See the module.
 pub(crate) struct Textures {
     cards: Cards,
-    by_object: RwLock<Map<usize, Arc<Tex>>>,
+    by_object: ObjectTable<Tex>,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
     targets: RwLock<Map<u64, usize>>,
     /// Objects of textures that are only copied into, by the address of their memory or their handle.
@@ -484,7 +655,7 @@ impl Textures {
         });
         Ok(Textures {
             cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
-            by_object: RwLock::default(),
+            by_object: ObjectTable::new(),
             targets: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
@@ -682,8 +853,9 @@ impl Textures {
     /// the same one at the same time, the one that is there first stays.
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
+        let shard = self.by_object.shard(object);
         let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
-        let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
+        let known = there(&shard.read().unwrap_or_else(|e| e.into_inner()));
         if let Some(t) = known {
             self.touch(&t);
             return Some(t);
@@ -695,14 +867,16 @@ impl Textures {
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
                 let before = {
-                    let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+                    let mut all = shard.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(first) = there(&all) {
                         // (Nobody has seen this one.)
                         self.touch(&first);
                         self.counts.given_up.fetch_add(t.bytes, Relaxed);
                         return Some(first);
                     }
-                    all.insert(object, t.clone())
+                    let prev = all.insert(object, t.clone());
+                    self.by_object.bump();
+                    prev
                 };
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
@@ -751,7 +925,7 @@ impl Textures {
                 }
             }
         }
-        let id = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).map(|t| t.id);
+        let id = self.by_object.shard(object).read().unwrap_or_else(|e| e.into_inner()).get(&object).map(|t| t.id);
         if let Some(id) = id {
             self.released(object, id);
         }
@@ -759,10 +933,11 @@ impl Textures {
 
     /// Texture `id` is an object's no longer: it goes as said above. (The object may have another by now.)
     fn released(&self, object: usize, id: u32) {
-        let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.by_object.shard(object).write().unwrap_or_else(|e| e.into_inner());
         if all.get(&object).is_some_and(|t| t.id == id)
             && let Some(t) = all.remove(&object)
         {
+            self.by_object.bump();
             drop(all);
             self.counts.released.fetch_add(1, Relaxed);
             self.retire(t);
@@ -897,16 +1072,14 @@ impl Textures {
             return (0, 0);
         }
         let cutoff = now - IDLE_FRAMES;
-        let has_stale = {
-            let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
-            all.values().any(|t| Self::evictable(t, cutoff))
-        };
-        if !has_stale {
-            return (0, 0);
-        }
         let mut evicted: Vec<Arc<Tex>> = Vec::new();
-        {
-            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+        for shard in self.by_object.shards() {
+            let has_stale = shard.0.read().unwrap_or_else(|e| e.into_inner()).values().any(|t| Self::evictable(t, cutoff));
+            if !has_stale {
+                continue;
+            }
+            let mut all = shard.0.write().unwrap_or_else(|e| e.into_inner());
+            let before = evicted.len();
             all.retain(|_, t| {
                 if Self::evictable(t, cutoff) {
                     evicted.push(t.clone());
@@ -915,6 +1088,9 @@ impl Textures {
                     true
                 }
             });
+            if evicted.len() > before {
+                self.by_object.bump();
+            }
         }
         if evicted.is_empty() {
             return (0, 0);
@@ -933,10 +1109,16 @@ impl Textures {
         (count, bytes)
     }
 
+    /// Monotonic generation bumped on every `by_object` insert, release, or idle reclamation.
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.by_object.generation()
+    }
+
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        let t = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()?;
+        let t = self.by_object.get(object)?;
         self.touch(&t);
         Some(t)
     }
@@ -995,12 +1177,18 @@ impl Textures {
 
     /// Every texture there is, for the debug view.
     pub(crate) fn all(&self) -> Vec<(usize, Arc<Tex>)> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
+        self.by_object
+            .shards()
+            .iter()
+            .flat_map(|s| s.0.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect::<Vec<_>>())
+            .collect()
     }
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
-        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
+        let (there, bytes) = self.by_object.shards().iter().fold((0usize, 0u64), |acc, s| {
+            s.0.read().unwrap_or_else(|e| e.into_inner()).values().fold(acc, |(n, all), t| (n + 1, all + t.bytes))
+        });
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} idle reclaimed ({} MiB), {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              reads, for which {} copies carried {} MiB",
@@ -1346,5 +1534,85 @@ mod tests {
         assert_ne!(reborn.id, stale_id);
         assert_eq!(reborn.last_used.load(Relaxed), 200 + IDLE_FRAMES);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sharded_object_table_and_l1_cache_revalidate_on_generation_bump_and_clear_on_segment() {
+        assert_eq!(std::mem::align_of::<Shard<Tex>>(), 64);
+        assert_eq!(SHARDS, 8);
+
+        let table: ObjectTable<u32> = ObjectTable::new();
+        let mut l1: RecentMap<u32> = RecentMap::new();
+        assert_eq!(table.generation(), 1);
+
+        let v1 = Arc::new(101u32);
+        let v2 = Arc::new(202u32);
+        table.insert(0x1000, v1.clone());
+        assert_eq!(table.generation(), 2);
+        table.insert(0x2000, v2.clone());
+        assert_eq!(table.generation(), 3);
+
+        // First lookup populates L1; `Arc::strong_count` increases by 1 (the L1 slot).
+        let before_count = Arc::strong_count(&v1);
+        let got = l1.resolve_in(&table, table.generation(), 0x1000, false, || None).unwrap();
+        assert_eq!(**got, 101);
+        assert_eq!(Arc::strong_count(&v1), before_count + 1);
+
+        // L1 hit MUST NOT acquire the shard RwLock (prove by holding the shard write lock!).
+        {
+            let _write_guard = table.shard(0x1000).write().unwrap();
+            let hit = l1.resolve_in(&table, table.generation(), 0x1000, false, || panic!("unexpected create")).unwrap();
+            assert_eq!(**hit, 101);
+        }
+        // Negative hit caches `None` when `create_if_missing == false`, without bumping generation.
+        let gen_before = table.generation();
+        assert!(l1.resolve_in(&table, table.generation(), 0x3000, false, || panic!("must not create")).is_none());
+        assert_eq!(table.generation(), gen_before);
+        {
+            let _write_guard = table.shard(0x3000).write().unwrap();
+            assert!(l1.resolve_in(&table, table.generation(), 0x3000, false, || panic!("must not create")).is_none());
+        }
+        // When `create_if_missing == true`, a cached `None` MUST invoke `create` (e.g. unborn texture drawn into).
+        let v3 = Arc::new(303u32);
+        let v3_cb = v3.clone();
+        let created = l1
+            .resolve_in(&table, table.generation(), 0x3000, true, || {
+                table.insert(0x3000, v3_cb.clone());
+                Some(v3_cb)
+            })
+            .unwrap();
+        assert_eq!(**created, 303);
+        assert_eq!(table.generation(), gen_before + 1);
+
+        // Releasing an object bumps generation and invalidates L1 on the next lookup, dropping the stale Arc.
+        let v1_weak = Arc::downgrade(&v1);
+        drop(v1);
+        table.remove(0x1000);
+        assert!(l1.resolve_in(&table, table.generation(), 0x1000, false, || None).is_none());
+        assert_eq!(v1_weak.strong_count(), 0, "L1 must drop retired Arc on generation bump");
+
+        // Segment clear drops ALL cached Arcs so idle textures return to strong_count == 1 (reclaimable).
+        assert!(l1.resolve_in(&table, table.generation(), 0x2000, false, || None).is_some());
+        assert_eq!(Arc::strong_count(&v2), 3); // local `v2` + table + L1
+        l1.clear();
+        assert_eq!(Arc::strong_count(&v2), 2); // local `v2` + table only
+        drop(v2);
+        let held_only_by_table = table.shard(0x2000).read().unwrap().get(&0x2000).map(Arc::strong_count);
+        assert_eq!(held_only_by_table, Some(1), "after segment clear, table holds the sole Arc");
+
+        // Verify 8-way MRU eviction when >8 objects hash into the same shard.
+        let target_shard = object_shard(0x4000);
+        let same_shard: Vec<usize> = (1usize..).map(|i| i * 0x100).filter(|&o| object_shard(o) == target_shard).take(10).collect();
+        for &obj in &same_shard {
+            table.insert(obj, Arc::new(obj as u32));
+        }
+        for &obj in &same_shard {
+            assert_eq!(**l1.resolve_in(&table, table.generation(), obj, false, || None).unwrap(), obj as u32);
+        }
+        // The 8 most recent entries stay resident in L1 (hits even under write lock).
+        let _guard = table.shards()[target_shard].0.write().unwrap();
+        for &obj in &same_shard[2..] {
+            assert_eq!(**l1.resolve_in(&table, table.generation(), obj, false, || None).unwrap(), obj as u32);
+        }
     }
 }

@@ -317,15 +317,15 @@ void comp_main()
     float _275 = _272.z;
     float _276 = _272.w;
     tile = WaveReadLaneFirst(tile);
-    uint _280 = (tile & 255u) << 4u;
-    uint _281 = ((tile >> 8u) & 255u) << 4u;
+    uint _280 = (tile & 511u) << 4u;
+    uint _281 = ((tile >> 9u) & 255u) << 4u;
     uint _282 = _280 + (((_87 << 3u) & 8u) + (_96 % 8u));
     uint _283 = _281 + (((_87 << 1u) & 12u) + ((_96 / 8u) % 4u));
     float _284 = float(_282);
     uint _285 = asuint(_284);
     float _286 = float(_283);
     uint _287 = asuint(_286);
-    uint _288 = tile >> 16u;
+    uint _288 = (tile >> 16u) | 1u;
     if ((_284 < _273) && (_286 < _274))
     {
         uint _296 = (((_101 + 352u) >> 5u) << 2u);

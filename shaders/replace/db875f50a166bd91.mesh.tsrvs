@@ -1,0 +1,3 @@
+# Native descriptor-table SRVs for db875f50a166bd91 (<t_reg> <table_slot> <entry> <shape>)
+# Raw table SRV t0 packs its 2-bit shift at bits [31:30] of ud[0].x (zero overlap with root SRV [1:0]).
+0 1 0 raw

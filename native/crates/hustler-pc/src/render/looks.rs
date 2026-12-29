@@ -31,6 +31,7 @@ pub(super) fn start() -> std::io::Result<()> {
         return Ok(());
     }
     let work = || {
+        crate::system::threads::bind_frame_thread();
         // (It has to run just when nobody gets to run.)
         // SAFETY: this thread.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };

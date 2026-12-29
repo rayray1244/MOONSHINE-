@@ -143,16 +143,34 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }));
     super::libraries::device_is(made.address());
     let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);
-    let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
+    let spawn = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
+    };
+    let frame_thread = |name: String, f: Box<dyn FnOnce() + Send>| {
+        spawn(
+            name,
+            Box::new(move || {
+                crate::system::threads::bind_frame_thread();
+                f();
+            }),
+        )
+    };
+    let bg_thread = |name: String, f: Box<dyn FnOnce() + Send>| {
+        spawn(
+            name,
+            Box::new(move || {
+                crate::system::threads::bind_background_thread(true);
+                f();
+            }),
+        )
     };
     {
         let f = files.clone();
-        thread("pc-files".into(), Box::new(move || f.work()))?;
+        bg_thread("pc-files".into(), Box::new(move || f.work()))?;
     }
     for i in 0..LOAD_THREADS {
         let f = files.clone();
-        thread(format!("pc-loads-{i}"), Box::new(move || f.work_loads()))?;
+        bg_thread(format!("pc-loads-{i}"), Box::new(move || f.work_loads()))?;
     }
     // (The functions in place of its streaming name textures by handles, and write views of them without the device.)
     if !handles::answer(files, Writer::new(views, r.engine.views)) {
@@ -162,21 +180,21 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let known = known(places);
         if collect::only_collects() {
             let (met, folder) = (met.clone(), folder.clone());
-            thread("pc-collects".into(), Box::new(move || collect::until_all_is_named(&met, &folder)))?;
+            spawn("pc-collects".into(), Box::new(move || collect::until_all_is_named(&met, &folder)))?;
         }
         let met = met.clone();
-        thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
+        bg_thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
     }
     {
         let l = lists.clone();
-        thread("pc-landed".into(), Box::new(move || l.work()))?;
+        frame_thread("pc-landed".into(), Box::new(move || l.work()))?;
         let l = lists.clone();
-        thread("pc-lists".into(), Box::new(move || l.make_ready()))?;
+        frame_thread("pc-lists".into(), Box::new(move || l.make_ready()))?;
     }
     {
         let (r, mapper) = (r.clone(), r.space.mapper().clone());
-        thread("pc-memory".into(), Box::new(move || r.space.work()))?;
-        thread("pc-mapping".into(), Box::new(move || mapper.work()))?;
+        frame_thread("pc-memory".into(), Box::new(move || r.space.work()))?;
+        frame_thread("pc-mapping".into(), Box::new(move || mapper.work()))?;
     }
     {
         let (r, lists) = (r.clone(), lists.clone());
@@ -192,7 +210,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
             }
         };
-        thread("pc-pipelines".into(), Box::new(turns))?;
+        bg_thread("pc-pipelines".into(), Box::new(turns))?;
     }
     if soon::on() && !collect::only_collects() {
         if soon::in_call() {
@@ -201,7 +219,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let _ = met.in_call.set(Box::new(move |words| r.programs.soon_and_wait(words)));
         }
         let r = r.clone();
-        thread("pc-soon".into(), Box::new(move || loop {
+        bg_thread("pc-soon".into(), Box::new(move || loop {
             met.soon.next().iter().for_each(|words| drop(r.programs.soon(words)));
         }))?;
     }
@@ -218,7 +236,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
             }
         };
-        thread("pc-ahead".into(), Box::new(ahead))?;
+        bg_thread("pc-ahead".into(), Box::new(ahead))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
     // SAFETY: as above, and no code of the title runs yet.

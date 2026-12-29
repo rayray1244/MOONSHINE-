@@ -73,10 +73,10 @@ pub(crate) const STEP: u64 = 2 << 30;
 pub(crate) const GRANULE: u64 = 64 << 10;
 /// Granules between the beginnings of two windows.
 const PER: u64 = STEP / GRANULE;
-/// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. (Memory of the card that the processor sees
-/// takes 0.3 ms to make and 0.3 more for each MiB.) And no smaller: with 256 KiB a tenth of them had nothing in it instead of a sixth, but the card
-/// got its lists up to 60 ms late, for Windows looks after each heap at each of them, and the city lost 5 % of its frames.
-const HEAP: u64 = 1 << 20;
+/// The size of a heap whose granules are dealt out one by one. 4 MiB cuts D3D12 `CreateHeap` calls
+/// and WDDM per-submission residency entries 4x while staying an exact divisor of the 32 MiB short
+/// and 96 MiB ample spare pools.
+const HEAP: u64 = 4 << 20;
 /// Granules in one dealt heap.
 const TILES_PER_HEAP: usize = (HEAP / GRANULE) as usize;
 /// Frames such a heap stays with nothing in it when VRAM is ample ...
@@ -907,6 +907,32 @@ impl Space {
         self.place(address)
     }
 
+    /// Resolves the buffer, byte offset within it, remaining room in that buffer, and GPU virtual
+    /// address for `address` in a single lookup, creating the window on first use.
+    #[inline]
+    pub(crate) fn window_place_room_va(&self, address: u64) -> Option<(&ID3D12Resource, u64, u64, u64)> {
+        if address >= SPAN {
+            return None;
+        }
+        if let Some(s) = self.shown(address) {
+            let at = address - s.from;
+            return Some((&s.resource, at, s.to - address, s.va + at));
+        }
+        let w = match self.window_at(address) {
+            Some(w) => w,
+            None => {
+                let _one = self.lock();
+                if let Some(s) = self.shown(address) {
+                    let at = address - s.from;
+                    return Some((&s.resource, at, s.to - address, s.va + at));
+                }
+                self.window(address / STEP).ok()?
+            }
+        };
+        let at = address % STEP;
+        Some((&w.resource, at, 2 * STEP - at, w.va + at))
+    }
+
     /// The title address of one the processor used: the engine writes its arena where the card's memory is mapped, and hands such a
     /// pointer on as the address in places.
     #[inline]
@@ -1169,6 +1195,29 @@ impl Space {
         address < SPAN && self.shown(address).is_some()
     }
 
+    /// Whether every granule in `[address, address + len)` is currently mapped shown in place
+    /// (in-place host memory == card memory), without allocating or locking.
+    #[inline]
+    pub(crate) fn is_shown_range(&self, address: u64, len: usize) -> bool {
+        let len = len as u64;
+        if len == 0 || !Self::holds(address, len) {
+            return false;
+        }
+        let first = address / GRANULE;
+        let last = (address + len - 1) / GRANULE;
+        if first == last {
+            return self.shown_at(first) & BLOCK != 0;
+        }
+        if first / PER == last / PER {
+            let Some(part) = self.part(first / PER) else {
+                return false;
+            };
+            let range = (first % PER) as usize..=(last % PER) as usize;
+            return part.shown_at[range].iter().all(|s| s.load(Acquire) & BLOCK != 0);
+        }
+        (first..=last).all(|g| self.shown_at(g) & BLOCK != 0)
+    }
+
     /// `asks`: who, for the log.
     fn show_locked(&self, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
@@ -1269,30 +1318,113 @@ impl Space {
         resource.ok_or("no buffer over memory in place".into())
     }
 
+    #[inline]
+    fn touched_count(address: u64, len: u64) -> usize {
+        ((address + len.max(1) - 1) / GRANULE - address / GRANULE + 1) as usize
+    }
+
+    /// How many granules in `[address, address + len)` still require a freshly dealt tile.
+    fn tiles_needed(&self, b: &Backing, address: u64, len: u64, instead: bool) -> usize {
+        Self::touched(address, len)
+            .filter(|&(g, _)| (instead || self.shown_at(g) == 0) && self.granule(g) == 0 && !b.places.contains_key(&g))
+            .count()
+    }
+
+    /// Ensures `b.free` holds at least `need` tiles, releasing `self.backing` while calling
+    /// [`Self::pieces`] (`CreateHeap` + `Map`) so WDDM kernel allocation never stalls other threads.
+    /// Returns `(guard, unlocked)` where `unlocked` is `true` if the lock was dropped and re-acquired.
+    fn ensure_free<'a>(&'a self, b: MutexGuard<'a, Backing>, need: usize) -> Result<(MutexGuard<'a, Backing>, bool), String> {
+        if b.free.len() >= need {
+            return Ok((b, false));
+        }
+        let to_make = (need - b.free.len()).div_ceil(TILES_PER_HEAP);
+        drop(b);
+        let hurry = std::time::Instant::now();
+        let mut made = Vec::with_capacity(to_make);
+        let mut failed = None;
+        for _ in 0..to_make {
+            match self.pieces() {
+                Ok(heap) => made.push(heap),
+                Err(why) => {
+                    failed = Some(why);
+                    break;
+                }
+            }
+        }
+        let count = made.len() as u64;
+        if count > 0 {
+            self.counts.at_once.fetch_add(count, Relaxed);
+            slow::spent(On::Heaps, hurry.elapsed());
+        }
+        let mut b = self.lock();
+        for heap in made {
+            Self::deal(&mut b, heap);
+        }
+        if let Some(why) = failed {
+            return Err(why);
+        }
+        Ok((b, true))
+    }
+
     /// Puts memory behind the bytes where none is yet. It returns when lists on any queue may use them.
     pub(crate) fn back(&self, address: u64, len: u64) -> Result<(), String> {
         if self.backed(address, len) {
             return Ok(());
         }
-        self.back_locked(&mut self.lock(), address, len, false)
+        if !Self::holds(address, len) || len > STEP {
+            self.counts.outside.fetch_add(1, Relaxed);
+            return Err(format!("{address:#x} and {len} bytes behind it have no window"));
+        }
+        let max_granules = Self::touched_count(address, len);
+        let mut b = self.lock();
+        loop {
+            if self.backed(address, len) {
+                return Ok(());
+            }
+            if b.free.len() < max_granules {
+                let need = self.tiles_needed(&b, address, len, false);
+                let (guard, unlocked) = self.ensure_free(b, need)?;
+                b = guard;
+                if unlocked {
+                    continue;
+                }
+            }
+            return self.back_locked(&mut b, address, len, false);
+        }
     }
 
     /// A buffer lies in the bytes from now on that only the card uses, and the processor where the engine says so: memory stands behind them until it
     /// is let go. `Ok(true)`: some of them were the title's own memory shown in place, and are the card's now, elsewhere: whatever names them by the
     /// card's address has to be told.
     pub(crate) fn hold(&self, address: u64, len: u64) -> Result<bool, String> {
+        if !Self::holds(address, len) || len > STEP {
+            self.counts.outside.fetch_add(1, Relaxed);
+            return Err(format!("{address:#x} and {len} bytes behind it have no window"));
+        }
+        let max_granules = Self::touched_count(address, len);
         let mut b = self.lock();
-        let shown = Self::holds(address, len) && len <= STEP && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
-        // Something else may lie in the same 64 KiB that needs the title's memory there, or was given it because of such a one. What was only named by
-        // addresses in this buffer was this buffer, before the engine said so, or is gone: no two things lie at one address.
-        let end = address + len.max(1);
-        let others = |b: &Backing, g: u64| {
-            let mine = |n: &Named| address <= g * GRANULE + u64::from(n.from) && g * GRANULE + u64::from(n.to) <= end;
-            self.shown_at(g) != 0
-                && (b.held.contains_key(&g) || b.meant.get(&g).is_some_and(|m| m.buffers != 0 || m.named.as_ref().is_some_and(|n| !mine(n))))
+        let (shown, needed, with) = loop {
+            let shown = Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
+            // Something else may lie in the same 64 KiB that needs the title's memory there, or was given it because of such a one. What was only named by
+            // addresses in this buffer was this buffer, before the engine said so, or is gone: no two things lie at one address.
+            let end = address + len.max(1);
+            let others = |b: &Backing, g: u64| {
+                let mine = |n: &Named| address <= g * GRANULE + u64::from(n.from) && g * GRANULE + u64::from(n.to) <= end;
+                self.shown_at(g) != 0
+                    && (b.held.contains_key(&g) || b.meant.get(&g).is_some_and(|m| m.buffers != 0 || m.named.as_ref().is_some_and(|n| !mine(n))))
+            };
+            let with = Self::touched(address, len).map(|(g, _)| g).find(|&g| shown && others(&b, g));
+            let needed = with.is_some();
+            if b.free.len() < max_granules {
+                let need = self.tiles_needed(&b, address, len, shown && !needed);
+                let (guard, unlocked) = self.ensure_free(b, need)?;
+                b = guard;
+                if unlocked {
+                    continue;
+                }
+            }
+            break (shown, needed, with);
         };
-        let with = Self::touched(address, len).map(|(g, _)| g).find(|&g| shown && others(&b, g));
-        let needed = with.is_some();
         if let Some(g) = with {
             /// How many are told of; with `LARP_PC_RENDER_SPACE=1` all.
             const TOLD: u64 = 32;
@@ -1973,7 +2105,32 @@ impl Space {
     /// # Safety
     /// `from` is readable for `len` bytes.
     pub(crate) unsafe fn write(&self, address: u64, from: *const u8, len: u64) -> Result<(), String> {
-        self.back(address, len)?;
+        // SAFETY: the caller's.
+        unsafe { self.write_inner(address, from, len, true) }
+    }
+
+    /// Copies the processor's bytes at `from` to a title address on the card that is already backed
+    /// (for example immediately after [`Self::hold`]), skipping the upfront [`Self::back`] check.
+    ///
+    /// # Safety
+    /// `from` is readable for `len` bytes.
+    pub(crate) unsafe fn write_backed(&self, address: u64, from: *const u8, len: u64) -> Result<(), String> {
+        // SAFETY: the caller's.
+        unsafe { self.write_inner(address, from, len, false) }
+    }
+
+    /// # Safety
+    /// `from` is readable for `len` bytes.
+    unsafe fn write_inner(&self, address: u64, from: *const u8, len: u64, ensure_backed: bool) -> Result<(), String> {
+        if ensure_backed {
+            self.back(address, len)?;
+        }
+        let has_twins = self.mapper.twins.is_some();
+        let mut touched_inline = [0u64; 32];
+        let mut touched_len = 0usize;
+        let mut touched_spill: Vec<u64> = Vec::new();
+        let mut twin_writes: Vec<(u64, usize, u64)> = Vec::new();
+        let mut any_streamed = false;
         let mut done = 0u64;
         while done < len {
             let at = address + done;
@@ -1982,22 +2139,56 @@ impl Space {
                 Some(to) => to,
                 // (It begins in the title's memory, and nobody asked for the rest of it there.)
                 None => {
-                    self.back(at, n)?;
-                    self.pointer(at).ok_or("a granule without memory")?
+                    if let Err(why) = self.back(at, n) {
+                        if any_streamed {
+                            stream_fence();
+                        }
+                        return Err(why);
+                    }
+                    match self.pointer(at) {
+                        Some(to) => to,
+                        None => {
+                            if any_streamed {
+                                stream_fence();
+                            }
+                            return Err("a granule without memory".into());
+                        }
+                    }
                 }
             };
             // SAFETY: `n` bytes stay in the granule; the source is the caller's.
-            let from = unsafe { from.add(done as usize) };
+            let src = unsafe { from.add(done as usize) };
             // (Memory shown in place is its own source.)
-            if from != to {
+            if src != to {
                 // SAFETY: as above; what is not the same place does not overlap.
-                unsafe { std::ptr::copy_nonoverlapping(from, to, n as usize) };
-                self.wrote(at, to as usize, n);
-                if let Some(p) = self.part(at / STEP) {
-                    p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
+                if unsafe { stream_copy_no_fence(src, to, n as usize) } {
+                    any_streamed = true;
+                }
+                if has_twins {
+                    twin_writes.push((at, to as usize, n));
+                }
+                if touched_len < touched_inline.len() {
+                    touched_inline[touched_len] = at;
+                    touched_len += 1;
+                } else {
+                    touched_spill.push(at);
                 }
             }
             done += n;
+        }
+        // Flush CPU write-combining buffers ONCE after all granule copies, strictly before
+        // publishing `p.written` (`Release`) so readers (`Space::stamp`, `Kept::get`) never see
+        // stale bytes and WC bursts are never drained mid-copy.
+        if any_streamed {
+            stream_fence();
+        }
+        for (at, to, n) in twin_writes {
+            self.wrote(at, to, n);
+        }
+        for &at in touched_inline[..touched_len].iter().chain(&touched_spill) {
+            if let Some(p) = self.part(at / STEP) {
+                p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
+            }
         }
         self.in_place(address, len);
         self.counts.writes.fetch_add(1, Relaxed);
@@ -2098,6 +2289,97 @@ impl Space {
             })
             + "; "
             + &self.mapper.line()
+    }
+}
+
+/// Cache-line / write-combining burst width for non-temporal copies into GPU upload heaps.
+const STREAM_LINE: usize = 64;
+
+#[inline]
+fn has_avx_stream() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(target_feature = "avx2")]
+        {
+            true
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Streams `bytes` from `from` into `to` using non-temporal AVX2 stores for 64-byte-aligned chunks
+/// of `to`, WITHOUT emitting `_mm_sfence()`. Returns `true` if any non-temporal stores were issued
+/// (the caller MUST call [`stream_fence`] once after all chunks are written).
+///
+/// # Safety
+/// `from` must be readable for `bytes` bytes, `to` must be writable for `bytes` bytes, and the
+/// two ranges must not overlap.
+#[inline]
+unsafe fn stream_copy_no_fence(from: *const u8, to: *mut u8, bytes: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if bytes >= STREAM_LINE && has_avx_stream() {
+        let head = (to as usize).wrapping_neg() % STREAM_LINE;
+        let head = head.min(bytes);
+        let body = (bytes - head) / STREAM_LINE * STREAM_LINE;
+        if body > 0 {
+            let tail = bytes - head - body;
+            // SAFETY: the caller's; `[0, head)`, `[head, head + body)`, and `[head + body, bytes)`
+            // partition `[0, bytes)`, and `to.add(head)` is 64-byte aligned.
+            unsafe {
+                if head > 0 {
+                    std::ptr::copy_nonoverlapping(from, to, head);
+                }
+                stream_lines_avx(from.add(head), to.add(head), body);
+                if tail > 0 {
+                    std::ptr::copy_nonoverlapping(from.add(head + body), to.add(head + body), tail);
+                }
+            }
+            return true;
+        }
+    }
+    // SAFETY: the caller's.
+    unsafe { std::ptr::copy_nonoverlapping(from, to, bytes) };
+    false
+}
+
+/// Streams `bytes` (a multiple of [`STREAM_LINE`]) into 64-byte-aligned `to` bypassing CPU caches.
+/// Loads from `from` with `_mm256_loadu_si256` so arbitrary source alignment is safe.
+///
+/// # Safety
+/// `from` is readable for `bytes` bytes, `to` is writable for `bytes` bytes and 64-byte aligned,
+/// `bytes` is a multiple of [`STREAM_LINE`], and the two ranges do not overlap.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn stream_lines_avx(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_stream_si256};
+    debug_assert_eq!(to as usize % STREAM_LINE, 0);
+    debug_assert_eq!(bytes % STREAM_LINE, 0);
+    for at in (0..bytes).step_by(STREAM_LINE) {
+        // SAFETY: the caller's; `to.add(at)` and `to.add(at + 32)` are 32-byte aligned.
+        unsafe {
+            let a = _mm256_loadu_si256(from.add(at).cast());
+            let b = _mm256_loadu_si256(from.add(at + 32).cast());
+            _mm256_stream_si256(to.add(at).cast(), a);
+            _mm256_stream_si256(to.add(at + 32).cast(), b);
+        }
+    }
+}
+
+/// Flushes CPU write-combining buffers and orders all preceding non-temporal stores before
+/// subsequent stores.
+#[inline]
+fn stream_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `SFENCE` (SSE2) is guaranteed on all x86-64 CPUs.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
     }
 }
 
@@ -2594,8 +2876,8 @@ mod tests {
     fn watermarks_and_expiry_scale_with_vram_pressure() {
         // Ample VRAM: 64 MiB low watermark, 96 MiB refill ceiling / spare, 300-frame empty retention.
         assert_eq!(low_for(false), (64 << 20) / GRANULE as usize);
-        assert_eq!(spare_for(false), 96);
-        assert_eq!(target_free_for(false), 96 * TILES_PER_HEAP);
+        assert_eq!(spare_for(false), (96 << 20) / HEAP as usize);
+        assert_eq!(target_free_for(false), (96 << 20) / GRANULE as usize);
         assert_eq!(kept_for(false), 300);
         // Hysteresis: idle above low, bursts all the way to target once below low.
         assert!(!needs_refill(target_free_for(false), false, false));
@@ -2607,8 +2889,8 @@ mod tests {
 
         // Short VRAM (12 GB pressure): 32 MiB low & spare, 45-frame empty retention.
         assert_eq!(low_for(true), (32 << 20) / GRANULE as usize);
-        assert_eq!(spare_for(true), 32);
-        assert_eq!(target_free_for(true), 32 * TILES_PER_HEAP);
+        assert_eq!(spare_for(true), (32 << 20) / HEAP as usize);
+        assert_eq!(target_free_for(true), (32 << 20) / GRANULE as usize);
         assert_eq!(kept_for(true), 45);
         assert!(needs_refill(low_for(true) - 1, false, true));
         assert!(!needs_refill(target_free_for(true), true, true));
@@ -2644,7 +2926,7 @@ mod tests {
         // 44 frames later: still retained (no 0-frame CreateHeap/DestroyHeap thrashing).
         space.heaps_go(&mut b, 100 + KEPT_SHORT - 1);
         assert_eq!(b.gone.len(), 0);
-        // At 45 frames: excess 3 heaps retire, leaving exactly SPARE_SHORT (32).
+        // At 45 frames: excess 3 heaps retire, leaving exactly SPARE_SHORT heaps (32 MiB).
         space.heaps_go(&mut b, 100 + KEPT_SHORT);
         assert_eq!(b.gone.len(), 3);
         assert_eq!(b.empty.len(), SPARE_SHORT);
@@ -3274,5 +3556,60 @@ mod tests {
         assert_eq!(split.len(), 2);
         assert_eq!((split[0].window, split[0].to, split[0].from, split[0].tiles, split[0].heap), (start / STEP, (PER - 2) as u32, 0, 2, 9));
         assert_eq!((split[1].window, split[1].to, split[1].from, split[1].tiles, split[1].heap), (boundary / STEP, 0, 2, 3, 9));
+    }
+
+    #[test]
+    fn stream_copy_handles_unaligned_prefix_avx_body_and_suffix() {
+        #[repr(align(64))]
+        struct Aligned([u8; 4096 + 128]);
+
+        let mut src = Box::new(Aligned([0u8; 4096 + 128]));
+        for (i, b) in src.0.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(13) ^ (i >> 5)) as u8;
+        }
+        const SENTINEL: u8 = 0xA5;
+
+        // Exercise every combination of destination/source alignment (including mismatched % 64)
+        // and lengths covering 0, sub-line, exact 64B, prefix+body, body+suffix, prefix+body+suffix,
+        // and multi-kilobyte spans.
+        let cases = [
+            (0usize, 0usize, 0usize),
+            (0, 0, 1),
+            (7, 3, 31),
+            (17, 5, 63),
+            (0, 0, 64),
+            (0, 13, 64),
+            (32, 1, 80),
+            (1, 0, 127),
+            (17, 5, 128),
+            (63, 7, 193),
+            (19, 44, 513),
+            (0, 0, 2048),
+            (37, 11, 3001),
+            (64, 1, 4096),
+        ];
+        for (to_off, from_off, len) in cases {
+            let mut dst = Box::new(Aligned([SENTINEL; 4096 + 128]));
+            let mut streamed = false;
+            // SAFETY: non-overlapping slices within `src` and `dst`.
+            unsafe {
+                if stream_copy_no_fence(src.0.as_ptr().add(from_off), dst.0.as_mut_ptr().add(to_off), len) {
+                    streamed = true;
+                }
+            }
+            if streamed {
+                stream_fence();
+            }
+            assert!(dst.0[..to_off].iter().all(|&b| b == SENTINEL), "clobbered prefix for ({to_off}, {from_off}, {len})");
+            assert_eq!(
+                &dst.0[to_off..to_off + len],
+                &src.0[from_off..from_off + len],
+                "payload mismatch for ({to_off}, {from_off}, {len})"
+            );
+            assert!(
+                dst.0[to_off + len..].iter().all(|&b| b == SENTINEL),
+                "clobbered suffix for ({to_off}, {from_off}, {len})"
+            );
+        }
     }
 }

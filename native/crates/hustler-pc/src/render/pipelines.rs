@@ -243,8 +243,9 @@ impl Made {
         self.state()
     }
 
-    /// For whoever began to make it.
-    fn finish(&self, result: Result<ID3D12PipelineState, String>) {
+    /// For whoever began to make it. Returns whether this thread remained marked
+    /// as background work (i.e. [`Self::hurry`] did not promote it mid-compile).
+    fn finish(&self, result: Result<ID3D12PipelineState, String>) -> bool {
         let mut done = lock(&self.done);
         match result {
             Ok(state) => {
@@ -254,8 +255,9 @@ impl Made {
             Err(why) => drop(self.failed.set(why)),
         }
         *done = true;
-        self.behind.store(0, Ordering::Relaxed);
+        let remained_behind = self.behind.swap(0, Ordering::Relaxed) != 0;
         self.told.notify_all();
+        remained_behind
     }
 
     /// For one thread alone: whether it is to make it now, and whether a draw waits for it already. (It stands in two queues when it was asked
@@ -275,6 +277,7 @@ impl Made {
         let now = self.begin()?;
         if now {
             go_at(THREAD_PRIORITY_NORMAL);
+            crate::system::threads::bind_background_thread(false);
         }
         Some(now)
     }
@@ -290,6 +293,7 @@ impl Made {
         unsafe {
             if let Ok(thread) = OpenThread(THREAD_SET_INFORMATION, false, thread) {
                 let _ = SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+                crate::system::threads::promote_background_thread(thread.0);
                 let _ = CloseHandle(thread);
             }
         }
@@ -822,6 +826,7 @@ impl Shared {
         while let Some((made, ahead)) = self.next() {
             // The game's own threads go before work nobody waits for. (A draw may have changed that for the last one: [`Made::hurry`].)
             go_at(if ahead { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL });
+            crate::system::threads::bind_background_thread(ahead);
             self.make_one(&made);
             if ahead {
                 lock(&self.queues).at_ahead -= 1;
@@ -854,6 +859,7 @@ impl Shared {
     fn make_one(&self, made: &Arc<Made>) {
         let Some(recipe) = made.recipe.as_ref() else { return };
         let Some(now) = made.take_on() else { return };
+        crate::system::threads::bind_background_thread(!now);
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
         let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref());
@@ -881,7 +887,10 @@ impl Shared {
         if made.went.swap(false, Ordering::AcqRel) {
             self.again.fetch_add(1, Ordering::AcqRel);
         }
-        made.finish(result);
+        let remained_behind = made.finish(result);
+        if !now && !remained_behind {
+            crate::system::threads::on_background_promoted();
+        }
         if there {
             lock(&self.there).push(made.clone());
         }

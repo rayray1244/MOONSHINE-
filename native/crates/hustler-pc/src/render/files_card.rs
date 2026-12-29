@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -49,7 +49,11 @@ const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
 /// Textures nobody has any more stay for the next ones of their kind: so many bytes of them, for so long. (None while the card is short.)
 const SPARE: u64 = 192 << 20;
-const SPARE_FOR: Duration = Duration::from_secs(5);
+const SPARE_FOR: Duration = Duration::from_secs(20);
+/// Short background coalescing window for non-urgent copy lists, and the queued-byte threshold that
+/// dispatches immediately without waiting.
+const GATHER: Duration = Duration::from_micros(750);
+const GATHER_BYTES: u64 = 4 << 20;
 /// Rows are laid out in buffers of so many bytes, of which there are so many while the card is busy with some.
 const CHUNK: u64 = 16 << 20;
 const CHUNKS: usize = 16;
@@ -143,23 +147,23 @@ struct Like {
 }
 
 /// Textures nobody has any more, with their memory, by what they were made by. (Each has a number: they go up in the order they came.)
-struct Spares {
-    all: HashMap<Like, VecDeque<(u64, ID3D12Resource)>>,
+struct Spares<R = ID3D12Resource> {
+    all: HashMap<Like, VecDeque<(u64, R)>>,
     came: BTreeMap<u64, (Like, Place, Instant)>,
     next: u64,
     bytes: u64,
     most: u64,
 }
 
-impl Spares {
-    fn put(&mut self, like: Like, resource: ID3D12Resource, place: Place) {
+impl<R> Spares<R> {
+    fn put(&mut self, like: Like, resource: R, place: Place) {
         self.next += 1;
         self.bytes += place.bytes;
         self.came.insert(self.next, (like, place, Instant::now()));
         self.all.entry(like).or_default().push_back((self.next, resource));
     }
 
-    fn remove(&mut self, number: u64) -> Option<(ID3D12Resource, Place)> {
+    fn remove(&mut self, number: u64) -> Option<(R, Place)> {
         let (like, place, _) = self.came.remove(&number)?;
         self.bytes -= place.bytes;
         let its = self.all.get_mut(&like)?;
@@ -171,17 +175,12 @@ impl Spares {
         Some((resource, place))
     }
 
-    /// The last that came of a kind, if its place is `good`.
-    fn take(&mut self, like: &Like, good: impl FnOnce(&Place) -> bool) -> Option<(ID3D12Resource, Place)> {
+    /// The newest spare of a kind whose place is `good`, scanning past entries in closing heaps.
+    fn take(&mut self, like: &Like, mut good: impl FnMut(&Place) -> bool) -> Option<(R, Place)> {
         let queue = self.all.get_mut(like)?;
-        let number = queue.back()?.0;
-        let std::collections::btree_map::Entry::Occupied(entry) = self.came.entry(number) else { return None };
-        if !good(&entry.get().1) {
-            return None;
-        }
-        // Only this spare can be reused. Leave both indexes intact until its heap is accepted.
-        let (_, resource) = queue.pop_back()?;
-        let (_, place, _) = entry.remove();
+        let pos = queue.iter().rposition(|(number, _)| self.came.get(number).is_some_and(|(_, place, _)| good(place)))?;
+        let (number, resource) = queue.remove(pos)?;
+        let (_, place, _) = self.came.remove(&number)?;
         self.bytes -= place.bytes;
         if queue.is_empty() {
             self.all.remove(like);
@@ -190,14 +189,14 @@ impl Spares {
     }
 
     /// The oldest, if there are more than there may be.
-    fn too_many(&mut self) -> Option<(ID3D12Resource, Place)> {
+    fn too_many(&mut self) -> Option<(R, Place)> {
         let number = *self.came.first_key_value().filter(|_| self.bytes > self.most)?.0;
         self.remove(number)
     }
 
     /// All spares in arrival order. Each description's queue has the same order as its entries
     /// in `came`, even after individual removals. Release the resources outside the lock.
-    fn drain(&mut self) -> Vec<(ID3D12Resource, Place)> {
+    fn drain(&mut self) -> Vec<(R, Place)> {
         // An empty map can still have storage for the next spare.
         if self.came.is_empty() {
             return Vec::new();
@@ -217,7 +216,7 @@ impl Spares {
     }
 
     /// Those that have been here for so long, and those whose place is not `good`.
-    fn over(&mut self, long: Duration, good: impl Fn(&Place) -> bool) -> Vec<(ID3D12Resource, Place)> {
+    fn over(&mut self, long: Duration, good: impl Fn(&Place) -> bool) -> Vec<(R, Place)> {
         let over: Vec<u64> = self.came.iter().filter(|(_, (_, place, since))| since.elapsed() >= long || !good(place)).map(|(&n, _)| n).collect();
         over.into_iter().filter_map(|n| self.remove(n)).collect()
     }
@@ -403,23 +402,16 @@ impl Tex {
             self.card.counts.again.fetch_add(1, Relaxed);
             return Ok(Made { card: self.card.clone(), resource, place, like });
         }
-        let device = &self.card.device;
-        let ask = |alignment: u64| {
-            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
-            // SAFETY: a plain query.
-            (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
-        };
-        let small = like.small.then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
-        let kind = usize::from(small.is_none());
-        let (info, desc) = small.unwrap_or_else(|| ask(0));
-        if info.SizeInBytes == u64::MAX {
+        let (kind, size, alignment) = self.card.alloc_info(like, &self.desc);
+        if size == u64::MAX {
             return Err((Stand::Never, format!("{:?}: no texture of a card's", self.desc)));
         }
-        let (heap, place) = self.card.take(kind, info.SizeInBytes, &self.me).map_err(|why| (Stand::New, why))?;
+        let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
+        let (heap, place) = self.card.take(kind, size, &self.me).map_err(|why| (Stand::New, why))?;
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
-        let created = unsafe { device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
+        let created = unsafe { self.card.device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
         match (created, made) {
             (Ok(()), Some(resource)) => Ok(Made { card: self.card.clone(), resource, place, like }),
             (created, _) => {
@@ -578,9 +570,13 @@ pub(super) struct Card {
     /// It has no memory at all.
     #[cfg(test)]
     none: AtomicBool,
+    /// Cached `(kind, size_in_bytes, alignment)` results of `GetResourceAllocationInfo2` per `Like`.
+    alloc_info: Mutex<HashMap<Like, (usize, u64, u64)>>,
     room: Mutex<Room>,
-    /// What is to be done, and how many of the first ones somebody waits for.
-    jobs: Mutex<(VecDeque<Job>, usize)>,
+    /// What is to be done, how many of the first ones somebody waits for, and total queued upload bytes.
+    jobs: Mutex<(VecDeque<Job>, usize, u64)>,
+    /// Wakes [`Card::gather`] immediately when an urgent job arrives or queued bytes reach [`GATHER_BYTES`].
+    gather: Condvar,
     /// Set when there is something to do; set when the card has come so far.
     woken: [Event; 2],
     adapter: Option<IDXGIAdapter3>,
@@ -621,8 +617,10 @@ impl Card {
                 patience: Mutex::new(PATIENCE),
                 #[cfg(test)]
                 none: AtomicBool::new(false),
+                alloc_info: Mutex::default(),
                 room: Mutex::default(),
                 jobs: Mutex::default(),
+                gather: Condvar::new(),
                 woken: [Event::new()?, Event::new()?],
                 adapter,
                 failures: Mutex::default(),
@@ -640,6 +638,29 @@ impl Card {
             tracing::warn!(why, "PC renderer: a file's texture");
             all.push(why.to_owned());
         }
+    }
+
+    /// Cached `(kind, size_in_bytes, alignment)` from `GetResourceAllocationInfo2` (deterministic per device).
+    fn alloc_info(&self, like: Like, base_desc: &D3D12_RESOURCE_DESC1) -> (usize, u64, u64) {
+        if let Some(&cached) = lock(&self.alloc_info).get(&like) {
+            return cached;
+        }
+        let ask = |alignment: u64| {
+            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..*base_desc };
+            // SAFETY: a plain query.
+            (unsafe { self.device.GetResourceAllocationInfo2(0, 1, &desc, None) }, alignment)
+        };
+        let small = like.small.then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
+        let kind = usize::from(small.is_none());
+        let (info, alignment) = small.unwrap_or_else(|| ask(0));
+        let entry = (kind, info.SizeInBytes, alignment);
+        if info.SizeInBytes != u64::MAX {
+            let mut cache = lock(&self.alloc_info);
+            if cache.len() < 4096 {
+                cache.insert(like, entry);
+            }
+        }
+        entry
     }
 
     /// A texture nobody has any more that was made by the same, with its place. (Not one in a heap that is to become empty.)
@@ -927,7 +948,15 @@ impl Card {
 
     /// Asks for a texture to be filled. Those of one handle are done in the order they were asked for.
     pub(super) fn send(&self, job: Job) {
-        lock(&self.jobs).0.push_back(job);
+        let wake_gather = {
+            let mut jobs = lock(&self.jobs);
+            jobs.2 = jobs.2.saturating_add(job.bytes());
+            jobs.0.push_back(job);
+            jobs.1 > 0 || jobs.2 >= GATHER_BYTES
+        };
+        if wake_gather {
+            self.gather.notify_one();
+        }
         // SAFETY: our event.
         let _ = unsafe { SetEvent(self.woken[0].0) };
     }
@@ -935,35 +964,88 @@ impl Card {
     /// Somebody waits for those of these handles: they go before all others, and by themselves. What one of them shows or takes levels over from may
     /// have been sent for another handle and wait here, too: that goes along, with all that handle was to have before it.
     pub(super) fn first(&self, its: &mut dyn FnMut(u64) -> bool) {
+        let urgent = {
+            let mut jobs = lock(&self.jobs);
+            let (mut handles, mut textures) = (Vec::new(), Vec::new());
+            let mut first = vec![false; jobs.0.len()];
+            for (j, first) in jobs.0.iter().zip(&mut first).rev() {
+                *first = handles.contains(&j.handle) || textures.contains(&Arc::as_ptr(&j.into)) || its(j.handle);
+                if *first {
+                    handles.push(j.handle);
+                    textures.push(Arc::as_ptr(&j.into));
+                    textures.extend(j.kept.iter().map(|(old, _)| Arc::as_ptr(old)));
+                }
+            }
+            let mut first = first.into_iter();
+            jobs.1 = to_the_front(&mut jobs.0, |_| first.next().unwrap_or(false));
+            jobs.1 > 0
+        };
+        if urgent {
+            self.gather.notify_one();
+            // SAFETY: our event.
+            let _ = unsafe { SetEvent(self.woken[0].0) };
+        }
+    }
+
+    /// Briefly coalesces non-urgent background copy jobs into one command list, waking immediately if
+    /// [`Self::first`] promotes an urgent job (`jobs.1 > 0`) or queued bytes reach [`GATHER_BYTES`].
+    fn gather(&self) {
         let mut jobs = lock(&self.jobs);
-        let (mut handles, mut textures) = (Vec::new(), Vec::new());
-        let mut first = vec![false; jobs.0.len()];
-        for (j, first) in jobs.0.iter().zip(&mut first).rev() {
-            *first = handles.contains(&j.handle) || textures.contains(&Arc::as_ptr(&j.into)) || its(j.handle);
-            if *first {
-                handles.push(j.handle);
-                textures.push(Arc::as_ptr(&j.into));
-                textures.extend(j.kept.iter().map(|(old, _)| Arc::as_ptr(old)));
+        if jobs.0.is_empty() || jobs.1 > 0 || jobs.2 >= GATHER_BYTES {
+            return;
+        }
+        let deadline = Instant::now() + GATHER;
+        loop {
+            if jobs.0.is_empty() || jobs.1 > 0 || jobs.2 >= GATHER_BYTES {
+                return;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            if left.is_zero() {
+                return;
+            }
+            let (guard, timeout) = self.gather.wait_timeout(jobs, left).unwrap_or_else(|e| e.into_inner());
+            jobs = guard;
+            if timeout.timed_out() {
+                return;
             }
         }
-        let mut first = first.into_iter();
-        jobs.1 = to_the_front(&mut jobs.0, |_| first.next().unwrap_or(false));
+    }
+
+    /// Jobs for one list, and whether they were promoted as urgent ([`Self::first`]).
+    fn next_batch(&self) -> (Vec<Job>, bool) {
+        let mut jobs = lock(&self.jobs);
+        let first = std::mem::take(&mut jobs.1);
+        let (queue, _, queued_bytes) = &mut *jobs;
+        if first > 0 {
+            let drained: Vec<Job> = queue.drain(..first).collect();
+            if queue.is_empty() {
+                *queued_bytes = 0;
+            } else {
+                let bytes: u64 = drained.iter().map(Job::bytes).sum();
+                *queued_bytes = queued_bytes.saturating_sub(bytes);
+            }
+            return (drained, true);
+        }
+        let (mut n, mut bytes) = (0, 0);
+        while n < queue.len() && bytes < AT_ONCE {
+            bytes += queue[n].bytes();
+            n += 1;
+        }
+        let drained: Vec<Job> = queue.drain(..n).collect();
+        if queue.is_empty() {
+            *queued_bytes = 0;
+        } else {
+            *queued_bytes = queued_bytes.saturating_sub(bytes);
+        }
+        (drained, false)
     }
 
     /// Jobs for one list.
+    #[cfg(test)]
     fn next(&self) -> Vec<Job> {
-        let mut jobs = lock(&self.jobs);
-        let first = std::mem::take(&mut jobs.1);
-        let jobs = &mut jobs.0;
-        if first > 0 {
-            return jobs.drain(..first).collect();
-        }
-        let (mut n, mut bytes) = (0, 0);
-        while n < jobs.len() && bytes < AT_ONCE {
-            bytes += jobs[n].uploads.iter().map(|u| u.bytes).sum::<u64>();
-            n += 1;
-        }
-        jobs.drain(..n).collect()
+        self.next_batch().0
     }
 
     /// Sends a closed list, and says which value the fence has when it is done.
@@ -1102,6 +1184,8 @@ struct Flight {
     moves: Vec<(Arc<Tex>, Arc<Made>)>,
     recorded: Recorded,
     _held: Vec<Arc<Made>>,
+    /// Someone in `Views::bring()` is waiting on this flight; never delay landing it for background coalescing.
+    urgent: bool,
 }
 
 type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
@@ -1185,14 +1269,14 @@ impl Worker {
     /// Sends what is to be sent, and gives `done` every job the card is through with, in their order. Whether it tidied up.
     pub(super) fn turn(&mut self, card: &Card, done: &mut dyn FnMut(Done)) -> bool {
         loop {
-            let jobs = self.next(card);
+            let (jobs, urgent) = self.next(card);
             if jobs.is_empty() {
                 break;
             }
             // (What cannot be sent is over as well: its handle must not wait for it.)
             let mut held = Vec::new();
             match self.record(card, |list| fill(card, list, &jobs, &mut held)) {
-                Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs, moves: Vec::new(), recorded, _held: held }),
+                Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs, moves: Vec::new(), recorded, _held: held, urgent }),
                 Err(why) => {
                     card.failed(&why);
                     self.land(card, u64::MAX, done);
@@ -1207,14 +1291,26 @@ impl Worker {
         let reached = unsafe { card.fence.GetCompletedValue() };
         self.land(card, reached, done);
         let graves = std::mem::take(&mut *lock(&card.graves));
-        for (resource, place, like) in graves {
-            card.counts.alive.fetch_sub(1, Relaxed);
-            card.counts.alive_bytes.fetch_sub(place.bytes, Relaxed);
-            lock(&card.spares).put(like, resource, place);
-        }
-        loop {
-            let one = lock(&card.spares).too_many();
-            let Some(one) = one else { break };
+        let excess = {
+            let mut spares = lock(&card.spares);
+            if !graves.is_empty() {
+                let mut dead = 0u64;
+                let mut dead_bytes = 0u64;
+                for (resource, place, like) in graves {
+                    dead += 1;
+                    dead_bytes += place.bytes;
+                    spares.put(like, resource, place);
+                }
+                card.counts.alive.fetch_sub(dead, Relaxed);
+                card.counts.alive_bytes.fetch_sub(dead_bytes, Relaxed);
+            }
+            let mut excess = Vec::new();
+            while let Some(one) = spares.too_many() {
+                excess.push(one);
+            }
+            excess
+        };
+        for one in excess {
             card.free(one);
         }
         // (At once if somebody got no memory.)
@@ -1228,7 +1324,8 @@ impl Worker {
 
     /// Jobs for one list. One whose texture the card has no memory for stays here and is tried again now and then, and those that have to come behind it
     /// stay with it. (It goes all the same when that took too long, or when too many wait: then it comes to nothing.)
-    fn next(&mut self, card: &Card) -> Vec<Job> {
+    fn next(&mut self, card: &Card) -> (Vec<Job>, bool) {
+        let mut gathered = false;
         loop {
             let mut jobs: Vec<(Instant, Job)> = Vec::new();
             if self.tried.is_none_or(|t| t.elapsed() >= TIDY) {
@@ -1236,9 +1333,14 @@ impl Worker {
                 card.full.store(false, Relaxed);
                 jobs.extend(self.waiting.drain(..));
             }
-            jobs.extend(card.next().into_iter().map(|j| (Instant::now(), j)));
+            if !gathered && jobs.is_empty() && self.waiting.is_empty() && !self.flights.iter().any(|f| f.urgent) {
+                card.gather();
+                gathered = true;
+            }
+            let (batch, urgent) = card.next_batch();
+            jobs.extend(batch.into_iter().map(|j| (Instant::now(), j)));
             if jobs.is_empty() {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             let patience = *lock(&card.patience);
             let mut waiting: u64 = self.waiting.iter().map(|(_, j)| j.bytes()).sum();
@@ -1253,7 +1355,7 @@ impl Worker {
                 }
             }
             if !ready.is_empty() {
-                return ready;
+                return (ready, urgent);
             }
         }
     }
@@ -1287,7 +1389,7 @@ impl Worker {
         // SAFETY: two textures of one description each; both are held until the list has run.
         let copied = |list: &ID3D12GraphicsCommandList7| copies.iter().for_each(|(new, old)| unsafe { list.CopyResource(&new.resource, &old.resource) });
         match self.record(card, copied) {
-            Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, recorded, _held: held }),
+            Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, recorded, _held: held, urgent: false }),
             Err(why) => card.failed(&why),
         }
     }
@@ -1344,7 +1446,7 @@ impl Worker {
         card.choose();
         let over = {
             let mut spares = lock(&card.spares);
-            if short {
+            if short || super::card::short() {
                 spares.drain()
             } else {
                 let heaps = lock(&card.heaps);
@@ -1421,6 +1523,42 @@ mod tests {
         assert!(all_fit(&[3, 3, 3, 3], vec![torn(), torn()]));
         assert!(!all_fit(&[3, 3, 3, 3, 1], vec![torn(), torn()]));
         assert!(all_fit(&[], Vec::new()) && !all_fit(&[1], Vec::new()));
+    }
+
+    #[test]
+    fn spares_take_skips_closing_heap_entries_and_preserves_drain_order() {
+        let like = Like { dimension: 3, width: 256, height: 256, depth: 1, levels: 9, format: 98, small: false };
+        let other = Like { width: 128, ..like };
+        let place = |heap, at, bytes| Place { kind: 1, heap, at, bytes };
+        let mut spares: Spares<u32> = Spares { all: HashMap::new(), came: BTreeMap::new(), next: 0, bytes: 0, most: SPARE };
+
+        // Heap 0 is closing, heap 1 is open. Newer entries of `like` sit in closing heap 0.
+        spares.put(like, 10, place(1, 0, 64));
+        spares.put(other, 20, place(0, 0, 32));
+        spares.put(like, 30, place(1, 64, 64));
+        spares.put(like, 40, place(0, 64, 64));
+        spares.put(like, 50, place(0, 128, 64));
+        assert_eq!(spares.bytes, 288);
+
+        // Scanning past closing heap 0 picks the newest open entry (resource 30), leaving 10, 40, 50 intact.
+        assert_eq!(spares.take(&like, |p| p.heap != 0), Some((30, place(1, 64, 64))));
+        assert_eq!(spares.bytes, 224);
+        assert_eq!(spares.came.len(), 4);
+        assert_eq!(spares.all[&like].len(), 3);
+
+        // Second take skips closing 50 and 40 again to pick open 10.
+        assert_eq!(spares.take(&like, |p| p.heap != 0), Some((10, place(1, 0, 64))));
+        assert_eq!(spares.bytes, 160);
+        assert_eq!(spares.all[&like].len(), 2);
+
+        // When only closing-heap entries remain, take returns None without mutating either index.
+        assert_eq!(spares.take(&like, |p| p.heap != 0), None);
+        assert_eq!((spares.bytes, spares.came.len(), spares.all[&like].len()), (160, 3, 2));
+
+        // Draining after middle/front removals still matches `came` and per-`Like` queues in arrival order.
+        let drained = spares.drain();
+        assert_eq!(drained, vec![(20, place(0, 0, 32)), (40, place(0, 64, 64)), (50, place(0, 128, 64))]);
+        assert!(spares.all.is_empty() && spares.came.is_empty() && spares.bytes == 0);
     }
 
     #[test]
@@ -1606,8 +1744,8 @@ mod tests {
         {
             let mut spares = lock(&card.spares);
             let bytes = spares.bytes;
-            // Rejecting the newest must not take an older match or lose the rejected one.
-            assert!(spares.take(&like, |p| *p != fourth.1).is_none());
+            // Rejecting all candidates must leave both indexes and byte accounting intact.
+            assert!(spares.take(&like, |_| false).is_none());
             assert_eq!((spares.bytes, spares.came.len(), spares.all[&like].len()), (bytes, 4, 3));
         }
         let (live, reused) = make(64);

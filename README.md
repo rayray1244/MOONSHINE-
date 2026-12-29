@@ -7,8 +7,10 @@
   </p>
   <p>
     <code>Fat-LTO + AVX2/FMA/BMI2 (x86-64-v3)</code> ·
-    <code>72 Promoted SM 6.6 Wave32 Shaders</code> ·
-    <code>163 Active HLSL Replacements</code> ·
+    <code>81 Promoted SM 6.6 Wave32 Shaders</code> ·
+    <code>172 Active HLSL Replacements</code> ·
+    <code>Incremental Shader Cache</code> ·
+    <code>54 Xbox Achievements</code> ·
     <code>PS5 Pro DualSense (USB + BT)</code> ·
     <code>Normal + Turbo Native D3D12</code> ·
     <code>0% Visual Downgrade</code>
@@ -22,6 +24,22 @@
 ## English
 
 **MOONSHINE** is an open-source, standalone GTA VI PC runtime, launcher, and private RP platform focused on **maximum Native 4K GPU throughput, zero-stutter frame pacing, Turbo Native PC Renderer performance, and full PS5 Pro DualSense immersion with 0% visual downgrade** (no draw-distance cuts, no shadow/LOD stripping, no RT/reflection compromises).
+
+### What's New in MOONSHINE v0.12.0
+
+- **Critical Near Sun Shadows Fix (Normal & Native)**
+  - Fixed 9-bit wide-tile X packing across **21 shadow & tile shaders** (including the tiled sun-shadow writer `b8f3f7979d6bbc50`) plus bit-31 arena short-word checks in 4 `t252` shaders (`191ecaed`, `b8f3f797`, `926c46ba`, `13698681`), restoring crisp, accurate near shadows under characters, vehicles, and buildings across both renderers.
+- **Incremental Shader & PSO Cache + Auto-Cleanup (No More 30-Minute Rebuilds)**
+  - **Native**: Canonical `<root>/live/larp.exe` path with atomic staging/rollback preserves NVIDIA `DXCache`, AMD `DxcCache`, and Windows `D3DSCache` across updates; split `pack_key`/`full_key` reuses `render.pack` in **0.0s** via hardlink on runtime-only updates; delta `--base-pack` + `render.pack.meta` retranslates only changed shaders; obsolete `<32-hex>` cache folders are cleaned up automatically.
+  - **Normal**: `warm-manifest-v3` (`VICMAN03`) with per-shader selective invalidation, path-independent identity, and union-merged `WarmedPipelines`.
+- **Native PC Renderer (`hustler-pc`) Deep CPU/GPU Optimization**
+  - Event-driven `pc-landed` (`SetEventOnCompletion` eliminating 1 ms polling), lock-free 64 KiB page bitmap, AVX2 streaming writes (`_mm256_stream_si256`), frame-scoped transient buffer cache, 8-shard + 64-entry L1 `Textures` cache, O(1) barrier layout tracking, background `files_card` copy coalescing, and single-lookup `Views::buffer()`.
+- **Wave-6 SM 6.6 Wave32 Shaders (+9 New → 81 Promoted Shaders / 172 Active HLSLs)**
+  - `bad01f53` (`CS_MaterialTilesInitial`: 34 barriers → **1**, 448+ LDS atomics → **0** via wave shuffles), `348e1e8c` (`CS_SkyMain`), `db875f50` + `3084ebdc` (cascade shadows), `2d0cace6` (hair VBuffer), `456f02b5` (composite blend), and 3 heavy World G-Buffer pixel shaders (`3711fdad`, `43e24028`, `47ec4323`). 100% lossless and visually verified in native 4K on RTX 5070.
+- **Windows Anti-Throttling (EcoQoS OFF + Hybrid P/E & Dual-CCD X3D Scheduler) + Native PGO Support**
+  - Disables Windows EcoQoS and routes background disk, PSO compile, and audio threads onto E-cores or the secondary CCD (leaving single-CCD X3D CPUs untouched), plus built-in 30s LLVM PGO counter flushing (`pgo_flush`) for Native `hustler_game.dll` alongside Fat-LTO + CGU=1 + `x86-64-v3` release builds.
+- **Xbox-Style Achievements (54 GTA VI Trophies / 1000G)**
+  - Offline runtime hooks in both Normal & Native (`achievements.json`), native D3D12 slide-in toast with procedural Xbox chime (golden shimmer for 50G+ rare achievements), and a clean **Trophies** page in the launcher (trophy icon in the top toolbar).
 
 ### What's New in MOONSHINE v0.11.1 (Hotfix)
 
@@ -99,6 +117,22 @@ cargo build --release --locked --target x86_64-pc-windows-msvc `
 ## Русский
 
 **MOONSHINE** — открытый автономный рантайм, лаунчер и RP-платформа для GTA VI на ПК с акцентом на **максимальную скорость в нативном 4K, ускоренный Native ПК-рендер, идеальную плавность без микрофризов и полную поддержку DualSense с PS5 Pro без потери графики** (100% lossless — без обрезки дальности, теней, LOD, отражений и RT).
+
+### Что нового в MOONSHINE v0.12.0
+
+- **Критическое исправление ближних солнечных теней (Обычный и Native)**
+  - Исправлена 9-битная упаковка тайлов в **21 шейдере** (включая генератор солнечных тайлов `b8f3f7979d6bbc50`) и проверка bit-31 arena short-words в 4 `t252`-шейдерах (`191ecaed`, `b8f3f797`, `926c46ba`, `13698681`) — ближние тени под персонажами, машинами и зданиями снова кристально чёткие в обоих рендерах.
+- **Инкрементальный кэш шейдеров и автоочистка старых папок (Больше никаких 30-минутных пересборок)**
+  - **Native**: Постоянный путь `<root>/live/larp.exe` с атомарным обновлением и откатом сохраняет кэш NVIDIA `DXCache`, AMD `DxcCache` и Windows `D3DSCache` между версиями; при обновлениях без смены шейдеров `render.pack` переиспользуется за **0.0 с** через hardlink; при изменении шейдеров работает дельта-сборка `--base-pack` + `render.pack.meta`; старые многогигабайтные `<32-hex>` папки удаляются автоматически.
+  - **Обычный**: Манифест `warm-manifest-v3` с точечной инвалидацией только изменённых шейдеров без сброса всего кэша.
+- **Глубокое ускорение Native ПК-рендера (`hustler-pc`)**
+  - Событийный `pc-landed` (`SetEventOnCompletion` вместо 1 мс пуллинга), lock-free 64 KiB bitmap страниц, AVX2 streaming writes (`_mm256_stream_si256`), кэш временных буферов кадра, 8-шардовый + L1-кэш текстур, O(1) учёт барьеров, слияние copy-списков в `files_card` и 1-lookup `Views::buffer()`.
+- **Волна 6 SM 6.6 Wave32 шейдеров (+9 новых → 81 promoted шейдер / 172 активных HLSL)**
+  - `bad01f53` (`CS_MaterialTilesInitial`: 34 барьера → **1**, 448+ LDS-атомиков → **0** через wave-инструкции), `348e1e8c` (небо), `db875f50` + `3084ebdc` (каскадные тени), `2d0cace6` (волосы), `456f02b5` (композит) и 3 тяжёлых World G-Buffer пиксельных шейдера (`3711fdad`, `43e24028`, `47ec4323`). 100% lossless, проверено в нативном 4K на RTX 5070.
+- **Анти-троттлинг Windows (EcoQoS OFF + Hybrid P/E и Dual-CCD X3D) + поддержка Native PGO**
+  - Отключение Windows EcoQoS и умная раскладка фоновых потоков (чтение, компиляция PSO, звук) на E-ядра или второй CCD (не мешая одночиплетным X3D), плюс встроенный 30-секундный сброс счётчиков LLVM PGO (`pgo_flush`) в Native `hustler_game.dll` и релизная сборка `Fat-LTO + CGU=1 + x86-64-v3`.
+- **Xbox-ачивки GTA VI (54 достижения / 1000G)**
+  - Офлайн-перехват всех 54 достижений в Обычном и Native рендерах (`achievements.json`), нативный D3D12-тост с фирменным звуком (золотое свечение для редких 50G+) и страница «Достижения» в лаунчере (иконка кубка в верхней панели).
 
 ### Что нового в MOONSHINE v0.11.1 (Хотфикс)
 

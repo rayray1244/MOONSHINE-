@@ -5,9 +5,14 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::{Duration, Instant};
 
+use larp_overlay::achievements::{
+    AchievementHub, ToastAnim, ToastItem, ToastSettings, apply_alpha, play_chime,
+    toast_picture_scaled,
+};
 use larp_overlay::settings::{Row, Target};
-use larp_overlay::{Notice, PathTracingView, PerfView, Point, SettingsView, Theme};
+use larp_overlay::{Notice, PathTracingView, PerfView, Picture, Point, SettingsView, Theme};
 use super::copy::{self, Output, Pool, Prepared};
 use super::fit::{self, Room};
 use crate::host::Host;
@@ -18,17 +23,31 @@ pub(super) enum Place {
     Corner,
     Top,
     Alert,
+    Toast,
 }
 
 // Notices avoid the panels recorded before them. F10 has the advisor's
 // information already and must stay above the non-interactive F9 panel.
-pub(super) const PLACES: [Place; 4] = [Place::Corner, Place::Top, Place::Alert, Place::Middle];
+// Achievement toasts float above all other overlay panels.
+pub(super) const PLACES: [Place; 5] = [
+    Place::Corner,
+    Place::Top,
+    Place::Alert,
+    Place::Middle,
+    Place::Toast,
+];
+
+struct ToastFrame {
+    picture: Arc<Picture>,
+    fit: fit::Fit,
+}
 
 enum Scene {
     Settings(SettingsView),
     PathTracing(PathTracingView),
     Perf(PerfView),
     Notice(Notice),
+    Toast(ToastFrame),
 }
 
 struct Slot {
@@ -51,8 +70,13 @@ struct Drawn {
     panel: Option<Arc<Prepared>>,
 }
 
-static SLOTS: [Mutex<Option<Slot>>; 4] = [const { Mutex::new(None) }; 4];
+static SLOTS: [Mutex<Option<Slot>>; 5] = [const { Mutex::new(None) }; 5];
 static SHOWN: AtomicU32 = AtomicU32::new(0);
+/// Set while an achievement toast is queued, animating, or in the inter-toast gap
+/// so `overlay::shown()` enters `copy::record()` even when no other panel is open.
+const TOAST_WAKE_BIT: u32 = 1 << 5;
+const TOAST_ACTIVE_MASK: u32 = TOAST_WAKE_BIT | (1 << Place::Toast as u32);
+const TOAST_GAP: Duration = Duration::from_millis(300);
 
 impl Place {
     fn slot(self) -> MutexGuard<'static, Option<Slot>> {
@@ -138,7 +162,7 @@ impl Slot {
             if current(&drawn.job) && Arc::ptr_eq(&self.scene, &drawn.job.scene) {
                 return None;
             }
-            if !compatible(&drawn.job) || matches!(&*self.scene, Scene::Notice(_)) {
+            if !compatible(&drawn.job) || matches!(&*self.scene, Scene::Notice(_) | Scene::Toast(_)) {
                 self.drawn = None;
                 self.presented = None;
             }
@@ -174,12 +198,18 @@ impl Job {
 
     /// A failure to fit or a caught panic is cached. Transient failures retry next present.
     fn draw(&self, host: &Host) -> Result<Option<Arc<Prepared>>, ()> {
+        if let Scene::Toast(frame) = &*self.scene {
+            return copy::prepare(host, &self.pool, self.output, &frame.picture, frame.fit)
+                .map(Some)
+                .ok_or(());
+        }
         let size = self.output.size;
         let fit = match &*self.scene {
             // Both are of the same size, in the middle.
             Scene::Settings(_) | Scene::PathTracing(_) => fit::settings(size, self.output.percent),
             Scene::Perf(view) => fit::corner(size, view.size(), self.output.percent, self.output.position),
             Scene::Notice(view) => fit::notice(size, self.room, view),
+            Scene::Toast(_) => unreachable!(),
         };
         let Some(fit) = fit else { return Ok(None) };
         static THEME: OnceLock<Theme> = OnceLock::new();
@@ -190,6 +220,7 @@ impl Job {
             Scene::PathTracing(view) => view.draw(fit.scale, self.output.opacity),
             Scene::Perf(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
             Scene::Notice(view) => view.draw_with_opacity(theme, fit.scale, fit.most, self.output.opacity),
+            Scene::Toast(_) => unreachable!(),
         };
         copy::prepare(host, &self.pool, self.output, &picture, fit).map(Some).ok_or(())
     }
@@ -335,6 +366,220 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire) != 0
 }
 
+/// Signal the compositor that an achievement toast has been queued on
+/// [`AchievementHub::global()`] so the next present runs [`tick_toast`].
+pub fn wake_toast() {
+    SHOWN.fetch_or(TOAST_WAKE_BIT, Ordering::Release);
+}
+
+struct ActiveToast {
+    item: ToastItem,
+    settings: ToastSettings,
+    started_at: Instant,
+    viewport: (u32, u32),
+    base: Arc<Picture>,
+    /// Last published `(fit.x, fit.y, shift_x, shift_y, alpha_u8)` so the
+    /// 4.2s hold plateau triggers zero copies and zero GPU re-uploads.
+    last_frame: Option<(u32, u32, i32, i32, u8)>,
+}
+
+struct ToastDriver {
+    active: Option<ActiveToast>,
+    next_pop_at: Option<Instant>,
+}
+
+enum ToastStep {
+    Unchanged,
+    Show(ToastFrame),
+    Hide { keep_awake: bool },
+}
+
+impl ToastDriver {
+    const fn new() -> Self {
+        Self { active: None, next_pop_at: None }
+    }
+
+    fn tick(
+        &mut self,
+        hub: &AchievementHub,
+        viewport: (u32, u32),
+        now: Instant,
+        play_audio: bool,
+    ) -> ToastStep {
+        if self.active.is_none() {
+            if let Some(at) = self.next_pop_at
+                && now < at
+            {
+                return ToastStep::Unchanged;
+            }
+            let Some(item) = hub.pop_next_toast() else {
+                self.next_pop_at = None;
+                return ToastStep::Hide { keep_awake: false };
+            };
+            let settings = hub.reload_settings();
+            if play_audio && settings.sound {
+                play_chime(item.rare, settings.volume);
+            }
+            let Some(display_scale) = fit::toast_display_scale(viewport, settings.scale) else {
+                let keep_awake = hub.pending_toast_count() > 0;
+                self.next_pop_at = keep_awake.then_some(now + TOAST_GAP);
+                return ToastStep::Hide { keep_awake };
+            };
+            let base = Arc::new(toast_picture_scaled(&item, &settings, display_scale));
+            self.active = Some(ActiveToast {
+                item,
+                settings,
+                started_at: now,
+                viewport,
+                base,
+                last_frame: None,
+            });
+            self.next_pop_at = None;
+        }
+
+        let active = self.active.as_mut().expect("active toast populated above");
+        let elapsed = now.saturating_duration_since(active.started_at).as_secs_f32();
+        let (alpha, slide, done) = ToastAnim::sample(elapsed);
+        if done {
+            self.active = None;
+            let keep_awake = hub.pending_toast_count() > 0;
+            self.next_pop_at = keep_awake.then_some(now + TOAST_GAP);
+            return ToastStep::Hide { keep_awake };
+        }
+
+        if active.viewport != viewport {
+            if let Some(display_scale) = fit::toast_display_scale(viewport, active.settings.scale) {
+                active.base = Arc::new(toast_picture_scaled(
+                    &active.item,
+                    &active.settings,
+                    display_scale,
+                ));
+                active.viewport = viewport;
+                active.last_frame = None;
+            } else {
+                return if active.last_frame.take().is_some() {
+                    ToastStep::Hide { keep_awake: true }
+                } else {
+                    ToastStep::Unchanged
+                };
+            }
+        }
+
+        let alpha_u8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let placement = (alpha_u8 > 0).then(|| {
+            fit::toast(
+                viewport,
+                (active.base.width, active.base.height),
+                active.settings.corner,
+                slide,
+            )
+        }).flatten();
+
+        let Some(placement) = placement else {
+            return if active.last_frame.take().is_some() {
+                ToastStep::Hide { keep_awake: true }
+            } else {
+                ToastStep::Unchanged
+            };
+        };
+
+        let key = (
+            placement.fit.x,
+            placement.fit.y,
+            placement.shift_x,
+            placement.shift_y,
+            alpha_u8,
+        );
+        if active.last_frame == Some(key) {
+            return ToastStep::Unchanged;
+        }
+        active.last_frame = Some(key);
+
+        let picture = if placement.shift_x == 0 && placement.shift_y == 0 && alpha_u8 == 255 {
+            active.base.clone()
+        } else {
+            Arc::new(compose_toast_picture(
+                &active.base,
+                placement.shift_x,
+                placement.shift_y,
+                alpha,
+            ))
+        };
+        ToastStep::Show(ToastFrame { picture, fit: placement.fit })
+    }
+}
+
+static TOAST: Mutex<ToastDriver> = Mutex::new(ToastDriver::new());
+
+/// Advance the active Xbox achievement toast animation (called per frame in
+/// `copy::record()` before reading slots). Zero allocations and a single atomic
+/// check when no toast is queued or animating.
+pub(super) fn tick_toast(viewport: (u32, u32)) {
+    if SHOWN.load(Ordering::Acquire) & TOAST_ACTIVE_MASK == 0 {
+        return;
+    }
+    let Ok(mut driver) = TOAST.try_lock() else {
+        return;
+    };
+    match driver.tick(AchievementHub::global(), viewport, Instant::now(), true) {
+        ToastStep::Unchanged => {}
+        ToastStep::Show(frame) => Place::Toast.show(Scene::Toast(frame)),
+        ToastStep::Hide { keep_awake } => {
+            Place::Toast.hide();
+            if !keep_awake {
+                SHOWN.fetch_and(!TOAST_WAKE_BIT, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Produce a viewport-aligned premultiplied toast [`Picture`] shifted by
+/// `(shift_x, shift_y)` pixels and scaled by `alpha` without re-rasterizing text.
+fn compose_toast_picture(base: &Picture, shift_x: i32, shift_y: i32, alpha: f32) -> Picture {
+    if shift_x == 0 && shift_y == 0 {
+        let mut pic = base.clone();
+        apply_alpha(&mut pic, alpha);
+        return pic;
+    }
+    let w = base.width as usize;
+    let h = base.height as usize;
+    let mut pixels = vec![[0u8; 3]; w * h];
+    let mut alpha_plane = vec![0u8; w * h];
+    let wi = base.width as i32;
+    let hi = base.height as i32;
+
+    let dy_start = shift_y.max(0).min(hi);
+    let dy_end = (hi + shift_y).max(0).min(hi);
+    let dx_start = shift_x.max(0).min(wi);
+    let dx_end = (wi + shift_x).max(0).min(wi);
+
+    if dx_start < dx_end && dy_start < dy_end {
+        let copy_w = (dx_end - dx_start) as usize;
+        let dst_x = dx_start as usize;
+        let src_x = (dx_start - shift_x) as usize;
+        for dy in dy_start..dy_end {
+            let sy = (dy - shift_y) as usize;
+            let dy_u = dy as usize;
+            let src_off = sy * w + src_x;
+            let dst_off = dy_u * w + dst_x;
+            pixels[dst_off..dst_off + copy_w]
+                .copy_from_slice(&base.pixels[src_off..src_off + copy_w]);
+            alpha_plane[dst_off..dst_off + copy_w]
+                .copy_from_slice(&base.alpha[src_off..src_off + copy_w]);
+        }
+    }
+
+    let mut pic = Picture {
+        width: base.width,
+        height: base.height,
+        pixels,
+        alpha: alpha_plane,
+        corner: base.corner,
+    };
+    apply_alpha(&mut pic, alpha);
+    pic
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +682,83 @@ mod tests {
             assert!(slot.request(Output { percent: 115, ..output }, room).is_none());
             assert!(slot.finish(job, Ok(None)));
             assert!(slot.request(output, room).is_none());
+        }
+    }
+
+    #[test]
+    fn toast_driver_animates_holds_without_reupload_and_spaces_queued_toasts() {
+        let hub = AchievementHub::new();
+        hub.trigger_test_toast(true);
+        hub.trigger_test_toast(false);
+        let mut driver = ToastDriver::new();
+        let vp = (1920, 1080);
+        let t0 = Instant::now();
+
+        // t = 0.00s: pops toast #1, alpha = 0 (invisible on frame 0).
+        assert!(matches!(driver.tick(&hub, vp, t0, false), ToastStep::Unchanged));
+        assert!(driver.active.is_some());
+
+        // t = 0.175s (mid slide-in): produces a faded/shifted Show frame.
+        let mid_in = driver.tick(&hub, vp, t0 + Duration::from_millis(175), false);
+        assert!(matches!(mid_in, ToastStep::Show(_)));
+
+        // t = 0.40s (hold plateau start): full-opacity base Picture, shared Arc.
+        let hold_first = match driver.tick(&hub, vp, t0 + Duration::from_millis(400), false) {
+            ToastStep::Show(frame) => frame,
+            _ => panic!("expected first hold frame"),
+        };
+        assert!(Arc::ptr_eq(&hold_first.picture, &driver.active.as_ref().unwrap().base));
+
+        // t = 1.00s, 2.50s, 4.50s (throughout 4.2s hold): zero re-uploads!
+        for ms in [1000, 2500, 4500] {
+            assert!(
+                matches!(driver.tick(&hub, vp, t0 + Duration::from_millis(ms), false), ToastStep::Unchanged),
+                "hold plateau should not re-upload at {ms}ms"
+            );
+        }
+
+        // t = 4.725s (mid fade-out): produces faded Show frame.
+        assert!(matches!(driver.tick(&hub, vp, t0 + Duration::from_millis(4725), false), ToastStep::Show(_)));
+
+        // t = 4.95s (done): hides toast #1, keeps awake for 0.3s gap before toast #2.
+        assert!(matches!(
+            driver.tick(&hub, vp, t0 + Duration::from_millis(4950), false),
+            ToastStep::Hide { keep_awake: true }
+        ));
+        assert!(driver.active.is_none());
+
+        // During the 300ms gap: stays quiet and does not pop toast #2 yet.
+        assert!(matches!(driver.tick(&hub, vp, t0 + Duration::from_millis(5100), false), ToastStep::Unchanged));
+        assert_eq!(hub.pending_toast_count(), 1);
+
+        // After the 300ms gap: pops toast #2.
+        let t2 = t0 + Duration::from_millis(5300);
+        assert!(matches!(driver.tick(&hub, vp, t2, false), ToastStep::Unchanged));
+        assert_eq!(hub.pending_toast_count(), 0);
+        assert!(driver.active.is_some());
+
+        // After toast #2 finishes: hides and clears keep_awake -> idle.
+        assert!(matches!(
+            driver.tick(&hub, vp, t2 + Duration::from_millis(5000), false),
+            ToastStep::Hide { keep_awake: false }
+        ));
+        assert!(driver.active.is_none());
+    }
+
+    #[test]
+    fn compose_toast_picture_preserves_premultiplied_invariant_when_shifted() {
+        let base = toast_picture_scaled(
+            &ToastItem::test_toast(true),
+            &ToastSettings::default(),
+            1.5,
+        );
+        for (sx, sy, a) in [(0, 0, 0.5), (0, 24, 0.75), (0, -24, 0.6), (12, 18, 0.4)] {
+            let pic = compose_toast_picture(&base, sx, sy, a);
+            assert_eq!((pic.width, pic.height), (base.width, base.height));
+            assert!(
+                pic.pixels.iter().zip(&pic.alpha).all(|(rgb, a)| rgb.iter().all(|c| c <= a)),
+                "premultiplied alpha invariant violated for shift=({sx},{sy}) alpha={a}"
+            );
         }
     }
 }

@@ -171,6 +171,46 @@ fn warm_bucket(id: AdapterIdentity, console: &str, wave32: bool, aniso16: bool, 
 const WARM_PREFIX: &str = "warmed-pipelines-v1-";
 const SAMPLE_SIZE: usize = 8;
 const COLD_MEDIAN: Duration = Duration::from_millis(15);
+const MAX_WARM_FINGERPRINTS: usize = 250_000;
+
+fn fingerprint_key(stage: HwStage, dxil: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(match stage {
+        HwStage::Ls => b"ls",
+        HwStage::Hs => b"hs",
+        HwStage::Es => b"es",
+        HwStage::Gs => b"gs",
+        HwStage::Vs => b"vs",
+        HwStage::Ps => b"ps",
+        HwStage::Ms => b"ms",
+        HwStage::Cs => b"cs",
+    });
+    *hash.update(dxil).finalize().as_bytes()
+}
+
+fn merge_fingerprints(
+    mut observed: super::Fingerprints,
+    prior: super::Fingerprints,
+    rejected: &super::Fingerprints,
+    cold: bool,
+    cap: usize,
+) -> super::Fingerprints {
+    if !cold {
+        for key in prior {
+            if observed.len() >= cap {
+                break;
+            }
+            if !rejected.contains(&key) {
+                observed.insert(key);
+            }
+        }
+    }
+    if observed.len() > cap {
+        observed.into_iter().take(cap).collect()
+    } else {
+        observed
+    }
+}
 
 fn driver_cache_warm(mut times: [Duration; SAMPLE_SIZE]) -> bool {
     times.sort_unstable();
@@ -204,6 +244,7 @@ struct WarmedPipelines {
     prior: super::Fingerprints,
     driver: Mutex<DriverCache>,
     observed: Mutex<super::Fingerprints>,
+    rejected: Mutex<super::Fingerprints>,
 }
 
 impl WarmedPipelines {
@@ -220,6 +261,7 @@ impl WarmedPipelines {
             prior,
             driver: Mutex::new(DriverCache::Sampling { started: Vec::new(), finished: Vec::new() }),
             observed: Mutex::default(),
+            rejected: Mutex::default(),
         }
     }
 
@@ -232,7 +274,13 @@ impl WarmedPipelines {
         dxil: &[u8],
         validate: impl FnOnce() -> (PipelineCheck, Duration),
     ) -> PipelineCheck {
-        journal.validate(hash, stage, dxil, || Self::check(cache, stage, dxil, validate))
+        let result = journal.validate(hash, stage, dxil, || Self::check(cache, stage, dxil, validate));
+        if matches!(result, PipelineCheck::DeferredAfterCrash(_))
+            && let Some(cache) = cache
+        {
+            lock(&cache.rejected).insert(fingerprint_key(stage, dxil));
+        }
+        result
     }
 
     fn check(
@@ -242,18 +290,7 @@ impl WarmedPipelines {
         validate: impl FnOnce() -> (PipelineCheck, Duration),
     ) -> PipelineCheck {
         let Some(cache) = cache else { return validate().0 };
-        let mut hash = blake3::Hasher::new();
-        hash.update(match stage {
-            HwStage::Ls => b"ls",
-            HwStage::Hs => b"hs",
-            HwStage::Es => b"es",
-            HwStage::Gs => b"gs",
-            HwStage::Vs => b"vs",
-            HwStage::Ps => b"ps",
-            HwStage::Ms => b"ms",
-            HwStage::Cs => b"cs",
-        });
-        let key = *hash.update(dxil).finalize().as_bytes();
+        let key = fingerprint_key(stage, dxil);
         // Reserve the first distinct hits before entering the driver. Other
         // workers keep checking until ALL probes finish, without holding a
         // lock across driver calls or biasing the sample toward fast returns.
@@ -276,12 +313,18 @@ impl WarmedPipelines {
         }
         if result == PipelineCheck::Attempted(true) {
             lock(&cache.observed).insert(key);
+        } else if result == PipelineCheck::Attempted(false) {
+            lock(&cache.rejected).insert(key);
         }
         result
     }
 
     fn save(self) {
-        if let Err(error) = super::save_fingerprints(&self.path, self.bucket, &lock(&self.observed)) {
+        let cold = matches!(*lock(&self.driver), DriverCache::Cold);
+        let observed = self.observed.into_inner().unwrap_or_else(|e| e.into_inner());
+        let rejected = self.rejected.into_inner().unwrap_or_else(|e| e.into_inner());
+        let merged = merge_fingerprints(observed, self.prior, &rejected, cold, MAX_WARM_FINGERPRINTS);
+        if let Err(error) = super::save_fingerprints(&self.path, self.bucket, &merged) {
             tracing::warn!(%error, "could not save offline pipeline fingerprints");
             return;
         }
@@ -1247,12 +1290,14 @@ mod tests {
         journal.finish().unwrap();
         drop(journal);
         cache.save();
-        assert_eq!(WarmedPipelines::open(&dir, bucket, None, false).prior.len(), 8);
+        let reopened = WarmedPipelines::open(&dir, bucket, None, false);
+        assert!(!reopened.prior.contains(&fingerprint_key(HwStage::Cs, &[8])));
+        assert_eq!(reopened.prior.len(), 11);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn save_retains_only_observed_hits_and_successes_and_prunes_old_files() {
+    fn save_unions_prior_and_observed_evicts_failures_and_prunes_old_files() {
         use PipelineCheck::{Attempted, Reused};
         let (dir, bucket) = warm_fixture();
         let cache = seeded(&dir, bucket);
@@ -1276,16 +1321,72 @@ mod tests {
         assert!(!old.exists() && !tmp.exists());
         assert!(other.exists() && unrelated.exists() && newer.exists());
         let next = WarmedPipelines::open(&dir, bucket, None, false);
-        assert_eq!(next.prior.len(), 10);
+        // Prior entries 0..12 are preserved via union (9..11 unvisited in this smaller run) + new 13; failed 12 excluded.
+        assert_eq!(next.prior.len(), 13);
         for id in 0..8 {
             assert_eq!(attempt(&next, id, true, 1), Attempted(true));
         }
-        for id in [8, 13] {
+        for id in [8, 9, 10, 11, 13] {
             assert_eq!(attempt(&next, id, true, 1), Reused);
         }
-        for id in [9, 10, 11, 12] {
-            assert_eq!(attempt(&next, id, true, 1), Attempted(true));
+        assert_eq!(attempt(&next, 12, true, 1), Attempted(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn warmed_pipelines_union_preserves_prior_across_smaller_runs_and_resets_on_cold_driver() {
+        use PipelineCheck::{Attempted, Reused};
+        let (dir, bucket) = warm_fixture();
+        // Full run seeds 20 warmed pipelines (0..20).
+        let full = WarmedPipelines::open(&dir, bucket, None, false);
+        for id in 0..20 {
+            assert_eq!(attempt(&full, id, true, 1), Attempted(true));
         }
+        full.save();
+
+        // Smaller Balanced run only touches 0..10 (8 fast probes -> Warm, 2 reused) + new 20 + failed new 21.
+        let balanced = WarmedPipelines::open(&dir, bucket, None, false);
+        assert_eq!(balanced.prior.len(), 20);
+        for id in 0..8 {
+            assert_eq!(attempt(&balanced, id, true, 1), Attempted(true));
+        }
+        for id in 8..10 {
+            assert_eq!(attempt(&balanced, id, true, 1), Reused);
+        }
+        assert_eq!(attempt(&balanced, 20, true, 1), Attempted(true));
+        assert_eq!(attempt(&balanced, 21, false, 1), Attempted(false));
+        balanced.save();
+
+        // Next run still has all 20 prior entries from Full + new 20, while failed 21 was excluded.
+        let after_balanced = WarmedPipelines::open(&dir, bucket, None, false);
+        assert_eq!(after_balanced.prior.len(), 21);
+        assert!(!after_balanced.prior.contains(&fingerprint_key(HwStage::Cs, &[21])));
+        for id in 0..8 {
+            assert_eq!(attempt(&after_balanced, id, true, 1), Attempted(true));
+        }
+        for id in [10, 12, 15, 19, 20] {
+            assert_eq!(attempt(&after_balanced, id, true, 1), Reused);
+        }
+
+        // Cold-driver reset (slow probes > 15ms median) must NOT merge stale prior entries.
+        let cold_run = WarmedPipelines::open(&dir, bucket, None, false);
+        for id in 0..10 {
+            assert_eq!(attempt(&cold_run, id, true, 100), Attempted(true));
+        }
+        assert!(matches!(*lock(&cold_run.driver), DriverCache::Cold));
+        cold_run.save();
+        let after_cold = WarmedPipelines::open(&dir, bucket, None, false);
+        assert_eq!(after_cold.prior.len(), 10);
+
+        // Cap enforcement keeps observed entries first and bounds union size cleanly.
+        let observed: super::super::Fingerprints = (0u8..5).map(|i| [i; 32]).collect();
+        let prior: super::super::Fingerprints = (10u8..25).map(|i| [i; 32]).collect();
+        let rejected: super::super::Fingerprints = [[12u8; 32]].into_iter().collect();
+        let capped = merge_fingerprints(observed.clone(), prior, &rejected, false, 8);
+        assert_eq!(capped.len(), 8);
+        assert!(observed.is_subset(&capped));
+        assert!(!capped.contains(&[12u8; 32]));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 

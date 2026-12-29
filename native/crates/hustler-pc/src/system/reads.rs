@@ -361,6 +361,7 @@ impl Reads {
     }
 
     fn work(&self, helps: bool) {
+        crate::system::threads::bind_dstorage_thread();
         stand(THREAD_PRIORITY_ABOVE_NORMAL);
         let mut room = Room::default();
         loop {
@@ -676,7 +677,10 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
     if reads().store.is_some() {
         std::thread::Builder::new()
             .name("pc-kept".into())
-            .spawn(|| reads().store.as_ref().map(Store::work))
+            .spawn(|| {
+                crate::system::threads::bind_background_thread(true);
+                reads().store.as_ref().map(Store::work)
+            })
             .map_err(|e| format!("the thread that keeps textures: {e}"))?;
     }
     Ok(())

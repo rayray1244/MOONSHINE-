@@ -323,16 +323,13 @@ static QUEUE_TABLE: Table<40> = Table({
 });
 
 extern "system" fn runs(this: &Queue, count: u32, lists: *const usize) {
-    for i in 0..count as usize {
-        // SAFETY: the engine's array of its lists, which are closed.
-        if let Some(list) = unsafe { List::at(lists.add(i).read()) } {
-            let orders = list.take();
-            if !orders.is_empty() {
-                this.submission.go(this.which, orders);
-            }
-        }
-    }
-    this.submission.sent(this.which);
+    this.submission.go_batch(
+        this.which,
+        (0..count as usize).filter_map(|i| {
+            // SAFETY: the engine's array of its lists, which are closed.
+            unsafe { List::at(lists.add(i).read()) }.map(List::take)
+        }),
+    );
 }
 
 extern "system" fn signals(this: &Queue, fence: &Fence, value: u64) -> i32 {

@@ -7,7 +7,7 @@
 //! are to see each other's writes at any time is shown to the card where it is, and nothing is ever copied. But only what was opened for that when it
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use super::files;
 use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
-use crate::system::pieces;
+use crate::system::{pieces, streamed};
 use crate::title::get;
 
 /// A buffer object of the engine's as it is now.
@@ -62,11 +62,13 @@ impl Seen {
     }
 }
 
-/// Which bytes are held for which object.
+/// Which bytes are held or shown in place for which object.
 #[derive(Default)]
 struct Books {
     by_object: HashMap<usize, (u64, u64)>,
     by_address: BTreeMap<(u64, usize), u64>,
+    /// Those shown where they lie, by object: address and bytes.
+    in_place: HashMap<usize, (u64, u64)>,
 }
 
 impl Books {
@@ -79,14 +81,17 @@ impl Books {
         self.by_address.remove(&(address, object));
         Some((address, len))
     }
+    fn tracked(&self) -> usize {
+        self.by_object.len() + self.in_place.len()
+    }
 }
 
 /// See the module.
 pub(crate) struct Buffers {
     space: Arc<Space>,
     books: Mutex<Books>,
-    /// Those shown where they lie, by object: address and bytes.
-    in_place: Mutex<HashMap<usize, (u64, u64)>>,
+    /// Total entries across `books.by_object` and `books.in_place`, allowing lock-free skips when empty.
+    tracked: AtomicUsize,
     /// Is told of the view record a buffer of constants was made with (the device wrote it, not the function that says so for the others).
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
@@ -117,20 +122,30 @@ struct Counts {
 
 /// Whether the processor may read all of the bytes, of which there are some.
 ///
-/// The game's memory comes and goes in whole pages of ours, so a byte of each is enough. (Windows has a function that says it, but it goes over all
-/// the memory round the address that is of the same kind, a page at a time: up to a millisecond, and a hundred models can arrive in one frame.)
+/// Fast-paths zero-syscall checks against permanently committed heap pieces ([`pieces::end_at`]) and
+/// the streamed pool's lock-free committed-page bitmap ([`streamed::is_committed_range`]), falling
+/// back to per-granule `ReadProcessMemory` probes only for addresses outside both.
 fn readable(address: u64, len: u64) -> bool {
-    let next = (address + 1).next_multiple_of(GRANULE);
-    std::iter::once(address).chain((next..address + len).step_by(GRANULE as usize)).all(|at| files::copied(at, &mut [0]))
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    if len > 0 {
+        if usize::try_from(address).ok().and_then(pieces::end_at).is_some_and(|piece_end| piece_end as u64 >= end) {
+            return true;
+        }
+        if streamed::is_committed_range(address, len) {
+            return true;
+        }
+    }
+    let Some(next) = address.checked_add(1).and_then(|a| a.checked_next_multiple_of(GRANULE)) else {
+        return false;
+    };
+    std::iter::once(address).chain((next..end).step_by(GRANULE as usize)).all(|at| files::copied(at, &mut [0]))
 }
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), whys: Mutex::default() }
-    }
-
-    fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
-        self.in_place.lock().unwrap_or_else(|e| e.into_inner())
+        Buffers { space, books: Mutex::default(), tracked: AtomicUsize::new(0), constants, moved, counts: Counts::default(), whys: Mutex::default() }
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
@@ -168,6 +183,18 @@ impl Buffers {
     unsafe fn put(&self, address: u64, from: usize, len: u64) {
         // SAFETY: the caller's.
         match unsafe { self.space.write(address, from as *const u8, len) } {
+            Ok(()) => _ = self.counts.bytes.fetch_add(len, Relaxed),
+            Err(why) => self.why(&why),
+        }
+    }
+
+    /// Copies the processor's bytes at `from` to an already-backed title `address` (right after [`Space::hold`]).
+    ///
+    /// # Safety
+    /// `from` is readable for `len` bytes.
+    unsafe fn put_backed(&self, address: u64, from: usize, len: u64) {
+        // SAFETY: the caller's.
+        match unsafe { self.space.write_backed(address, from as *const u8, len) } {
             Ok(()) => _ = self.counts.bytes.fetch_add(len, Relaxed),
             Err(why) => self.why(&why),
         }
@@ -216,7 +243,9 @@ impl Buffers {
             match self.space.show(s.address, s.len, Wants::Buffer) {
                 Ok(true) => {
                     self.counts.shown.fetch_add(1, Relaxed);
-                    self.in_place().insert(object, (s.address, s.len));
+                    let mut b = self.books();
+                    b.in_place.insert(object, (s.address, s.len));
+                    self.tracked.store(b.tracked(), Release);
                     true
                 }
                 Ok(false) => {
@@ -234,10 +263,14 @@ impl Buffers {
         if !shown {
             match self.space.hold(s.address, s.len) {
                 Ok(moved) => {
-                    self.books().insert(object, s.address, s.len);
+                    {
+                        let mut b = self.books();
+                        b.insert(object, s.address, s.len);
+                        self.tracked.store(b.tracked(), Release);
+                    }
                     if readable(s.address, s.len) {
                         // SAFETY: just looked.
-                        unsafe { self.put(s.address, s.address as usize, s.len) };
+                        unsafe { self.put_backed(s.address, s.address as usize, s.len) };
                     } else {
                         self.why("memory the processor cannot read");
                     }
@@ -294,6 +327,9 @@ impl Buffers {
         let inside = s.flags & INSIDE != 0;
         let part = !inside && begin < end && end <= s.len;
         let (at, len) = if part { (begin, end - begin) } else { (0, s.len) };
+        if !inside && from as u64 == s.address && usize::try_from(len).is_ok_and(|n| self.space.is_shown_range(s.address + at, n)) {
+            return;
+        }
         self.counts.unlocks.fetch_add(1, Relaxed);
         self.counts.parts.fetch_add(u64::from(part), Relaxed);
         // (Inside another object's bytes the pointer says where.)
@@ -324,11 +360,21 @@ impl Buffers {
     }
 
     fn let_go(&self, object: usize) -> bool {
-        let both = self.in_place().remove(&object);
+        if self.tracked.load(Acquire) == 0 {
+            return false;
+        }
+        let (both, held) = {
+            let mut b = self.books();
+            let both = if b.in_place.is_empty() { None } else { b.in_place.remove(&object) };
+            let held = b.remove(object);
+            if both.is_some() || held.is_some() {
+                self.tracked.store(b.tracked(), Release);
+            }
+            (both, held)
+        };
         if let Some((address, len)) = both {
             self.space.no_longer(address, len);
         }
-        let held = self.books().remove(object);
         if let Some((address, len)) = held {
             self.space.let_go(address, len);
         }
@@ -337,12 +383,23 @@ impl Buffers {
 
     /// Streamed memory goes back: the buffers that lie in it are gone, whatever becomes of their objects.
     pub(crate) fn streamed_out(&self, address: u64, len: u64) {
-        let gone: Vec<(u64, u64)> = {
+        if self.tracked.load(Acquire) == 0 {
+            return;
+        }
+        let (gone, both): (Vec<(u64, u64)>, Vec<(u64, u64)>) = {
             let mut b = self.books();
             let objects: Vec<usize> = b.by_address.range((address, 0)..(address + len.max(1), 0)).map(|((_, object), _)| *object).collect();
-            objects.into_iter().filter_map(|o| b.remove(o)).collect()
+            let gone: Vec<_> = objects.into_iter().filter_map(|o| b.remove(o)).collect();
+            let both: Vec<_> = if b.in_place.is_empty() {
+                Vec::new()
+            } else {
+                b.in_place.extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes).collect()
+            };
+            if !gone.is_empty() || !both.is_empty() {
+                self.tracked.store(b.tracked(), Release);
+            }
+            (gone, both)
         };
-        let both: Vec<_> = self.in_place().extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes).collect();
         both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
         self.counts.streamed_out.fetch_add(gone.len() as u64, Relaxed);
         for (address, len) in gone {
@@ -356,9 +413,12 @@ impl Buffers {
     /// # Safety
     /// The engine makes and releases no buffer meanwhile (else a line is wrong).
     pub(crate) unsafe fn all(&self) -> String {
-        let meant = self.in_place().clone();
-        let mut all: Vec<(u64, u64, usize, bool)> = self.books().by_object.iter().map(|(&o, &(a, len))| (a, len, o, false)).collect();
-        all.extend(meant.into_iter().map(|(o, (a, len))| (a, len, o, true)));
+        let mut all: Vec<(u64, u64, usize, bool)> = {
+            let b = self.books();
+            let mut all: Vec<_> = b.by_object.iter().map(|(&o, &(a, len))| (a, len, o, false)).collect();
+            all.extend(b.in_place.iter().map(|(&o, &(a, len))| (a, len, o, true)));
+            all
+        };
         all.sort_unstable();
         let mut text = String::new();
         for (address, len, object, meant) in all {
@@ -523,6 +583,11 @@ mod tests {
         unsafe { buffers.created(at(&b)) };
         put(new, 77u32);
         assert_eq!((on_card(new), space.pointer(new as u64).unwrap() as usize), (77, new));
+        // Unlocking an in-place coherent buffer returns early without copying or inflating `bytes`.
+        let before_bytes = buffers.counts.bytes.load(Relaxed);
+        let before_unlocks = buffers.counts.unlocks.load(Relaxed);
+        unsafe { buffers.unlocked(lock(new, at(&b), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!((buffers.counts.bytes.load(Relaxed), buffers.counts.unlocks.load(Relaxed)), (before_bytes, before_unlocks));
         // Streamed memory was not: a copy when it is made and whenever the engine has filled it, and Windows gets the page back.
         let dents = object(m + 0x8_0000, 16, 4, 1, 2);
         put(m + 0x8_0000, 70u32);

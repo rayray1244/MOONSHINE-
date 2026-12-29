@@ -16,7 +16,7 @@
 //! A list and its memory are used again when the card is through with their batch. What was used last is used next, so that few are in use. To begin
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,7 @@ use super::objects;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use crate::d3d::err;
+use crate::system::pieces;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
 pub(crate) const QUEUES: usize = 5;
@@ -48,6 +49,19 @@ const UNSENT: Duration = Duration::from_millis(20);
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `[address, address + bytes)` lies entirely inside a permanently committed piece
+/// of the title's memory (`pieces`), with `address` aligned to `bytes` (power of two).
+/// Pieces stay committed `PAGE_READWRITE` for the lifetime of the process, so these words
+/// can be accessed directly without `ReadProcessMemory`.
+fn in_permanent_piece(address: u64, bytes: usize) -> bool {
+    let Ok(at) = usize::try_from(address) else { return false };
+    if at == 0 || at & (bytes - 1) != 0 {
+        return false;
+    }
+    let Some(end) = at.checked_add(bytes) else { return false };
+    pieces::end_at(at).is_some_and(|to| end <= to)
 }
 
 /// One thing the engine's list has its queue do.
@@ -152,6 +166,8 @@ struct Pair {
     scene: Option<Arc<super::framegen::Copies>>,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
+    /// Cached `ID3D12CommandList` interface for `ExecuteCommandLists` (avoids per-submission `QueryInterface`).
+    as_list: ID3D12CommandList,
     kind: usize,
     /// It is begun, and the card is not through with it; and whether it was sent to a queue.
     begun: bool,
@@ -299,20 +315,42 @@ impl Submission {
     }
 
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
+    #[cfg(test)]
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
         let card = &self.cards[which];
         let mut g = lock(&card.going);
+        self.apply_orders(which, card, &mut g, orders);
+    }
+
+    /// Processes every non-empty order list in `batches` and flushes the queue under a single
+    /// `card.going` lock, preserving exact `Order::Wait`/`Order::Write`/`sent()` ordering.
+    pub(crate) fn go_batch(&self, which: usize, batches: impl IntoIterator<Item = Vec<Order>>) {
+        let card = &self.cards[which];
+        let mut g = lock(&card.going);
+        for orders in batches {
+            if !orders.is_empty() {
+                self.apply_orders(which, card, &mut g, orders);
+            }
+        }
+        self.flush(which, &mut g);
+    }
+
+    fn apply_orders(&self, which: usize, card: &Card, g: &mut Going, orders: Vec<Order>) {
         for order in orders {
             match order {
                 Order::Run(mut open) => {
-                    let kind = {
+                    let list = {
                         let pair = &mut lock(&self.pairs)[open.number];
-                        pair.sent = true;
-                        pair.upscaler = open.upscaler.take();
-                        pair.kind
+                        if pair.kind == card.kind {
+                            pair.sent = true;
+                            pair.upscaler = open.upscaler.take();
+                            Some(pair.as_list.clone())
+                        } else {
+                            None
+                        }
                     };
-                    match open.list.cast::<ID3D12CommandList>() {
-                        Ok(list) if kind == card.kind => {
+                    match list {
+                        Some(list) => {
                             if let Some(inputs) = open.scene {
                                 lock(&self.pairs)[open.number].scene = Some(super::framegen::went(*inputs));
                             }
@@ -322,16 +360,16 @@ impl Submission {
                             g.ran.push(Ran { pair: open.number, marks: open.marks, _sharpen: open.sharpen });
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
-                        _ => self.lost(open, &self.counts.wrong),
+                        None => self.lost(open, &self.counts.wrong),
                     }
                 }
                 Order::Wait { address, value } => {
-                    self.flush(which, &mut g);
+                    self.flush(which, g);
                     labels::went("waits", which, address, value);
                     self.signals.wait(&card.queue, address, value);
                 }
                 Order::Write { address, value } => {
-                    self.flush(which, &mut g);
+                    self.flush(which, g);
                     labels::went("writes", which, address, value);
                     self.signals.write(&card.queue, address, value);
                 }
@@ -341,6 +379,7 @@ impl Submission {
     }
 
     /// That was all of a call of the engine's: it goes out.
+    #[cfg(test)]
     pub(crate) fn sent(&self, which: usize) {
         self.flush(which, &mut lock(&self.cards[which].going));
     }
@@ -398,20 +437,22 @@ impl Submission {
                     }
                     landing.pop_front().expect("just seen")
                 };
-                for Ran { pair, marks, .. } in &l.ran {
-                    if let Some(clock) = clock::there() {
-                        clock.landed(card.kind, *pair, marks);
-                    }
-                    self.give_back(*pair);
-                }
                 for &(address, value) in &l.notes {
-                    if word(address & !7).is_some() {
+                    if in_permanent_piece(address, 4) || word(address & !7).is_some() {
                         // SAFETY: memory of the title's, which its card's queue was told to write.
                         unsafe { AtomicU32::from_ptr(address as *mut u32) }.store(value, Release);
                     }
                 }
                 labels::went("through", card.kind, l.word.address(), l.value);
+                // Wake sleeping engine threads FIRST (strictly after `signals.look()` and `l.notes`)
+                // so they observe all updated words immediately without waiting behind pair recycling.
                 l.word.reached(l.value);
+                if let Some(clock) = clock::there() {
+                    for Ran { pair, marks, .. } in &l.ran {
+                        clock.landed(card.kind, *pair, marks);
+                    }
+                }
+                self.give_back_batch(&l.ran);
             }
         }
         done
@@ -449,7 +490,7 @@ impl Submission {
                         )
                         .is_ok()
                 },
-                || self.signals.any_late(),
+                || self.signals.any_poll(),
                 // SAFETY: this worker's event, as above.
                 |limit| unsafe { WaitForSingleObject(self.signals.wake.0, limit) },
             );
@@ -462,15 +503,72 @@ impl Submission {
     }
 
     fn give_back(&self, pair: usize) {
-        let (kind, upscaler) = {
+        let (kind, scene, upscaler) = {
             let pair = &mut lock(&self.pairs)[pair];
-            pair.scene = None;
             (pair.begun, pair.sent) = (false, false);
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
-            (pair.kind, pair.upscaler.take())
+            (pair.kind, pair.scene.take(), pair.upscaler.take())
         };
+        drop(scene);
         drop(upscaler);
         lock(&self.free[kind]).push(pair);
+        *lock(&self.more.0) = true;
+        self.more.1.notify_one();
+    }
+
+    /// Recycles all pairs of a completed batch in one lock acquisition per shared structure.
+    fn give_back_batch(&self, ran: &[Ran]) {
+        if ran.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut max_us = 0u64;
+        let mut scenes = Vec::new();
+        let mut upscalers = Vec::new();
+        let mut same_kind: Option<usize> = None;
+        let mut mixed = false;
+        {
+            let mut pairs = lock(&self.pairs);
+            for r in ran {
+                let p = &mut pairs[r.pair];
+                if let Some(scene) = p.scene.take() {
+                    scenes.push(scene);
+                }
+                if let Some(upscaler) = p.upscaler.take() {
+                    upscalers.push(upscaler);
+                }
+                (p.begun, p.sent) = (false, false);
+                max_us = max_us.max(now.saturating_duration_since(p.since).as_micros() as u64);
+                match same_kind {
+                    None => same_kind = Some(p.kind),
+                    Some(k) if k != p.kind => mixed = true,
+                    Some(_) => {}
+                }
+            }
+        }
+        if max_us != 0 {
+            self.counts.longest.fetch_max(max_us, Relaxed);
+        }
+        drop(scenes);
+        drop(upscalers);
+        if !mixed {
+            if let Some(kind) = same_kind {
+                lock(&self.free[kind]).extend(ran.iter().map(|r| r.pair));
+            }
+        } else {
+            let mut by_kind: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+            {
+                let pairs = lock(&self.pairs);
+                for r in ran {
+                    by_kind[pairs[r.pair].kind].push(r.pair);
+                }
+            }
+            for (kind, freed) in by_kind.into_iter().enumerate() {
+                if !freed.is_empty() {
+                    lock(&self.free[kind]).extend(freed);
+                }
+            }
+        }
         *lock(&self.more.0) = true;
         self.more.1.notify_one();
     }
@@ -589,13 +687,14 @@ impl Lists for Submission {
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
-        let (allocator, list) = unsafe {
+        let (allocator, list, as_list) = unsafe {
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind_of).map_err(err("memory for a list"))?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind_of, &allocator, None).map_err(err("a list"))?;
-            (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
+            let as_list: ID3D12CommandList = list.cast().map_err(err("a list"))?;
+            (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?, as_list)
         };
         let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { scene: None, upscaler: None, allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
+        pairs.push(Pair { scene: None, upscaler: None, allocator, list: list.clone(), as_list, kind, begun: true, sent: false, since: Instant::now() });
         Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None })
     }
 
@@ -653,6 +752,9 @@ struct Signal {
     fence: ID3D12Fence,
     /// Whether somebody signals the fence as the word is written: a queue, or [`Signals::told`].
     followed: bool,
+    /// Cached check that `[address, address + 8)` lies in permanently committed `pieces` memory
+    /// (8-byte aligned). Once `true`, it remains valid for the lifetime of the process.
+    in_pieces: bool,
     last: u64,
     /// The last value a queue was told to wait for.
     asked: u64,
@@ -670,6 +772,17 @@ struct Late {
     fence: ID3D12Fence,
     /// The card writes it: the memory follows the fence. Else a queue waits for one that nobody was seen to write: the fence follows the memory.
     by_card: bool,
+    /// For `by_card` entries, whether `self.wake` was armed on `fence` for `value`.
+    /// If arming failed, fall back to polling so completion is never missed.
+    armed: bool,
+    /// Cached check that `[address, address + 8)` lies in permanently committed `pieces` memory.
+    in_pieces: bool,
+}
+
+impl Late {
+    fn needs_poll(&self) -> bool {
+        !self.by_card || !self.armed
+    }
 }
 
 /// The words the engine's queues wait for each other with, by address.
@@ -679,7 +792,10 @@ struct Signals {
     late: Mutex<Vec<Late>>,
     /// Number of words with a writer. The table never removes a word, so this cannot wrap.
     first_writers: AtomicU64,
+    /// Whether `late` has any pending entry (GPU-signalled or CPU-polled).
     any: AtomicBool,
+    /// Whether `late` has any entry requiring 1 ms polling (`!by_card` or failed fence event arm).
+    has_poll: AtomicBool,
     wake: Event,
     waits: AtomicU64,
     writes: AtomicU64,
@@ -700,6 +816,7 @@ impl Signals {
             late: Mutex::default(),
             first_writers: AtomicU64::new(0),
             any: AtomicBool::new(false),
+            has_poll: AtomicBool::new(false),
             wake,
             waits: AtomicU64::new(0),
             writes: AtomicU64::new(0),
@@ -710,15 +827,17 @@ impl Signals {
         })
     }
 
-    /// Record the wait or write while looking up the fence. The flag says whether a writer follows the word.
-    fn fence(&self, address: u64, use_of: FenceUse) -> Option<(ID3D12Fence, bool)> {
+    /// Record the wait or write while looking up the fence, whether a writer follows the word,
+    /// and whether the word lies in permanently committed `pieces` memory.
+    fn fence_entry(&self, address: u64, use_of: FenceUse) -> Option<(ID3D12Fence, bool, bool)> {
         let mut all = lock(&self.all);
         let s = match all.entry(address) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
                 let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-                e.insert(Signal { fence, followed: false, last: 0, asked: 0 })
+                let in_pieces = in_permanent_piece(address, 8);
+                e.insert(Signal { fence, followed: false, in_pieces, last: 0, asked: 0 })
             }
         };
         match use_of {
@@ -733,30 +852,37 @@ impl Signals {
                     let mut late = lock(&self.late);
                     self.first_writers.fetch_add(1, Relaxed);
                     late.retain(|l| l.by_card || l.address != address);
+                    self.any.store(!late.is_empty(), Release);
+                    self.has_poll.store(late.iter().any(Late::needs_poll), Release);
                 }
             }
         }
-        Some((s.fence.clone(), s.followed))
+        Some((s.fence.clone(), s.followed, s.in_pieces))
+    }
+
+    /// Record the wait or write while looking up the fence. The flag says whether a writer follows the word.
+    fn fence(&self, address: u64, use_of: FenceUse) -> Option<(ID3D12Fence, bool)> {
+        self.fence_entry(address, use_of).map(|(fence, followed, _)| (fence, followed))
     }
 
     fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
         self.writes.fetch_add(1, Relaxed);
-        let Some((fence, _)) = self.fence(address, FenceUse::Write(value)) else { return };
+        let Some((fence, _, in_pieces)) = self.fence_entry(address, FenceUse::Write(value)) else { return };
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
-        self.is_late(address, value, fence, None);
+        self.push_late(address, value, fence, None, in_pieces);
     }
 
     fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
         self.waits.fetch_add(1, Relaxed);
         let before = self.first_writers.load(Relaxed);
-        let Some((fence, followed)) = self.fence(address, FenceUse::Wait(value)) else { return };
+        let Some((fence, followed, in_pieces)) = self.fence_entry(address, FenceUse::Wait(value)) else { return };
         // SAFETY: the queue waits on a live fence even when a writer already signals it.
         let _ = unsafe { queue.Wait(&fence, value) };
         // SAFETY: only a word without a known writer needs a completion check for polling.
         if !followed && unsafe { fence.GetCompletedValue() } < value {
             self.strange.fetch_add(1, Relaxed);
-            self.is_late(address, value, fence, Some(before));
+            self.push_late(address, value, fence, Some(before), in_pieces);
         }
     }
 
@@ -768,7 +894,13 @@ impl Signals {
     }
 
     /// Only memory polls carry a count of first writers from before the wait.
+    #[cfg(test)]
     fn is_late(&self, address: u64, value: u64, fence: ID3D12Fence, before: Option<u64>) {
+        self.push_late(address, value, fence, before, in_permanent_piece(address, 8));
+    }
+
+    fn push_late(&self, address: u64, value: u64, fence: ID3D12Fence, before: Option<u64>, in_pieces: bool) {
+        let by_card = before.is_none();
         let mut late = lock(&self.late);
         // First writers change the count under both locks. The late lock orders the comparison
         // with their cleanup. A writer that comes later will remove the poll itself.
@@ -781,9 +913,24 @@ impl Signals {
             }
             late = lock(&self.late);
         }
-        late.push(Late { address, value, fence, by_card: before.is_none() });
+        late.push(Late { address, value, fence, by_card, armed: by_card, in_pieces });
+        // Publish `any = true` BEFORE arming `SetEventOnCompletion` so if the fence has already
+        // reached `value` and wakes `pc-landed` immediately, `look()` is guaranteed to see `any == true`.
+        self.any.store(true, Release);
+        let wake_for_poll = if by_card {
+            // SAFETY: `fence` stays alive in `late` (and `all`) and `self.wake.0` lives as long as `self`.
+            let armed = unsafe { late.last().expect("just pushed").fence.SetEventOnCompletion(value, self.wake.0) }.is_ok();
+            if !armed {
+                late.last_mut().expect("just pushed").armed = false;
+                !self.has_poll.swap(true, AcqRel)
+            } else {
+                false
+            }
+        } else {
+            !self.has_poll.swap(true, AcqRel)
+        };
         drop(late);
-        if !self.any.swap(true, Release) {
+        if wake_for_poll {
             // SAFETY: ours.
             let _ = unsafe { SetEvent(self.wake.0) };
         }
@@ -791,6 +938,10 @@ impl Signals {
 
     fn any_late(&self) -> bool {
         self.any.load(Acquire)
+    }
+
+    fn any_poll(&self) -> bool {
+        self.has_poll.load(Acquire)
     }
 
     /// Lets memory and fences say the same.
@@ -804,23 +955,35 @@ impl Signals {
             if l.by_card && unsafe { l.fence.GetCompletedValue() } < l.value {
                 return true;
             }
-            let Some(now) = word(l.address) else {
-                self.gone.fetch_add(1, Relaxed);
-                return false;
-            };
             if l.by_card {
-                // SAFETY: memory of the title's with a word its queues use, which is there.
+                if !l.in_pieces && word(l.address).is_none() {
+                    self.gone.fetch_add(1, Relaxed);
+                    return false;
+                }
+                // SAFETY: memory of the title's with a word its queues use, which is there
+                // (either permanently committed 8-byte aligned `pieces` memory or verified via `word`).
                 unsafe { AtomicU64::from_ptr(l.address as *mut u64) }.store(l.value, Release);
                 labels::went("in memory", 0, l.address, l.value);
                 return false;
             }
+            let now = if l.in_pieces {
+                // SAFETY: `[l.address, l.address + 8)` is 8-byte aligned in permanently committed `pieces`.
+                unsafe { AtomicU64::from_ptr(l.address as *mut u64) }.load(Acquire)
+            } else {
+                let Some(now) = word(l.address) else {
+                    self.gone.fetch_add(1, Relaxed);
+                    return false;
+                };
+                now
+            };
             if now >= l.value {
-                // SAFETY: nobody else signals it (see [`Self::fence`], which takes this lock).
+                // SAFETY: nobody else signals it (see [`Self::fence_entry`], which takes this lock).
                 let _ = unsafe { l.fence.Signal(now) };
             }
             now < l.value
         });
         self.any.store(!late.is_empty(), Release);
+        self.has_poll.store(late.iter().any(Late::needs_poll), Release);
     }
 
     /// The words, as they are now.
@@ -853,3 +1016,58 @@ impl Signals {
 #[cfg(test)]
 #[path = "submit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod event_driven_tests {
+    use super::super::testgpu::Gpu;
+    use super::*;
+
+    #[test]
+    fn permanent_piece_check_enforces_alignment_and_bounds() {
+        let at = pieces::new(64 << 10, 0).expect("a permanent piece");
+        let end = pieces::end_at(at).expect("piece end");
+        assert!(!in_permanent_piece(0, 8));
+        assert!(in_permanent_piece(at as u64, 8));
+        assert!(!in_permanent_piece(at as u64 + 1, 8));
+        assert!(!in_permanent_piece(at as u64 + 4, 8));
+        assert!(in_permanent_piece(at as u64 + 4, 4));
+        assert!(!in_permanent_piece(at as u64 + 2, 4));
+        assert!(in_permanent_piece((end - 8) as u64, 8));
+        assert!(!in_permanent_piece((end - 4) as u64, 8));
+        assert!(in_permanent_piece((end - 4) as u64, 4));
+        assert!(!in_permanent_piece(end as u64, 8));
+        let stack = AtomicU64::new(0);
+        assert!(!in_permanent_piece(stack.as_ptr() as u64, 8));
+    }
+
+    #[test]
+    fn gpu_write_wakes_worker_without_polling_or_landing() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+        let at = pieces::new(64 << 10, 0).expect("a permanent piece") as u64;
+        // SAFETY: 8-byte aligned word in a freshly allocated permanent piece.
+        let slot = unsafe { AtomicU64::from_ptr(at as *mut u64) };
+        slot.store(0, Release);
+        assert!(in_permanent_piece(at, 8));
+
+        // Start the worker first so it enters `WaitForSingleObject(..., INFINITE)` before the write.
+        let worker = s.clone();
+        std::thread::spawn(move || worker.work());
+        std::thread::sleep(Duration::from_millis(5));
+
+        // Submit a GPU write with NO subsequent `Submission::signal()` landing.
+        s.go_batch(0, [vec![Order::Write { address: at, value: 42 }]]);
+        assert!(!s.signals.any_poll(), "GPU-signalled writes must not trigger 1 ms polling");
+
+        let began = Instant::now();
+        while slot.load(Acquire) != 42 {
+            assert!(began.elapsed() < Duration::from_secs(5), "pc-landed did not wake on GPU fence event");
+            std::thread::yield_now();
+        }
+        assert_eq!(s.signals.gone.load(Relaxed), 0);
+        assert!(!s.signals.any_poll());
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+}

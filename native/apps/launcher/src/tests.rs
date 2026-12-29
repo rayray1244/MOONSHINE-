@@ -199,7 +199,7 @@ fn interrupted_update_and_stale_or_partial_generations() {
         Generation::read(&dir.0)?.ok_or("missing")?.selected(key)
     };
     assert!(selected("a").is_err());
-    publish(&dir.0, id, "a", &digest, false).unwrap();
+    publish(&dir.0, id, "a", &digest, false, None).unwrap();
     fs::write(dir.0.join("current.new"), "interrupted").unwrap();
     assert_eq!(selected("a").unwrap(), generation);
     assert!(selected("b").is_err());
@@ -207,7 +207,7 @@ fn interrupted_update_and_stale_or_partial_generations() {
     assert!(selected("a").is_err());
     fs::remove_file(generation.join("render.pack")).unwrap();
     assert!(selected("a").is_err());
-    publish(&dir.0, "../../outside", "a", &digest, false).unwrap();
+    publish(&dir.0, "../../outside", "a", &digest, false, None).unwrap();
     assert!(selected("a").is_err());
 }
 
@@ -246,7 +246,7 @@ fn nvidia_choice_belongs_to_a_successful_preparation() {
     let read = || Generation::read(&dir.0);
     assert!(read().unwrap().is_none());
     for enabled in [false, true, false] {
-        publish(&dir.0, id, "key", "output", enabled).unwrap();
+        publish(&dir.0, id, "key", "output", enabled, None).unwrap();
         assert_eq!(read().unwrap().unwrap().nvidia, enabled);
     }
     for extra in ["unknown", "nvidia\nextra", "nvidia\n\n", "nvidia ", ""] {
@@ -1064,4 +1064,246 @@ fn changed_helper_stops_a_supervised_replacement_before_spawn() {
     let contents = fs::read_to_string(dir.0.join(name)).unwrap();
     assert!(contents.contains("test game again"));
     assert!(!contents.contains("test game ok"));
+}
+
+#[test]
+fn current_file_supports_legacy_3_and_4_line_records_and_5_line_pack_key() {
+    let dir = Folder::new("current-format");
+    let legacy_id = "0123456789abcdef0123456789abcdef";
+    let pk = "a".repeat(64);
+
+    // Legacy 3-line record (no nvidia, no pack_key).
+    fs::write(dir.0.join("current"), format!("{legacy_id}\nfull-k\nout-h\n")).unwrap();
+    let g3 = Generation::read(&dir.0).unwrap().unwrap();
+    assert_eq!(g3.id, legacy_id);
+    assert_eq!(g3.dir, dir.0.join(legacy_id));
+    assert!(!g3.nvidia);
+    assert_eq!(g3.pack_key, None);
+
+    // Legacy 4-line record (nvidia, no pack_key).
+    fs::write(dir.0.join("current"), format!("{legacy_id}\nfull-k\nout-h\nnvidia\n")).unwrap();
+    let g4 = Generation::read(&dir.0).unwrap().unwrap();
+    assert!(g4.nvidia);
+    assert_eq!(g4.pack_key, None);
+
+    // v0.12.0 5-line records with id = "live", both nvidia and no-nvidia.
+    for nvidia in [false, true] {
+        publish(&dir.0, LIVE_DIR, "full-k", "out-h", nvidia, Some(&pk)).unwrap();
+        let g5 = Generation::read(&dir.0).unwrap().unwrap();
+        assert_eq!(g5.id, LIVE_DIR);
+        assert_eq!(g5.dir, dir.0.join(LIVE_DIR));
+        assert_eq!(g5.nvidia, nvidia);
+        assert_eq!(g5.pack_key.as_deref(), Some(pk.as_str()));
+    }
+
+    // Reject invalid 5th line (wrong length, non-hex, extra 6th line).
+    for bad in [
+        format!("live\nfull\nout\nnvidia\n{}\n", "a".repeat(63)),
+        format!("live\nfull\nout\nno-nvidia\n{}\n", "z".repeat(64)),
+        format!("live\nfull\nout\nnvidia\n{pk}\nextra\n"),
+        format!("live\nfull\nout\n\n{pk}\n"),
+    ] {
+        fs::write(dir.0.join("current"), bad).unwrap();
+        assert!(Generation::read(&dir.0).is_err());
+    }
+}
+
+#[test]
+fn promote_live_swaps_atomically_reuses_hardlinked_pack_and_cleans_obsolete_dirs() {
+    let dir = Folder::new("promote-live");
+    let root = &dir.0;
+    let pk1 = "1".repeat(64);
+    let pk2 = "2".repeat(64);
+
+    // Populate persistent folders that cleanup MUST NEVER remove.
+    for keep in ["cache", "data", "sdk", "ultrawide"] {
+        fs::create_dir(root.join(keep)).unwrap();
+        fs::write(root.join(keep).join("sentinel"), b"keep").unwrap();
+    }
+    fs::write(root.join("play-123.log"), b"log").unwrap();
+
+    // Obsolete legacy 32-hex generation and stale staging dir to be cleaned up.
+    let legacy_id = "fedcba9876543210fedcba9876543210";
+    let legacy_dir = root.join(legacy_id);
+    fs::create_dir(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("render.pack"), b"legacy-pack").unwrap();
+    let stale_staging = root.join("staging-stale");
+    fs::create_dir(&stale_staging).unwrap();
+    fs::write(stale_staging.join("partial"), b"old").unwrap();
+
+    // Legacy current points to legacy_id -> locate_base_pack finds legacy render.pack!
+    publish(root, legacy_id, "old-full", "old-out", false, None).unwrap();
+    let prev = Generation::load(root).unwrap();
+    let (found_base, found_pk) = locate_base_pack(root, prev.as_ref());
+    assert_eq!(found_base, Some(legacy_dir.join("render.pack")));
+    assert_eq!(found_pk, None);
+
+    // Stage 1 -> promote to live/.
+    let staging1 = root.join("staging-001");
+    fs::create_dir(&staging1).unwrap();
+    fs::write(staging1.join("larp.exe"), b"exe-v1").unwrap();
+    fs::write(staging1.join("hustler_game.dll"), b"dll-v1").unwrap();
+    fs::write(staging1.join("render.pack"), b"pack-v1-bytes").unwrap();
+    fs::write(staging1.join("render.pack.txt"), b"note-v1").unwrap();
+    fs::write(staging1.join("render.pack.meta"), b"meta-v1").unwrap();
+    let out1 = output_hash(&staging1).unwrap();
+    promote_live(root, &staging1, "full-v1", &out1, true, &pk1).unwrap();
+
+    assert!(!staging1.exists());
+    assert!(!legacy_dir.exists());
+    assert!(!stale_staging.exists());
+    assert!(!root.join(LIVE_PREV_DIR).exists());
+    assert_eq!(
+        Generation::load(root).unwrap().unwrap().selected("full-v1").unwrap(),
+        root.join(LIVE_DIR)
+    );
+    // Persistent directories untouched.
+    for keep in ["cache", "data", "sdk", "ultrawide"] {
+        assert_eq!(fs::read(root.join(keep).join("sentinel")).unwrap(), b"keep");
+    }
+    assert_eq!(fs::read(root.join("play-123.log")).unwrap(), b"log");
+
+    // Stage 2 (DLL-only Fast Path A): hardlink live/render.pack into staging2, promote,
+    // verify removing live.prev keeps live/render.pack intact with all sidecars!
+    let prev = Generation::load(root).unwrap();
+    let (base2, prev_pk) = locate_base_pack(root, prev.as_ref());
+    assert_eq!(base2, Some(root.join(LIVE_DIR).join("render.pack")));
+    assert_eq!(prev_pk.as_deref(), Some(pk1.as_str()));
+
+    let staging2 = root.join("staging-002");
+    fs::create_dir(&staging2).unwrap();
+    fs::write(staging2.join("larp.exe"), b"exe-v2").unwrap();
+    fs::write(staging2.join("hustler_game.dll"), b"dll-v2").unwrap();
+    reuse_pack(base2.as_deref().unwrap(), &staging2.join("render.pack")).unwrap();
+    let out2 = output_hash(&staging2).unwrap();
+    promote_live(root, &staging2, "full-v2", &out2, false, &pk2).unwrap();
+
+    assert!(!root.join(LIVE_PREV_DIR).exists());
+    let live = root.join(LIVE_DIR);
+    assert_eq!(fs::read(live.join("hustler_game.dll")).unwrap(), b"dll-v2");
+    assert_eq!(fs::read(live.join("render.pack")).unwrap(), b"pack-v1-bytes");
+    assert_eq!(fs::read(live.join("render.pack.txt")).unwrap(), b"note-v1");
+    assert_eq!(fs::read(live.join("render.pack.meta")).unwrap(), b"meta-v1");
+    let loaded = Generation::load(root).unwrap().unwrap();
+    assert_eq!(loaded.pack_key.as_deref(), Some(pk2.as_str()));
+    assert!(!loaded.nvidia);
+    assert_eq!(loaded.selected("full-v2").unwrap(), live);
+}
+
+#[test]
+fn promote_live_rolls_back_on_rename_failure_and_recovers_from_crash() {
+    let dir = Folder::new("rollback");
+    let root = &dir.0;
+    let live = root.join(LIVE_DIR);
+    let live_prev = root.join(LIVE_PREV_DIR);
+    let pk = "a".repeat(64);
+
+    // Seed initial valid live generation.
+    fs::create_dir(&live).unwrap();
+    for (name, data) in [
+        ("larp.exe", b"exe-v1".as_slice()),
+        ("hustler_game.dll", b"dll-v1"),
+        ("render.pack", b"pack-v1"),
+    ] {
+        fs::write(live.join(name), data).unwrap();
+    }
+    let out1 = output_hash(&live).unwrap();
+    publish(root, LIVE_DIR, "full-v1", &out1, false, Some(&pk)).unwrap();
+
+    // Prepare a staging dir.
+    let staging = root.join("staging-fail");
+    fs::create_dir(&staging).unwrap();
+    for (name, data) in [
+        ("larp.exe", b"exe-v2".as_slice()),
+        ("hustler_game.dll", b"dll-v2"),
+        ("render.pack", b"pack-v2"),
+    ] {
+        fs::write(staging.join(name), data).unwrap();
+    }
+    let out2 = output_hash(&staging).unwrap();
+
+    // Failure on step 1 (live locked by running game): live is untouched, clear error returned.
+    let err1 = promote_live_with(root, &staging, "full-v2", &out2, false, &pk, |_, _| {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "file in use"))
+    })
+    .unwrap_err();
+    assert!(err1.to_string().contains("in use"));
+    assert_eq!(fs::read(live.join("hustler_game.dll")).unwrap(), b"dll-v1");
+    assert!(!live_prev.exists());
+
+    // Failure on step 2 (staging -> live fails after live -> live.prev succeeded):
+    // must automatically roll back live.prev -> live!
+    let mut step = 0usize;
+    let err2 = promote_live_with(root, &staging, "full-v2", &out2, false, &pk, |from, to| {
+        step += 1;
+        if step == 2 {
+            Err(io::Error::other("injected swap failure"))
+        } else {
+            fs::rename(from, to)
+        }
+    })
+    .unwrap_err();
+    assert!(err2.to_string().contains("injected swap failure"));
+    assert_eq!(step, 3, "step 1 rename, step 2 fail, step 3 rollback");
+    assert_eq!(fs::read(live.join("hustler_game.dll")).unwrap(), b"dll-v1");
+    assert!(!live_prev.exists());
+    assert_eq!(
+        Generation::load(root).unwrap().unwrap().selected("full-v1").unwrap(),
+        live
+    );
+
+    // Crash recovery in Generation::load: simulate crash right after live -> live.prev!
+    fs::rename(&live, &live_prev).unwrap();
+    assert!(!live.exists() && live_prev.is_dir());
+    // Generation::read must remain strictly read-only (for Action::Plan).
+    let read_only = Generation::read(root).unwrap().unwrap();
+    assert_eq!(read_only.id, LIVE_DIR);
+    assert!(!live.exists() && live_prev.is_dir());
+    // Generation::load restores live.prev -> live!
+    let recovered = Generation::load(root).unwrap().unwrap();
+    assert!(live.is_dir() && !live_prev.exists());
+    assert_eq!(recovered.selected("full-v1").unwrap(), live);
+}
+
+#[test]
+fn split_keys_keep_pack_key_stable_across_runtime_updates() {
+    let dir = Folder::new("split-keys");
+    let game = dir.0.join("game");
+    let bin = dir.0.join("bin");
+    fs::create_dir(&game).unwrap();
+    fs::create_dir(&bin).unwrap();
+    for file in [PROGRAM, "shaders.rpf"] {
+        fs::write(game.join(file), b"game-v1").unwrap();
+    }
+    for tool in TOOLS {
+        fs::write(bin.join(tool), b"tool-v1").unwrap();
+    }
+
+    let (full0, pack0) = compute_keys(&game, &bin, "sources 1111 rep:aaaa sun-heap", false, &[]).unwrap();
+    assert_eq!(full0.len(), 64);
+    assert_eq!(pack0.len(), 64);
+
+    // Updating hustler_game.dll, hustler.exe, packtool.exe, nvidia, or optional SDKs
+    // changes full_key while keeping pack_key IDENTICAL (Fast Path A!).
+    fs::write(bin.join("hustler_game.dll"), b"dll-v2").unwrap();
+    let (full_dll, pack_dll) = compute_keys(&game, &bin, "sources 1111 rep:aaaa sun-heap", false, &[]).unwrap();
+    assert_ne!(full_dll, full0);
+    assert_eq!(pack_dll, pack0);
+
+    fs::write(bin.join("hustler.exe"), b"hustler-v2").unwrap();
+    fs::write(bin.join("packtool.exe"), b"packtool-v2").unwrap();
+    let (full_rt, pack_rt) = compute_keys(&game, &bin, "sources 1111 rep:aaaa sun-heap", true, &["amd"]).unwrap();
+    assert_ne!(full_rt, full_dll);
+    assert_eq!(pack_rt, pack0);
+
+    // Updating options (e.g. shader-replace digest) or shadermaker.exe or game files
+    // changes BOTH pack_key and full_key (Fast Path B!).
+    let (full_opt, pack_opt) = compute_keys(&game, &bin, "sources 1111 rep:bbbb sun-heap", true, &["amd"]).unwrap();
+    assert_ne!(pack_opt, pack0);
+    assert_ne!(full_opt, full_rt);
+
+    fs::write(bin.join("shadermaker.exe"), b"shadermaker-v2").unwrap();
+    let (full_sm, pack_sm) = compute_keys(&game, &bin, "sources 1111 rep:aaaa sun-heap", true, &["amd"]).unwrap();
+    assert_ne!(pack_sm, pack0);
+    assert_ne!(full_sm, full_rt);
 }

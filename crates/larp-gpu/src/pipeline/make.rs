@@ -636,7 +636,7 @@ impl Pending {
             && !super::entry::awaited(&self.key);
         #[cfg(feature = "diagnostics")]
         self.evidence.record_make(is_compute, keep_preload, warming, self.first_request_frame().is_some());
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming { super::manifest::expected_for(&self.key, &self.shaders) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -2819,6 +2819,7 @@ fn progress(baseline: ProgressCounts) {
                     end_startup();
                     sync_driver_compiler_priority(false);
                     crate::driver_threads::sync(false);
+                    super::manifest::startup_finished();
                     super::blobs::startup_drained();
                     tracing::info!(
                         made,

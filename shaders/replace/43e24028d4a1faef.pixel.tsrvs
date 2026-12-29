@@ -1,0 +1,7 @@
+# Tier-3 1-DWORD descriptor-table SRVs for 43e24028d4a1faef (<t_reg> <table_slot> <entry> <shape>)
+# Raw table SRV t0 packs its 2-bit alignment shift at bits [31:30] of ud[0].x.
+0 0 86 raw
+1 0 98 tex2d
+2 0 158 tex2darray
+3 0 162 tex2d
+4 0 163 tex2d

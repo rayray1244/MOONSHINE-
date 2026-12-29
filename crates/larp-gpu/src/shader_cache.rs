@@ -276,16 +276,23 @@ struct BuildState {
     ready: bool,
 }
 
+/// Explicit version of the `shader_cache.rs` key & VSH5 encoding logic.
+/// Bump only when the on-disk entry encoding or `KeyBasis::Source` key
+/// semantics change, so logging/refactor edits don't invalidate cached shaders.
+const CACHE_ENCODING_VERSION: u32 = 1;
+
 fn source_stamp(settings: &[u8; 32], warp: bool) -> [u8; 32] {
     static NORMALIZED: OnceLock<[u8; 32]> = OnceLock::new();
     let normalized = NORMALIZED.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
-        for file in larp_shader::sources().iter().copied().chain([
-            include_str!("../../larp-shader/translation_format.rs"),
-            include_str!("shader_cache.rs"),
-        ]) {
+        for file in larp_shader::sources()
+            .iter()
+            .copied()
+            .chain([include_str!("../../larp-shader/translation_format.rs")])
+        {
             hash_source_normalized(&mut hash, file);
         }
+        hash.update(&CACHE_ENCODING_VERSION.to_le_bytes());
         *hash.finalize().as_bytes()
     });
     let mut hash = blake3::Hasher::new();

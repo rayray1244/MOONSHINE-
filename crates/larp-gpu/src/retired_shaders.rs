@@ -14,10 +14,7 @@ const RETIRED: &[&str] = &[
     // flicker, and tree model swapping on NVIDIA).
     "64ea0f3428db6a24.pixel",
     "6539386abadf88c7.pixel",
-    "43e24028d4a1faef.pixel",
     "43fc2af1f70920f1.pixel",
-    "456f02b52910aabc.pixel",
-    "2d0cace65bc05bb2.pixel",
     "e732a8b4bea4c0dd.vertex",
     "1d7b30217b395cd8.vertex",
     "23f70fe3863757dc.vertex",

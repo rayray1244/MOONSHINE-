@@ -245,9 +245,9 @@ void comp_main()
     uint4 screen_211 = heap_srv_raw(_211).Load4(shifted(_211, 68u));
     float _230 = asfloat(screen_211.z);
     float _236 = asfloat(screen_211.w);
-    uint _237 = (packedTile & 255u) << 4u;
-    uint _238 = ((packedTile >> 8u) & 255u) << 4u;
-    uint _239 = packedTile >> 16u;
+    uint _237 = (packedTile & 511u) << 4u;
+    uint _238 = ((packedTile >> 9u) & 255u) << 4u;
+    uint _239 = (packedTile >> 16u) | 1u;
     uint _240 = _237 + ((_84 % 8u) << 1u);
     uint _241 = _238 + ((((_84 / 8u) % 4u) << 1u) + ((_75 << 3u) & 8u));
     bool _244 = asfloat(screen_211.x) > float(_240);

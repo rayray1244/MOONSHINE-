@@ -117,10 +117,10 @@ fn live_set(current: &Path, decode: Decode, idle: fn() -> bool) -> GcResult<Hash
     for file in fs::read_dir(root).map_err(|_| "unreadable manifest directory")? {
         let file = file.map_err(|_| "unreadable directory entry")?;
         let name = file.file_name();
+        let name = name.to_str().ok_or("unrecognized filename")?;
         let Some(hex) = name
-            .to_str()
-            .ok_or("unrecognized filename")?
-            .strip_prefix("warm-manifest-v2-")
+            .strip_prefix("warm-manifest-v3-")
+            .or_else(|| name.strip_prefix("warm-manifest-v2-"))
             .and_then(|n| n.strip_suffix(".bin"))
         else {
             continue;
@@ -451,6 +451,7 @@ mod tests {
         assert_eq!(blob_key("ff", &"ff".repeat(15)), Some([255; 16]));
         for name in [
             "warm-manifest-v2-test.bin",
+            "warm-manifest-v3-test.bin",
             "abc.tmp",
             "index.bin",
             "unrelated",
@@ -459,5 +460,82 @@ mod tests {
         ] {
             assert!(blob_key("ff", name).is_none());
         }
+    }
+
+    #[test]
+    fn v3_manifest_protects_blobs_alongside_v2() -> std::io::Result<()> {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-gc-v2v3-{}-{nonce}", std::process::id()));
+        let root = dir.join("pipelines/blobs");
+        let bucket = root.join("01");
+        fs::create_dir_all(&bucket)?;
+        let key = |n: u8| {
+            let mut k = [n; 16];
+            k[0] = 1;
+            k
+        };
+        let blob_path = |n: u8| bucket.join(format!("{n:02x}").repeat(15));
+        let old = SystemTime::now() - Duration::from_secs(8 * 86400);
+        let mut payload = b"VICBLOB1".to_vec();
+        payload.extend(1u64.to_le_bytes());
+        payload.extend([0; 17]);
+        for i in 1..=3 {
+            let p = blob_path(i);
+            fs::write(&p, &payload)?;
+            File::options().write(true).open(&p)?.set_modified(old)?;
+        }
+        let id_v3 = [0x33u8; 32];
+        let id_v2 = [0x22u8; 32];
+        let id_old = [0x11u8; 32];
+        let v3_path = root.join(format!(
+            "warm-manifest-v3-{}.bin",
+            blake3::Hash::from_bytes(id_v3).to_hex()
+        ));
+        let v2_path = root.join(format!(
+            "warm-manifest-v2-{}.bin",
+            blake3::Hash::from_bytes(id_v2).to_hex()
+        ));
+        let old_v3_path = root.join(format!(
+            "warm-manifest-v3-{}.bin",
+            blake3::Hash::from_bytes(id_old).to_hex()
+        ));
+        // Minimal self-contained encoder/decoder matching both v2 and v3 headers for this unit test.
+        let encode_stub = |magic: &[u8; 8], id: &[u8; 32], k: Key, b: Key| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + 32 + 32);
+            out.extend_from_slice(magic);
+            out.extend_from_slice(id);
+            out.extend_from_slice(&k);
+            out.extend_from_slice(&b);
+            out
+        };
+        fn decode_stub(bytes: &[u8], id: &[u8; 32]) -> Option<HashMap<Key, Key>> {
+            if bytes.len() != 72 || (!bytes.starts_with(b"VICMAN03") && !bytes.starts_with(b"VICMAN02")) {
+                return None;
+            }
+            if &bytes[8..40] != id {
+                return None;
+            }
+            let k: Key = bytes[40..56].try_into().ok()?;
+            let b: Key = bytes[56..72].try_into().ok()?;
+            Some(HashMap::from([(k, b)]))
+        }
+        fn publish_stub(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            fs::write(path, bytes)
+        }
+        // Seed graphics history with all 3 blobs via v3 current + v2 retained + old_v3 retained.
+        fs::write(&v3_path, encode_stub(b"VICMAN03", &id_v3, [1; 16], key(1)))?;
+        fs::write(&v2_path, encode_stub(b"VICMAN02", &id_v2, [2; 16], key(2)))?;
+        fs::write(&old_v3_path, encode_stub(b"VICMAN03", &id_old, [3; 16], key(3)))?;
+        assert_eq!(test_collect(&v3_path, decode_stub, publish_stub, || true), Ok((0, 0)));
+        // Drop old_v3; GC must reclaim blob 3 while protecting blob 1 (v3) and blob 2 (v2).
+        fs::remove_file(&old_v3_path)?;
+        assert_eq!(test_collect(&v3_path, decode_stub, publish_stub, || true), Ok((1, 0)));
+        assert!(blob_path(1).exists(), "v3 manifest blob must be protected");
+        assert!(blob_path(2).exists(), "v2 manifest blob must be protected");
+        assert!(!blob_path(3).exists(), "orphaned blob must be reclaimed");
+        fs::remove_dir_all(dir)
     }
 }

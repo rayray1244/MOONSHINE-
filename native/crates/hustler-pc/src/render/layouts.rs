@@ -257,13 +257,169 @@ impl Range {
     }
 }
 
-struct State {
-    tex: Arc<Tex>,
+struct Subresources {
     /// Of each subresource: the layout it has, and the one the engine said.
     now: Box<[Layout]>,
     want: Box<[Layout]>,
+    /// Number of subresources in `now` that are not [`Layout::Home`].
+    non_home_now: u32,
+    /// Number of subresources in `want` that are not [`Layout::Home`].
+    non_home_want: u32,
+    /// Number of subresources in `now` that are [`Layout::Written`].
+    written_now: u32,
     /// The list being recorded may write it.
     wrote: bool,
+}
+
+impl Subresources {
+    fn new(n: usize) -> Self {
+        Self {
+            now: vec![Layout::Home; n].into(),
+            want: vec![Layout::Home; n].into(),
+            non_home_now: 0,
+            non_home_want: 0,
+            written_now: 0,
+            wrote: false,
+        }
+    }
+
+    #[inline]
+    fn set_now(&mut self, i: usize, to: Layout) {
+        let from = self.now[i];
+        if from != to {
+            self.now[i] = to;
+            if from == Layout::Home {
+                self.non_home_now += 1;
+            } else if to == Layout::Home {
+                self.non_home_now -= 1;
+            }
+            if from == Layout::Written {
+                self.written_now -= 1;
+            } else if to == Layout::Written {
+                self.written_now += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn set_want(&mut self, range: Range, mips: u32, slices: u32, to: Layout) {
+        debug_assert!(matches!(to, Layout::Home | Layout::Written));
+        for i in range.each(mips, slices) {
+            let prev = self.want[i];
+            if prev != to {
+                self.want[i] = to;
+                if prev == Layout::Home {
+                    self.non_home_want += 1;
+                } else if to == Layout::Home {
+                    self.non_home_want -= 1;
+                }
+            }
+        }
+    }
+
+    /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
+    /// Fuses the uniformity check, `wrote` tracking, and mixed transition pass into a single walk over `range`.
+    #[expect(clippy::too_many_arguments, reason = "pure-CPU helper shared by Tracker::turn and unit tests")]
+    fn turn(
+        &mut self,
+        pending: &mut Disjoint<'_>,
+        memory: &mut Scope,
+        resource: usize,
+        twins: [usize; 2],
+        [mips, slices, planes]: [u32; 3],
+        range: Range,
+        to: impl Fn(&[Layout], usize) -> Layout,
+    ) {
+        let count = range.mips[1] * range.slices[1] * range.planes[1];
+        if count == 0 {
+            return;
+        }
+        let of = [mips, slices];
+        let first = (range.mips[0] + mips * (range.slices[0] + slices * range.planes[0])) as usize;
+        let (from, target) = (self.now[first], to(&self.want, first));
+        if target != Layout::Home {
+            self.wrote = true;
+        }
+        // Fast path: single-subresource transition (90%+ of draws and barriers).
+        if count == 1 {
+            if from != target {
+                let whole = range == Range { mips: [0, mips], slices: [0, slices], planes: [0, planes] };
+                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                    memory.merge(Scope::SHADING);
+                }
+                self.set_now(first, target);
+            }
+            return;
+        }
+        let mut each = range.each(mips, slices);
+        let _ = each.next(); // `first` already inspected above
+        let mut prefix = 1usize;
+        let mut mismatch = None;
+        for i in each.by_ref() {
+            let (f, t) = (self.now[i], to(&self.want, i));
+            if f != from || t != target {
+                mismatch = Some((i, f, t));
+                break;
+            }
+            prefix += 1;
+        }
+        let Some((first_diff, diff_from, diff_to)) = mismatch else {
+            if from != target {
+                let whole = range == Range { mips: [0, mips], slices: [0, slices], planes: [0, planes] };
+                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                    memory.merge(Scope::SHADING);
+                }
+                for i in range.each(mips, slices) {
+                    self.now[i] = target;
+                }
+                if from == Layout::Home {
+                    self.non_home_now += count;
+                } else if target == Layout::Home {
+                    self.non_home_now -= count;
+                }
+                if from == Layout::Written {
+                    self.written_now -= count;
+                } else if target == Layout::Written {
+                    self.written_now += count;
+                }
+            }
+            return;
+        };
+        if from != target {
+            for i in range.each(mips, slices).take(prefix) {
+                if pending.push(Change { resource, twins, of, from, to: target, range: Some(Range::one(i as u32, mips, slices)) }) {
+                    memory.merge(Scope::SHADING);
+                }
+                self.set_now(i, target);
+            }
+        }
+        if diff_to != Layout::Home {
+            self.wrote = true;
+        }
+        if diff_from != diff_to {
+            if pending.push(Change { resource, twins, of, from: diff_from, to: diff_to, range: Some(Range::one(first_diff as u32, mips, slices)) }) {
+                memory.merge(Scope::SHADING);
+            }
+            self.set_now(first_diff, diff_to);
+        }
+        for i in each {
+            let (f, t) = (self.now[i], to(&self.want, i));
+            if t != Layout::Home {
+                self.wrote = true;
+            }
+            if f != t {
+                if pending.push(Change { resource, twins, of, from: f, to: t, range: Some(Range::one(i as u32, mips, slices)) }) {
+                    memory.merge(Scope::SHADING);
+                }
+                self.set_now(i, t);
+            }
+        }
+    }
+}
+
+struct State {
+    tex: Arc<Tex>,
+    sub: Subresources,
 }
 
 /// A bound target: the texture, its part and the layout it must have.
@@ -468,8 +624,12 @@ pub(super) fn clear_scratch<T>(items: &mut Vec<T>) {
 pub(crate) struct Tracker {
     states: Map<u32, State>,
     bound: Vec<Bound>,
+    /// Scratch buffer reused across [`Self::bind`] calls to avoid per-bind heap allocations.
+    bound_scratch: Vec<Bound>,
     /// The bound targets are in their layouts.
     settled: bool,
+    /// Whether this tracker records onto a compute queue (avoids COM `list.GetType()` on every barrier).
+    compute_queue: bool,
     pending: Pending,
     /// What kinds of writes before must be seen by what comes.
     memory: Scope,
@@ -486,44 +646,24 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
+    pub(crate) fn new(compute_queue: bool) -> Self {
+        Self { compute_queue, ..Default::default() }
+    }
+
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
     /// A single turn visits each subresource at most once.
     /// Read the engine requests separately from the current layouts being changed.
     fn turn(pending: &mut Disjoint<'_>, memory: &mut Scope, state: &mut State, range: Range, to: impl Fn(&[Layout], usize) -> Layout) {
-        let [mips, slices, _] = shape(&state.tex);
+        let s = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
         let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
-        let of = [mips, slices];
-        let mut each = range.each(mips, slices);
-        let Some(first) = each.next() else { return };
-        state.wrote |= range.each(mips, slices).any(|i| to(&state.want, i) != Layout::Home);
-        let (from, target) = (state.now[first], to(&state.want, first));
-        let alike = each.all(|i| state.now[i] == from && to(&state.want, i) == target);
-        if alike {
-            if from != target {
-                let whole = range == Range::whole(&state.tex);
-                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
-                    memory.merge(Scope::SHADING);
-                }
-                range.each(mips, slices).for_each(|i| state.now[i] = target);
-            }
-            return;
-        }
-        for i in range.each(mips, slices) {
-            let (from, to) = (state.now[i], to(&state.want, i));
-            if from != to {
-                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) }) {
-                    memory.merge(Scope::SHADING);
-                }
-                state.now[i] = to;
-            }
-        }
+        state.sub.turn(pending, memory, resource, twins, s, range, to);
     }
 
     fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
         self.states.entry(tex.id).or_insert_with(|| {
             let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false }
+            State { tex: tex.clone(), sub: Subresources::new(n) }
         })
     }
 
@@ -539,7 +679,7 @@ impl Tracker {
         }
         let [mips, slices, _] = shape(tex);
         let state = self.entry(tex);
-        range.each(mips, slices).for_each(|i| state.want[i] = to);
+        state.sub.set_want(range, mips, slices, to);
         if now {
             Self::turn(&mut self.pending.disjoint(), &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_, _| to);
         }
@@ -597,11 +737,16 @@ impl Tracker {
         }
         if !same {
             // What is no target any more goes back; what stays one keeps its layout.
-            let before = std::mem::take(&mut self.bound);
+            // Swap with `bound_scratch` so we refill `self.bound` without heap allocation.
+            std::mem::swap(&mut self.bound, &mut self.bound_scratch);
+            self.bound.clear();
+            self.bound.extend_from_slice(targets);
+            let mut before = std::mem::take(&mut self.bound_scratch);
             for b in before.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
                 self.back(b);
             }
-            self.bound = targets.to_vec();
+            before.clear();
+            self.bound_scratch = before;
         }
         for b in targets {
             self.entry(&b.tex);
@@ -646,13 +791,13 @@ impl Tracker {
     /// The list being recorded copies something into the texture.
     pub(crate) fn wrote(&mut self, tex: &Arc<Tex>) {
         if tex.in_place.is_some() {
-            self.entry(tex).wrote = true;
+            self.entry(tex).sub.wrote = true;
         }
     }
 
     /// The textures the list may have written so far (since this was last asked) that the title's processor reads in place ([`Tex::in_place`]).
     pub(crate) fn written(&mut self) -> Vec<Arc<Tex>> {
-        let read = |s: &mut State| (std::mem::take(&mut s.wrote) && s.tex.in_place.is_some()).then(|| s.tex.clone());
+        let read = |s: &mut State| (std::mem::take(&mut s.sub.wrote) && s.tex.in_place.is_some()).then(|| s.tex.clone());
         self.states.values_mut().filter_map(read).collect()
     }
 
@@ -664,10 +809,9 @@ impl Tracker {
         // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
-            if state.want.iter().any(|w| *w != Layout::Home) {
-                if state.want.contains(&Layout::Written) {
-                    self.may_write_uav = true;
-                }
+            if state.sub.non_home_want != 0 {
+                // `want` only ever holds `Layout::Home` or `Layout::Written`.
+                self.may_write_uav = true;
                 self.counts.entered += 1;
                 let whole = Range::whole(&state.tex);
                 Self::turn(&mut pending, &mut self.memory, state, whole, |want, i| want[i]);
@@ -685,14 +829,16 @@ impl Tracker {
         let needs_shading = !slim_list_barriers()
             || self.may_write_uav
             || self.ran
-            || self.states.values().any(|s| s.now.contains(&Layout::Written));
+            || self.states.values().any(|s| s.sub.written_now != 0);
         if needs_shading {
             self.memory.merge(Scope::SHADING);
         }
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
-            let whole = Range::whole(&state.tex);
-            Self::turn(&mut pending, &mut self.memory, state, whole, |_, _| Layout::Home);
+            if state.sub.non_home_now != 0 {
+                let whole = Range::whole(&state.tex);
+                Self::turn(&mut pending, &mut self.memory, state, whole, |_, _| Layout::Home);
+            }
         }
         written
     }
@@ -719,19 +865,29 @@ impl Tracker {
 
     /// A segment of the engine's ended (no list is open): it says anew what it wants of a texture from here on.
     pub(crate) fn segment(&mut self) {
-        debug_assert!(self.states.values().all(|s| s.now.iter().all(|l| *l == Layout::Home)));
+        debug_assert!(self.states.values().all(|s| s.sub.non_home_now == 0 && s.sub.written_now == 0 && s.sub.now.iter().all(|l| *l == Layout::Home)));
         self.states.clear();
+        self.bound.clear();
+        self.bound_scratch.clear();
     }
 
     /// Whether a texture is written by shaders as far as the engine said (for the log).
     #[cfg(test)]
     fn layout(&self, tex: &Tex, subresource: usize) -> Layout {
-        self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
+        self.states.get(&tex.id).map_or(Layout::Home, |s| s.sub.now[subresource])
     }
 
-    /// Puts the barriers that wait into the list. Returns `true` when a global memory barrier was emitted.
+    /// Puts the barriers that wait into the list using this tracker's queue kind. Returns `true` when a global memory barrier was emitted.
     #[inline]
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) -> bool {
+        self.emit_for(list, self.compute_queue)
+    }
+
+    /// Puts the barriers that wait into the list for an explicit queue kind, avoiding COM `list.GetType()`.
+    /// Returns `true` when a global memory barrier was emitted.
+    #[inline]
+    pub(crate) fn emit_for(&mut self, list: &ID3D12GraphicsCommandList7, compute_queue: bool) -> bool {
+        debug_assert_eq!(is_compute_list(list), compute_queue);
         let flushed_memory = !self.memory.is_empty();
         let flushed_shading = self.memory.has(Scope::SHADING) || self.memory.has(Scope::ALL);
         if flushed_memory {
@@ -739,8 +895,7 @@ impl Tracker {
         }
         if self.pending.changes.is_empty() {
             if flushed_memory {
-                let compute = is_compute_list(list);
-                self.counts.emitted += u64::from(put(list, self.memory, &[], compute));
+                self.counts.emitted += u64::from(put(list, self.memory, &[], compute_queue));
                 self.clear_pending();
                 if flushed_shading {
                     self.may_write_uav = false;
@@ -748,11 +903,10 @@ impl Tracker {
             }
             return flushed_memory;
         }
-        self.emit_textures(list)
+        self.emit_textures(list, compute_queue)
     }
 
-    fn emit_textures(&mut self, list: &ID3D12GraphicsCommandList7) -> bool {
-        let compute = is_compute_list(list);
+    fn emit_textures(&mut self, list: &ID3D12GraphicsCommandList7, compute: bool) -> bool {
         let changes = &self.pending.changes;
         let starts = &mut self.pending.before;
         starts.push(self.pending.batch);
@@ -1162,10 +1316,10 @@ mod tests {
             t.segment();
             t.enter();
             t.state(&tex, slice(0), true, true);
-            t.emit(&l);
+            t.emit_for(&l, true);
             write(&l, 0, 0x777);
             t.leave();
-            t.emit(&l);
+            t.emit_for(&l, true);
             l.Close().expect("closed");
             queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&l).expect("a list"))]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
@@ -1374,7 +1528,7 @@ mod tests {
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).expect("compute queue");
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("allocator");
             let l: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).expect("compute list");
-            let mut t = Tracker::default();
+            let mut t = Tracker::new(true);
             t.enter();
             assert!(t.emit(&l));
             t.memory_shading();
@@ -1394,5 +1548,99 @@ mod tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn subresource_non_home_counters_and_fused_turn_stay_exact_across_enter_turn_leave() {
+        let shape = [4u32, 2, 1]; // 8 subresources (4 mips × 2 slices)
+        let whole = Range { mips: [0, 4], slices: [0, 2], planes: [0, 1] };
+        let mut sub = Subresources::new(8);
+        let mut pending = Pending::default();
+        let mut memory = Scope::NONE;
+
+        let check_counts = |sub: &Subresources| {
+            let now_nh = sub.now.iter().filter(|&&l| l != Layout::Home).count() as u32;
+            let want_nh = sub.want.iter().filter(|&&l| l != Layout::Home).count() as u32;
+            let now_w = sub.now.iter().filter(|&&l| l == Layout::Written).count() as u32;
+            assert_eq!((sub.non_home_now, sub.non_home_want, sub.written_now), (now_nh, want_nh, now_w));
+        };
+
+        check_counts(&sub);
+        assert_eq!((sub.non_home_now, sub.non_home_want, sub.written_now, sub.wrote), (0, 0, 0, false));
+
+        // 1. Mark mips 1..3 of both slices as Written in `want`, then simulate `enter()`.
+        let mips_1_2 = Range { mips: [1, 2], slices: [0, 2], planes: [0, 1] };
+        sub.set_want(mips_1_2, shape[0], shape[1], Layout::Written);
+        check_counts(&sub);
+        assert_eq!((sub.non_home_now, sub.non_home_want), (0, 4));
+        // Duplicate set_want is a no-op on counters.
+        sub.set_want(mips_1_2, shape[0], shape[1], Layout::Written);
+        check_counts(&sub);
+
+        // `enter()` transitions `whole` from Home to `want` (mixed: prefix i=0 is Home->Home, then 1,2,5,6 Written).
+        sub.turn(&mut pending.disjoint(), &mut memory, 0x100, [0; 2], shape, whole, |want, i| want[i]);
+        check_counts(&sub);
+        assert_eq!((sub.non_home_now, sub.written_now, sub.wrote), (4, 4, true));
+        assert_eq!(pending.changes.len(), 4);
+        assert!(pending.changes.iter().all(|c| c.from == Layout::Home && c.to == Layout::Written));
+        pending.changes.clear();
+
+        // 2. Single-subresource fast path: bind mip 1 of slice 0 as Target (Written -> Target).
+        let mip1_s0 = Range::one(1, shape[0], shape[1]);
+        sub.turn(&mut pending.disjoint(), &mut memory, 0x100, [0; 2], shape, mip1_s0, |_, _| Layout::Target);
+        check_counts(&sub);
+        assert_eq!((sub.non_home_now, sub.written_now), (4, 3));
+        assert_eq!(pending.changes.len(), 1);
+        assert_eq!((pending.changes[0].from, pending.changes[0].to, pending.changes[0].range), (Layout::Written, Layout::Target, Some(mip1_s0)));
+        pending.changes.clear();
+
+        // Re-binding the exact same layout emits nothing and preserves counters.
+        sub.turn(&mut pending.disjoint(), &mut memory, 0x100, [0; 2], shape, mip1_s0, |_, _| Layout::Target);
+        assert!(pending.changes.is_empty());
+        check_counts(&sub);
+
+        // 3. Mixed transition where prefix has `from != target`: transition whole slice 0 to Depth.
+        // Slice 0 has: i=0 Home, i=1 Target, i=2 Written, i=3 Home.
+        let slice0 = Range { mips: [0, 4], slices: [0, 1], planes: [0, 1] };
+        sub.turn(&mut pending.disjoint(), &mut memory, 0x100, [0; 2], shape, slice0, |_, _| Layout::Depth);
+        check_counts(&sub);
+        assert_eq!((sub.non_home_now, sub.written_now), (6, 2));
+        assert_eq!(pending.changes.len(), 4);
+        assert_eq!(
+            pending.changes.iter().map(|c| (c.from, c.to, c.range)).collect::<Vec<_>>(),
+            vec![
+                (Layout::Home, Layout::Depth, Some(Range::one(0, 4, 2))),
+                (Layout::Target, Layout::Depth, Some(Range::one(1, 4, 2))),
+                (Layout::Written, Layout::Depth, Some(Range::one(2, 4, 2))),
+                (Layout::Home, Layout::Depth, Some(Range::one(3, 4, 2))),
+            ]
+        );
+        pending.changes.clear();
+
+        // 4. Uniform multi-subresource transition: all of slice 0 (Depth) -> Target in one barrier.
+        sub.turn(&mut pending.disjoint(), &mut memory, 0x100, [0; 2], shape, slice0, |_, _| Layout::Target);
+        check_counts(&sub);
+        assert_eq!((sub.non_home_now, sub.written_now), (6, 2));
+        assert_eq!(pending.changes.len(), 1);
+        assert_eq!((pending.changes[0].from, pending.changes[0].to, pending.changes[0].range), (Layout::Depth, Layout::Target, Some(slice0)));
+        pending.changes.clear();
+
+        // 5. Simulate `leave()`: whole texture returns to Home; counters return to 0.
+        sub.turn(&mut pending.disjoint(), &mut memory, 0x100, [0; 2], shape, whole, |_, _| Layout::Home);
+        check_counts(&sub);
+        assert_eq!((sub.non_home_now, sub.written_now, sub.non_home_want), (0, 0, 4));
+        assert_eq!(pending.changes.len(), 6);
+        pending.changes.clear();
+
+        // 6. Calling `leave()` again when `non_home_now == 0` skips in O(1); even direct `turn` emits 0 changes.
+        assert_eq!(sub.non_home_now, 0);
+        sub.turn(&mut pending.disjoint(), &mut memory, 0x100, [0; 2], shape, whole, |_, _| Layout::Home);
+        assert!(pending.changes.is_empty());
+        check_counts(&sub);
+
+        // 7. Clearing `want` back to Home zeroes `non_home_want` so `enter()` skips in O(1).
+        sub.set_want(whole, shape[0], shape[1], Layout::Home);
+        check_counts(&sub);
+        assert_eq!(sub.non_home_want, 0);
     }
 }

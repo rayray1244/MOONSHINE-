@@ -18,6 +18,7 @@ mod desc;
 #[path = "../../../crates/hustler-pc/src/render/required.rs"]
 mod required;
 mod fetch;
+mod meta;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use larp_gpu::packmake;
+use meta::PackMeta;
 
 const HELP: &str = "\
 shadermaker: makes render.pack from your own copy of the game
@@ -37,6 +39,7 @@ shadermaker: makes render.pack from your own copy of the game
 
   --work <folder>      where it keeps the finished parts until the pack is there (beside the pack)
   --cache <folder>     the port's cache folder: what the game was seen to draw with there is used too
+  --base-pack <file>   an earlier render.pack to reuse unchanged programs from
   --threads <n>        how many programs at a time (half of what the processor has)
 
 A second call with the same game does only what is new.";
@@ -111,6 +114,7 @@ struct Job {
     pack: PathBuf,
     work: PathBuf,
     cache: Option<PathBuf>,
+    base_pack: Option<PathBuf>,
     threads: usize,
 }
 
@@ -119,11 +123,19 @@ impl Job {
         let [game, pack, options @ ..] = args else { return Err(HELP.to_owned()) };
         let pack = PathBuf::from(pack);
         let half = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
-        let mut job = Job { game: game.into(), work: pack.with_extension("making"), pack, cache: None, threads: half };
+        let mut job = Job {
+            game: game.into(),
+            work: pack.with_extension("making"),
+            pack,
+            cache: None,
+            base_pack: None,
+            threads: half,
+        };
         for option in options.chunks(2) {
             match option {
                 [name, value] if name == "--work" => job.work = value.into(),
                 [name, value] if name == "--cache" => job.cache = Some(value.into()),
+                [name, value] if name == "--base-pack" => job.base_pack = Some(value.into()),
                 [name, value] if name == "--threads" => job.threads = value.parse().ok().filter(|n| (1..=256).contains(n)).ok_or("--threads: a number from 1 to 256")?,
                 _ => return Err(format!("I do not understand {}.\n\n{HELP}", option.join(" "))),
             }
@@ -222,11 +234,228 @@ fn text_of(file: &Path) -> String {
     std::fs::read_to_string(file).unwrap_or_default()
 }
 
+fn temp_new(file: &Path) -> PathBuf {
+    let mut os = file.as_os_str().to_os_string();
+    os.push(".new");
+    PathBuf::from(os)
+}
+
 /// Puts a finished file in its place, so that one with this name is always whole.
 fn put(file: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let new = file.with_extension("new");
+    let new = temp_new(file);
     write(&new)?;
     std::fs::rename(&new, file).map_err(at(file))
+}
+
+fn put_synced(file: &Path, bytes: &[u8]) -> Result<()> {
+    put(file, |new| {
+        let mut out = std::fs::File::create(new).map_err(at(new))?;
+        out.write_all(bytes).map_err(at(new))?;
+        out.sync_all().map_err(at(new))
+    })
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(ca, cb)| ca == cb)
+}
+
+fn copy_or_hardlink_pack(base: &Path, out: &Path) -> Result<()> {
+    if same_file_path(base, out) {
+        return Ok(());
+    }
+    let new = temp_new(out);
+    let _ = std::fs::remove_file(&new);
+    if std::fs::hard_link(base, &new).is_err() {
+        std::fs::copy(base, &new).map_err(at(&new))?;
+        std::fs::File::options()
+            .write(true)
+            .open(&new)
+            .and_then(|f| f.sync_all())
+            .map_err(at(&new))?;
+    }
+    std::fs::rename(&new, out).map_err(at(out))
+}
+
+struct Probe {
+    settings: String,
+    core_settings: String,
+    replacements: BTreeMap<(u64, u8), [u8; 16]>,
+    rules: BTreeMap<u64, [u8; 8]>,
+}
+
+fn backup_unknown_pack(job: &Job, made: bool, known: &str) -> Result<()> {
+    if made && known.is_empty() {
+        // (One that this program did not make: somebody may want it back.)
+        let before = job.pack.with_extension("pack.before");
+        if !before.exists() {
+            std::fs::rename(&job.pack, &before).map_err(at(&job.pack))?;
+            println!("The pack that was here is now {}.", before.display());
+        }
+    }
+    Ok(())
+}
+
+/// Attempts an incremental rebuild reusing unchanged programs from `base`.
+/// Returns `Ok(true)` if `job.pack` (plus `.txt` and `.meta`) was written, or
+/// `Ok(false)` on any metadata/base mismatch or base payload corruption so the
+/// caller falls back cleanly to a full rebuild.
+fn try_incremental(
+    job: &Job,
+    base: &Path,
+    of: &str,
+    note: &str,
+    made: bool,
+    known: &str,
+    current_meta: &mut PackMeta,
+) -> Result<bool> {
+    let base_meta_path = meta::meta_path(base);
+    let base_meta = match PackMeta::load(&base_meta_path) {
+        Ok(m) => m,
+        Err(why) => {
+            println!("  Base pack metadata unavailable ({why}); performing full build.");
+            return Ok(false);
+        }
+    };
+    if base_meta.core_settings != current_meta.core_settings {
+        println!("  Core translator settings changed; performing full build.");
+        return Ok(false);
+    }
+
+    let diff = PackMeta::diff(&base_meta, current_meta);
+    let (base_len, reusable_len) =
+        match packmake::inspect_base(base, &diff.dirty_hashes, &diff.invalidated_pairs) {
+            Ok(Some(counts)) if counts.0 == base_meta.pack_len => counts,
+            Ok(Some((actual, _))) => {
+                println!(
+                    "  Base pack count mismatch (expected {}, found {actual}); performing full build.",
+                    base_meta.pack_len
+                );
+                return Ok(false);
+            }
+            Ok(None) => {
+                println!("  Base pack missing; performing full build.");
+                return Ok(false);
+            }
+            Err(why) => {
+                println!("  Base pack unreadable ({why}); performing full build.");
+                return Ok(false);
+            }
+        };
+
+    if diff.dirty_hashes.is_empty() && diff.changed_pairs == 0 {
+        println!(
+            "  incremental pack: 0 changed shaders, 0 changed pairs, reusing {base_len} unchanged programs"
+        );
+        if !same_file_path(base, &job.pack) {
+            backup_unknown_pack(job, made, known)?;
+        }
+        if let Err(why) = copy_or_hardlink_pack(base, &job.pack) {
+            println!("  Could not copy base pack ({why}); performing full build.");
+            return Ok(false);
+        }
+        match packmake::pack_len(&job.pack) {
+            Ok(Some(len)) if len == base_len => {}
+            _ => {
+                println!("  Copied base pack failed verification; performing full build.");
+                return Ok(false);
+            }
+        }
+        current_meta.pack_len = base_len;
+        put_synced(&meta::meta_path(&job.pack), current_meta.encode().as_bytes())?;
+        put_synced(&job.note(), note.as_bytes())?;
+        println!("Done: {base_len} PC programs in {}", job.pack.display());
+        return Ok(true);
+    }
+
+    println!(
+        "  incremental pack: {} changed shaders, {} changed pairs, reusing {reusable_len} unchanged programs",
+        diff.dirty_hashes.len(),
+        diff.changed_pairs
+    );
+
+    let to_translate: Vec<u64> = diff
+        .dirty_hashes
+        .iter()
+        .copied()
+        .filter(|h| current_meta.programs.contains(h))
+        .collect();
+    let delta_pairs_text = diff
+        .pairs_to_build
+        .iter()
+        .map(|(mesh, pixel)| format!("{mesh:016x} {pixel:016x}\n"))
+        .collect::<String>();
+
+    let mut work_key = blake3::Hasher::new();
+    work_key.update(b"delta\0");
+    work_key.update(of.as_bytes());
+    work_key.update(b"\0");
+    for &h in &to_translate {
+        work_key.update(&h.to_le_bytes());
+    }
+    work_key.update(b"\0");
+    work_key.update(delta_pairs_text.as_bytes());
+    let work = job.work.join(&work_key.finalize().to_hex()[..16]);
+    std::fs::create_dir_all(&work).map_err(at(&work))?;
+    std::fs::write(work.join("pairs"), &delta_pairs_text).map_err(at(&work))?;
+    let _ = std::fs::remove_file(work.join("halves.pack"));
+    let _ = std::fs::remove_file(work.join("halves.trying"));
+
+    let mut wanted = Vec::new();
+    for (i, chunk) in to_translate.chunks(PART).enumerate() {
+        let name = format!("delta-{i:03}");
+        let hashes = chunk.iter().map(|h| format!("{h:016x}\n")).collect::<String>();
+        std::fs::write(work.join(format!("{name}.hashes")), hashes).map_err(at(&work))?;
+        let _ = std::fs::remove_file(work.join(format!("{name}.trying")));
+        wanted.push(name);
+    }
+    std::fs::write(work.join("parts"), wanted.join("\n")).map_err(at(&work))?;
+
+    if !wanted.is_empty() || !diff.pairs_to_build.is_empty() {
+        let ready = wanted
+            .iter()
+            .filter(|name| work.join(format!("{name}.pack")).exists())
+            .count();
+        if ready > 0 {
+            println!("  {ready} of {} delta parts are there from before.", wanted.len());
+        }
+        run(job, &work)?;
+    }
+
+    if !same_file_path(base, &job.pack) {
+        backup_unknown_pack(job, made, known)?;
+    }
+    println!("Putting the pack together...");
+    let mut files = Vec::new();
+    if !diff.pairs_to_build.is_empty() {
+        files.push(work.join("halves.pack"));
+    }
+    files.extend(wanted.iter().map(|name| work.join(format!("{name}.pack"))));
+
+    let mut count = 0;
+    let merge = put(&job.pack, |new| {
+        packmake::join_excluding(
+            new,
+            &files,
+            Some((base, &diff.dirty_hashes, &diff.invalidated_pairs)),
+        )
+        .map(|n| count = n)
+    });
+    if let Err(why) = merge {
+        let _ = std::fs::remove_file(temp_new(&job.pack));
+        let _ = std::fs::remove_dir_all(&work);
+        println!("  Incremental merge failed ({why}); falling back to full build.");
+        return Ok(false);
+    }
+
+    current_meta.pack_len = count;
+    put_synced(&meta::meta_path(&job.pack), current_meta.encode().as_bytes())?;
+    put_synced(&job.note(), note.as_bytes())?;
+    let log = job.pack.with_extension("pack.log");
+    let _ = append(&log, &text_of(&work.join("log.txt")));
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir(&job.work);
+    println!("Done: {count} PC programs in {}", job.pack.display());
+    Ok(true)
 }
 
 fn make(job: &Job) -> Result<()> {
@@ -236,7 +465,8 @@ fn make(job: &Job) -> Result<()> {
     let pairs = pairs(job, &all, &required);
     println!("  {} programs found.", all.len());
     // The same programs, made in the same way by the same translator, give the same pack.
-    let settings = asked_settings(job)?;
+    let probe = asked_probe(job)?;
+    let settings = &probe.settings;
     let mut digest = blake3::Hasher::new();
     all.keys().for_each(|hash| {
         digest.update(&hash.to_le_bytes());
@@ -247,18 +477,47 @@ fn make(job: &Job) -> Result<()> {
     let of = format!("vodka-native-v2 {} {settings}", &digest.finalize().to_hex()[..16]);
     let with = pairs.iter().map(|(mesh, pixel)| format!("{mesh:016x} {pixel:016x}\n")).collect::<String>();
     let note = format!("{of}\n{with}");
+    let mut current_meta = PackMeta {
+        core_settings: probe.core_settings,
+        pack_len: 0,
+        sun_tiles: packmake::sun_tiles(),
+        replacements: probe.replacements,
+        rules: probe.rules,
+        pairs: PackMeta::pairs_with_flags(&pairs, &required),
+        programs: all.keys().copied().collect(),
+    };
+    let program_count = all.len();
+    drop(all);
+
     let (known, made) = (text_of(&job.note()), job.pack.exists());
     if made && known == note {
+        if !meta::meta_path(&job.pack).exists()
+            && let Ok(Some(len)) = packmake::pack_len(&job.pack)
+        {
+            current_meta.pack_len = len;
+            let _ = put_synced(&meta::meta_path(&job.pack), current_meta.encode().as_bytes());
+        }
         println!("  The pack is there already and nothing is new.");
         return Ok(());
     }
+
+    if let Some(base) = job.base_pack.as_deref()
+        && try_incremental(job, base, &of, &note, made, &known, &mut current_meta)?
+    {
+        return Ok(());
+    }
+
     let same = made && known.lines().next() == Some(&of[..]);
     let work = job.work.join(&blake3::hash(of.as_bytes()).to_hex()[..16]);
     std::fs::create_dir_all(&work).map_err(at(&work))?;
     std::fs::write(work.join("pairs"), &with).map_err(at(&work))?;
     // The joined halves depend on the pairs, all else on `of`; a pack that has all else is only added to.
     let _ = std::fs::remove_file(work.join("halves.pack"));
-    let wanted: Vec<String> = if same { Vec::new() } else { parts(&all).into_iter().map(|p| p.0).collect() };
+    let wanted: Vec<String> = if same {
+        Vec::new()
+    } else {
+        (0..program_count.div_ceil(PART)).map(|i| format!("{i:03}")).collect()
+    };
     std::fs::write(work.join("parts"), wanted.join("\n")).map_err(at(&work))?;
     for name in &wanted {
         let _ = std::fs::remove_file(work.join(format!("{name}.trying")));
@@ -269,17 +528,9 @@ fn make(job: &Job) -> Result<()> {
     if ready > 0 {
         println!("  {ready} of {total} parts are there from before.");
     }
-    drop(all);
     run(job, &work)?;
 
-    if made && known.is_empty() {
-        // (One that this program did not make: somebody may want it back.)
-        let before = job.pack.with_extension("pack.before");
-        if !before.exists() {
-            std::fs::rename(&job.pack, &before).map_err(at(&job.pack))?;
-            println!("The pack that was here is now {}.", before.display());
-        }
-    }
+    backup_unknown_pack(job, made, &known)?;
     println!("Putting the pack together...");
     let mut files = vec![work.join("halves.pack")];
     files.extend(wanted.iter().map(|name| work.join(format!("{name}.pack"))));
@@ -288,7 +539,9 @@ fn make(job: &Job) -> Result<()> {
     }
     let mut count = 0;
     put(&job.pack, |new| packmake::join(new, &files).map(|n| count = n))?;
-    std::fs::write(job.note(), note).map_err(at(&job.note()))?;
+    current_meta.pack_len = count;
+    put_synced(&meta::meta_path(&job.pack), current_meta.encode().as_bytes())?;
+    put_synced(&job.note(), note.as_bytes())?;
     let log = job.pack.with_extension("pack.log");
     let _ = append(&log, &text_of(&work.join("log.txt")));
     let _ = std::fs::remove_dir_all(&work);
@@ -323,6 +576,52 @@ fn asked_settings(job: &Job) -> Result<String> {
         Some(settings) if said.status.success() => Ok(settings.to_owned()),
         _ => Err(format!("The graphics card cannot be asked what it takes:\n{}", String::from_utf8_lossy(&said.stderr).trim())),
     }
+}
+
+fn asked_probe(job: &Job) -> Result<Probe> {
+    let said = again("work", job)?.arg("--work").arg("probe").output().map_err(|e| e.to_string())?;
+    if !said.status.success() {
+        return Err(format!(
+            "The graphics card cannot be asked what it takes:\n{}",
+            String::from_utf8_lossy(&said.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&said.stdout);
+    let mut settings = None;
+    let mut core_settings = None;
+    let mut replacements = BTreeMap::new();
+    let mut rules = BTreeMap::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("settings: ") {
+            settings = Some(rest.to_owned());
+        } else if let Some(rest) = line.strip_prefix("core: ") {
+            let (adapter, opts) = rest.split_once(' ').ok_or("Invalid core settings line")?;
+            if adapter.len() != 16 || !adapter.bytes().all(|b| b.is_ascii_hexdigit()) || opts.is_empty() {
+                return Err("Invalid graphics adapter or core settings".to_owned());
+            }
+            core_settings = Some(opts.to_owned());
+        } else if let Some(rest) = line.strip_prefix("rep: ") {
+            let parts: Vec<&str> = rest.split(' ').collect();
+            let [h_s, stage_s, digest_s] = parts.as_slice() else {
+                return Err("Malformed replacement probe line".to_owned());
+            };
+            let hash = u64::from_str_radix(h_s, 16).map_err(|_| "Invalid replacement hash")?;
+            let stage: u8 = stage_s.parse().map_err(|_| "Invalid replacement stage")?;
+            let digest = meta::hex_decode::<16>(digest_s)?;
+            replacements.insert((hash, stage), digest);
+        } else if let Some(rest) = line.strip_prefix("rule: ") {
+            let (h_s, digest_s) = rest.split_once(' ').ok_or("Malformed rule probe line")?;
+            let hash = u64::from_str_radix(h_s, 16).map_err(|_| "Invalid rule hash")?;
+            let digest = meta::hex_decode::<8>(digest_s)?;
+            rules.insert(hash, digest);
+        }
+    }
+    Ok(Probe {
+        settings: settings.ok_or("Missing settings from worker probe")?,
+        core_settings: core_settings.ok_or("Missing core settings from worker probe")?,
+        replacements,
+        rules,
+    })
 }
 
 /// `work` until all is there.
@@ -399,9 +698,25 @@ fn work(job: &Job) -> Result<()> {
     if let Err(why) = larp_gpu::shader_replace::open() {
         eprintln!("[shader-replace] unavailable ({why}); translating without hand-written replacements");
     }
+    let core = packmake::core_settings()?;
     let settings = packmake::settings()?;
     if job.work == Path::new("settings") {
         println!("settings: {settings}");
+        return Ok(());
+    }
+    if job.work == Path::new("probe") {
+        let all = programs(job)?;
+        let refs: BTreeMap<u64, &[u8]> = all.iter().map(|(&hash, one)| (hash, &one[..])).collect();
+        let rules = packmake::rules_digests(&refs, job.threads);
+        let reps = larp_gpu::shader_replace::active_fingerprints();
+        println!("settings: {settings}");
+        println!("core: {core}");
+        for (hash, stage, digest) in reps {
+            println!("rep: {hash:016x} {stage} {}", meta::hex_encode(&digest));
+        }
+        for (hash, digest) in rules {
+            println!("rule: {hash:016x} {}", meta::hex_encode(&digest));
+        }
         return Ok(());
     }
     let file = |name: &str| job.work.join(name);
@@ -411,15 +726,42 @@ fn work(job: &Job) -> Result<()> {
     let trying = file("halves.trying");
     std::fs::write(&trying, "").map_err(at(&trying))?;
     if !file("halves.pack").exists() {
-        let halves = packmake::joined_halves(&refs, &pairs, &requirements(job)?, job.threads)?.0;
+        let halves = if pairs.is_empty() {
+            Vec::new()
+        } else {
+            packmake::joined_halves(&refs, &pairs, &requirements(job)?, job.threads)?.0
+        };
         put(&file("halves.pack"), |new| packmake::write(new, halves))?;
     }
     std::fs::remove_file(&trying).map_err(at(&trying))?;
 
-
     let wanted = text_of(&file("parts"));
-    let wanted: HashSet<&str> = wanted.lines().collect();
-    let parts: Vec<_> = parts(&all).into_iter().filter(|(name, _)| wanted.contains(&name[..]) && !file(&format!("{name}.pack")).exists()).collect();
+    let wanted_list: Vec<&str> = wanted.lines().filter(|l| !l.is_empty()).collect();
+    let parts: Vec<(String, Vec<(u64, &[u8])>)> = if wanted_list
+        .iter()
+        .any(|name| file(&format!("{name}.hashes")).exists())
+    {
+        let mut delta = Vec::new();
+        for name in wanted_list {
+            if file(&format!("{name}.pack")).exists() {
+                continue;
+            }
+            let hashes = text_of(&file(&format!("{name}.hashes")));
+            let part: Vec<(u64, &[u8])> = hashes
+                .lines()
+                .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+                .filter_map(|h| all.get(&h).map(|bytes| (h, &bytes[..])))
+                .collect();
+            delta.push((name.to_owned(), part));
+        }
+        delta
+    } else {
+        let wanted_set: HashSet<&str> = wanted_list.into_iter().collect();
+        parts(&all)
+            .into_iter()
+            .filter(|(name, _)| wanted_set.contains(&name[..]) && !file(&format!("{name}.pack")).exists())
+            .collect()
+    };
     let (total, began) = (parts.iter().map(|p| p.1.len()).sum::<usize>(), Instant::now());
     let done = AtomicUsize::new(0);
     for (name, part) in parts {
@@ -460,4 +802,139 @@ fn work(job: &Job) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    fn write_test_pack(path: &Path, entries: &[(u64, u8, u8, &[u8], &[u8])]) {
+        let mut sorted = entries.to_vec();
+        sorted.sort_by_key(|&(h, s, f, _, _)| (h, s, f));
+        let mut offset = (16 + 56 * sorted.len()) as u64;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"HUSTLER2");
+        bytes.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for &(hash, stage, form, bindings, code) in &sorted {
+            let check = blake3::hash(code);
+            bytes.extend_from_slice(&hash.to_le_bytes());
+            bytes.extend_from_slice(&[stage, form, 0, 0]);
+            bytes.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            bytes.extend_from_slice(&[stage; 16]);
+            bytes.extend_from_slice(&check.as_bytes()[..8]);
+            bytes.extend_from_slice(&(bindings.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            offset += (bindings.len() + code.len()) as u64;
+        }
+        for &(_, _, _, bindings, code) in &sorted {
+            bytes.extend_from_slice(bindings);
+            bytes.extend_from_slice(code);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn job_parses_base_pack_option() {
+        let args = [
+            "game".to_owned(),
+            "out/render.pack".to_owned(),
+            "--base-pack".to_owned(),
+            "live/render.pack".to_owned(),
+            "--threads".to_owned(),
+            "4".to_owned(),
+        ];
+        let job = Job::of(&args).unwrap();
+        assert_eq!(job.base_pack.as_deref(), Some(Path::new("live/render.pack")));
+        assert_eq!(job.threads, 4);
+        assert!(Job::of(&["game".into(), "out.pack".into(), "--base-pack".into()]).is_err());
+    }
+
+    #[test]
+    fn try_incremental_reuses_unchanged_filters_deletions_and_falls_back_on_mismatch() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("shadermaker-inc-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = dir.join("base.pack");
+        let out = dir.join("out.pack");
+        write_test_pack(&base, &[
+            (0x10, 3, 0, b"b10", b"DXBC keep10"),
+            (0x20, 3, 0, b"b20", b"DXBC drop20"),
+        ]);
+
+        let base_meta = PackMeta {
+            core_settings: "sources aaaa1111 loops 4096".to_owned(),
+            pack_len: 2,
+            sun_tiles: BTreeSet::new(),
+            replacements: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            pairs: BTreeMap::new(),
+            programs: BTreeSet::from([0x10, 0x20]),
+        };
+
+        let job = Job {
+            game: dir.join("game"),
+            pack: out.clone(),
+            work: dir.join("work"),
+            cache: None,
+            base_pack: Some(base.clone()),
+            threads: 1,
+        };
+
+        // 1. Missing .meta -> clean fallback (Ok(false)).
+        let mut cur = base_meta.clone();
+        cur.pack_len = 0;
+        assert_eq!(try_incremental(&job, &base, "of", "note\n", false, "", &mut cur), Ok(false));
+
+        // 2. Corrupt .meta -> clean fallback (Ok(false)).
+        std::fs::write(meta::meta_path(&base), "corrupted\n").unwrap();
+        assert_eq!(try_incremental(&job, &base, "of", "note\n", false, "", &mut cur), Ok(false));
+
+        // 3. Write valid .meta, but mismatch core_settings -> clean fallback (Ok(false)).
+        put_synced(&meta::meta_path(&base), base_meta.encode().as_bytes()).unwrap();
+        let mut diff_core = base_meta.clone();
+        diff_core.core_settings = "sources bbbb2222 loops 4096".to_owned();
+        assert_eq!(try_incremental(&job, &base, "of", "note\n", false, "", &mut diff_core), Ok(false));
+
+        // 4. Exact match (0 dirty hashes, 0 changed pairs) -> fast copy/hardlink, Ok(true).
+        let mut same = base_meta.clone();
+        same.pack_len = 0;
+        assert_eq!(try_incremental(&job, &base, "of", "note-same\n", false, "", &mut same), Ok(true));
+        assert_eq!(same.pack_len, 2);
+        assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&base).unwrap());
+        assert_eq!(PackMeta::load(&meta::meta_path(&out)).unwrap(), base_meta);
+        assert_eq!(std::fs::read_to_string(job.note()).unwrap(), "note-same\n");
+
+        // 5. Removal-only diff (0x20 removed from programs) -> filters via join_excluding without spawning work!
+        let out_filtered = dir.join("filtered.pack");
+        let job_filtered = Job { pack: out_filtered.clone(), ..Job::of(&[dir.to_string_lossy().into(), out_filtered.to_string_lossy().into()]).unwrap() };
+        let mut removed = base_meta.clone();
+        removed.programs.remove(&0x20);
+        removed.pack_len = 0;
+        assert_eq!(try_incremental(&job_filtered, &base, "of2", "note-filtered\n", false, "", &mut removed), Ok(true));
+        assert_eq!(removed.pack_len, 1);
+        assert_eq!(packmake::pack_len(&out_filtered), Ok(Some(1)));
+        assert_eq!(PackMeta::load(&meta::meta_path(&out_filtered)).unwrap().pack_len, 1);
+
+        // 6. Corrupt payload in kept entry of base -> join_excluding fails -> clean fallback (Ok(false)).
+        let mut damaged = std::fs::read(&base).unwrap();
+        let pos = damaged.windows(6).position(|w| w == b"keep10").unwrap();
+        damaged[pos] ^= 1;
+        std::fs::write(&base, damaged).unwrap();
+        let out_fb = dir.join("fallback.pack");
+        let job_fb = Job { pack: out_fb.clone(), ..Job::of(&[dir.to_string_lossy().into(), out_fb.to_string_lossy().into()]).unwrap() };
+        let mut removed2 = base_meta.clone();
+        removed2.programs.remove(&0x20);
+        removed2.pack_len = 0;
+        assert_eq!(try_incremental(&job_fb, &base, "of3", "note-fb\n", false, "", &mut removed2), Ok(false));
+        assert!(!out_fb.exists());
+        assert!(!temp_new(&out_fb).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

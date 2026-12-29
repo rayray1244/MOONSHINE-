@@ -70,6 +70,22 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
     }
 }
 
+/// Stable numeric stage ID for `warm-manifest-v3` per-replacement records and
+/// selective invalidation.
+pub(crate) fn stage_id(stage: &str) -> Option<u8> {
+    match stage {
+        "vertex" => Some(0),
+        "pixel" => Some(1),
+        "compute" => Some(2),
+        "mesh" => Some(3),
+        "domain" => Some(4),
+        "hull" => Some(5),
+        "geometry" => Some(6),
+        "amplification" => Some(7),
+        _ => None,
+    }
+}
+
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 struct Binding {
@@ -195,6 +211,14 @@ macro_rules! promotion_contract {
             None,
         ])
     };
+    ($stem:literal, no_cbvs_tuavs) => {
+        ($stem, [
+            None,
+            Some(include_str!(concat!("../../../shaders/replace/", $stem, ".srvs"))),
+            Some(include_str!(concat!("../../../shaders/replace/", $stem, ".tsrvs"))),
+            None,
+        ])
+    };
 }
 
 const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
@@ -208,11 +232,18 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("26cf79a814c4a7c8.compute"),
     promotion_contract!("2862e80ae0bfbd1f.compute"),
     promotion_contract!("2af15279e972b948.pixel", no_tuavs),
+    promotion_contract!("2d0cace65bc05bb2.pixel", no_cbvs_tuavs),
     promotion_contract!("2da4beb386509b77.compute"),
     promotion_contract!("2dc364df5d3278b8.compute"),
     promotion_contract!("2f03a2df10503cef.compute"),
+    promotion_contract!("3084ebdc38f9b9ec.pixel", no_cbvs_tuavs),
+    promotion_contract!("348e1e8c414c7eca.compute"),
     promotion_contract!("34992f2b65a789a5.compute"),
     promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("3711fdad456538a1.pixel", no_tuavs),
+    promotion_contract!("43e24028d4a1faef.pixel", no_tuavs),
+    promotion_contract!("456f02b52910aabc.pixel", no_tuavs),
+    promotion_contract!("47ec43235084505f.pixel", no_tuavs),
     promotion_contract!("481d8caa494c661c.compute"),
     promotion_contract!("488b12f581b37bfc.compute"),
     promotion_contract!("48e74d16cbfa45e3.pixel", no_tuavs),
@@ -252,6 +283,7 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("b2b1ea29bc3987db.compute"),
     promotion_contract!("b3077d23eaff71b8.compute"),
     promotion_contract!("b4939788e50c1ed7.compute"),
+    promotion_contract!("bad01f53f53248e5.compute"),
     promotion_contract!("bba90b2f0ff2eada.compute"),
     promotion_contract!("bc6ca78d5425c179.compute"),
     promotion_contract!("be6ce5d849d51127.compute"),
@@ -263,6 +295,7 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("d9978c76c746d809.compute"),
     promotion_contract!("d9fcb8a4425fc59b.pixel", no_tuavs),
     promotion_contract!("db18772fff8e2c62.compute"),
+    promotion_contract!("db875f50a166bd91.mesh", no_tuavs),
     promotion_contract!("dd1a1a8167ae636e.compute"),
     promotion_contract!("df11dcd012cd7382.compute"),
     promotion_contract!("df3aef23e6df0b24.compute"),
@@ -562,11 +595,11 @@ fn smooth_form(base: &File) -> Option<File> {
 // recalculates this digest. Older packs, custom replacements and other compiler
 // outputs keep the guarded path.
 const STRUCTURED_SHADOW: [u8; 16] = [
-    0x3b, 0xe5, 0xfb, 0x28, 0x14, 0x00, 0x8e, 0x10, 0xc7, 0xf3, 0x89, 0xb5, 0x83, 0x68, 0xc5, 0xd0,
+    0xcd, 0x51, 0xbd, 0x26, 0x4c, 0x77, 0x34, 0x97, 0xbc, 0x5b, 0xda, 0xdc, 0x3d, 0x01, 0x07, 0xe6,
 ];
 
 fn structured_shadow(bytes: &[u8]) -> bool {
-    bytes.len() == 40_632 && bytes[4..20] == STRUCTURED_SHADOW
+    bytes.len() == 41_656 && bytes[4..20] == STRUCTURED_SHADOW
 }
 
 // #4902: pre-v0.9.0 replacements share an 8-bit tile column with the old
@@ -679,11 +712,84 @@ fn files() -> &'static Replacements {
 }
 
 /// A deterministic digest of every active shader replacement (bytes, `.views`,
-/// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
+/// and `.interface`). Kept for compatibility and unit tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
         Some(Ok(files)) => files.identity(crate::host::shadow_od()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
+    }
+}
+
+/// Sorted list of `(hash_u64, stage_id, blake3_16)` for every currently active
+/// (non-retired, hardware-eligible) shader replacement, for `warm-manifest-v3`
+/// per-shader selective invalidation.
+pub(crate) fn active_fingerprints() -> Vec<(u64, u8, [u8; 16])> {
+    match FOLDER.get() {
+        Some(Ok(files)) => files.active_fingerprints(crate::host::shadow_od()),
+        _ => Vec::new(),
+    }
+}
+
+fn hash_active_file(hash: &mut blake3::Hasher, key: ReplacementKey, file: &File, guarded: bool) {
+    if guarded {
+        hash.update(b"nvidia-od");
+        hash.update(&[1]);
+    }
+    hash.update(&key.0.0.to_le_bytes());
+    hash.update(&(key.1.len() as u64).to_le_bytes());
+    hash.update(key.1.as_bytes());
+    hash.update(&(file.bytes.len() as u64).to_le_bytes());
+    hash.update(&file.bytes);
+    hash.update(&[u8::from(file.heap)]);
+    hash.update(&(file.views.len() as u64).to_le_bytes());
+    for v in &file.views {
+        hash.update(&v.slot.to_le_bytes());
+        hash.update(&v.dword.to_le_bytes());
+        hash.update(&[u8::from(v.positions)]);
+    }
+    hash.update(&(file.cbvs.len() as u64).to_le_bytes());
+    for &(b_reg, slot, entry) in &file.cbvs {
+        hash.update(&[b_reg, slot]);
+        hash.update(&entry.to_le_bytes());
+    }
+    hash.update(&(file.srvs.len() as u64).to_le_bytes());
+    for &(t_reg, slot, entry, max_bytes) in &file.srvs {
+        hash.update(&[t_reg, slot]);
+        hash.update(&entry.to_le_bytes());
+        hash.update(&max_bytes.to_le_bytes());
+    }
+    hash.update(&[u8::from(file.srv_shift_dword.is_some())]);
+    hash.update(&file.srv_shift_dword.unwrap_or(0).to_le_bytes());
+    hash.update(&(file.tsrvs.len() as u64).to_le_bytes());
+    for &(t_reg, slot, entry, shape) in &file.tsrvs {
+        hash.update(&[t_reg, slot, shape]);
+        hash.update(&entry.to_le_bytes());
+    }
+    hash.update(&[u8::from(file.tsrv_shift_dword.is_some())]);
+    hash.update(&file.tsrv_shift_dword.unwrap_or(0).to_le_bytes());
+    hash.update(&(file.tuavs.len() as u64).to_le_bytes());
+    for &(u_reg, slot, entry, shape) in &file.tuavs {
+        hash.update(&[u_reg, slot, shape]);
+        hash.update(&entry.to_le_bytes());
+    }
+    match &file.interface {
+        Some(iface) => {
+            hash.update(&[1]);
+            hash.update(&[u8::from(iface.group_base.is_some())]);
+            hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
+            hash.update(&[u8::from(iface.strides)]);
+            hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+            for (words, cmp) in &iface.samplers {
+                for w in words {
+                    hash.update(&w.to_le_bytes());
+                }
+                hash.update(&[u8::from(*cmp)]);
+            }
+        }
+        None => {
+            hash.update(&[0]);
+        }
     }
 }
 
@@ -754,6 +860,7 @@ impl Replacements {
             .as_ref()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn identity(&self, use_od: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         // A replacement for another adapter must not change even the file
@@ -769,68 +876,31 @@ impl Replacements {
         selected.sort_unstable_by_key(|(key, _, _)| (key.0.0, key.1));
         hash.update(&(selected.len() as u64).to_le_bytes());
         for (key, file, guarded) in selected {
-            if guarded {
-                hash.update(b"nvidia-od");
-                hash.update(&[u8::from(file.is_some())]);
-            }
-            let Some(file) = file else { continue };
-            hash.update(&key.0.0.to_le_bytes());
-            hash.update(&(key.1.len() as u64).to_le_bytes());
-            hash.update(key.1.as_bytes());
-            hash.update(&(file.bytes.len() as u64).to_le_bytes());
-            hash.update(&file.bytes);
-            hash.update(&[u8::from(file.heap)]);
-            hash.update(&(file.views.len() as u64).to_le_bytes());
-            for v in &file.views {
-                hash.update(&v.slot.to_le_bytes());
-                hash.update(&v.dword.to_le_bytes());
-                hash.update(&[u8::from(v.positions)]);
-            }
-            hash.update(&(file.cbvs.len() as u64).to_le_bytes());
-            for &(b_reg, slot, entry) in &file.cbvs {
-                hash.update(&[b_reg, slot]);
-                hash.update(&entry.to_le_bytes());
-            }
-            hash.update(&(file.srvs.len() as u64).to_le_bytes());
-            for &(t_reg, slot, entry, max_bytes) in &file.srvs {
-                hash.update(&[t_reg, slot]);
-                hash.update(&entry.to_le_bytes());
-                hash.update(&max_bytes.to_le_bytes());
-            }
-            hash.update(&[u8::from(file.srv_shift_dword.is_some())]);
-            hash.update(&file.srv_shift_dword.unwrap_or(0).to_le_bytes());
-            hash.update(&(file.tsrvs.len() as u64).to_le_bytes());
-            for &(t_reg, slot, entry, shape) in &file.tsrvs {
-                hash.update(&[t_reg, slot, shape]);
-                hash.update(&entry.to_le_bytes());
-            }
-            hash.update(&[u8::from(file.tsrv_shift_dword.is_some())]);
-            hash.update(&file.tsrv_shift_dword.unwrap_or(0).to_le_bytes());
-            hash.update(&(file.tuavs.len() as u64).to_le_bytes());
-            for &(u_reg, slot, entry, shape) in &file.tuavs {
-                hash.update(&[u_reg, slot, shape]);
-                hash.update(&entry.to_le_bytes());
-            }
-            match &file.interface {
-                Some(iface) => {
-                    hash.update(&[1]);
-                    hash.update(&[u8::from(iface.group_base.is_some())]);
-                    hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
-                    hash.update(&[u8::from(iface.strides)]);
-                    hash.update(&(iface.samplers.len() as u64).to_le_bytes());
-                    for (words, cmp) in &iface.samplers {
-                        for w in words {
-                            hash.update(&w.to_le_bytes());
-                        }
-                        hash.update(&[u8::from(*cmp)]);
-                    }
-                }
-                None => {
+            match file {
+                Some(file) => hash_active_file(&mut hash, key, file, guarded),
+                None if guarded => {
+                    hash.update(b"nvidia-od");
                     hash.update(&[0]);
                 }
+                None => {}
             }
         }
         *hash.finalize().as_bytes()
+    }
+
+    fn active_fingerprints(&self, use_od: bool) -> Vec<(u64, u8, [u8; 16])> {
+        let mut out = Vec::with_capacity(self.files.len());
+        for &key in self.files.keys() {
+            let Some(file) = self.active(key, use_od) else { continue };
+            let Some(stage) = stage_id(key.1) else { continue };
+            let guarded = self.needs_sidecar(key, use_od);
+            let mut hash = blake3::Hasher::new();
+            hash_active_file(&mut hash, key, file, guarded);
+            let digest: [u8; 16] = hash.finalize().as_bytes()[..16].try_into().unwrap();
+            out.push((key.0.0, stage, digest));
+        }
+        out.sort_unstable_by_key(|&(hash, stage, _)| (hash, stage));
+        out
     }
 }
 
@@ -2339,8 +2409,8 @@ mod tests {
         // Pin both DXC 1.8.2502.11 release fixtures independently of the
         // selection logic. A stale allowlist must fail the structured case.
         match normal.bytes.len() {
-            40_632 => {
-                assert_eq!(normal.bytes[4..20], 0x3be5fb2814008e10c7f389b58368c5d0u128.to_be_bytes());
+            41_656 => {
+                assert_eq!(normal.bytes[4..20], 0xcd51bd264c773497bc5bdadc3d0107e6u128.to_be_bytes());
                 assert_eq!(guarded.expect("structured shader").path, normal.path);
                 assert_eq!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
                 assert!(replacements.shadow_od.get().is_none());
@@ -2516,7 +2586,7 @@ mod tests {
         );
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
-        base.bytes.resize(40_632, 0);
+        base.bytes.resize(41_656, 0);
         base.bytes[4..20].copy_from_slice(&super::STRUCTURED_SHADOW);
         assert!(std::ptr::eq(
             structured.active(SHADOW, true).unwrap(),
@@ -2977,5 +3047,47 @@ mod tests {
             assert!(!host_road.root_srvs.contains(&SLOT_SHIFTS));
             assert!(host_road.root_dwords() <= 36, "d4f7cbbb root_dwords = {}", host_road.root_dwords());
         }
+    }
+
+    #[test]
+    fn active_fingerprints_are_sorted_filtered_and_per_shader() {
+        let k1 = (ReplacementHash(0x2000), "pixel");
+        let k2 = (ReplacementHash(0x1000), "compute");
+        let k3 = (ReplacementHash(0x1000), "vertex");
+        let mut f1 = test_file(1);
+        f1.heap = true;
+        let f2 = test_file(2);
+        let f3 = test_file(3);
+        let folder = Replacements {
+            files: [(k1, f1), (k2, f2), (k3, f3), (super::SHADOW_CB, test_file(7))].into(),
+            shadow_od: OnceLock::new(),
+            smooth: OnceLock::new(),
+        };
+        // Normal host: SHADOW_CB is active; fingerprints are sorted by (hash, stage_id).
+        let normal = folder.active_fingerprints(false);
+        assert_eq!(normal.len(), 4);
+        assert!(normal.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)));
+        assert_eq!(normal[0].0, 0x1000);
+        assert_eq!(normal[0].1, super::stage_id("vertex").unwrap());
+        assert_eq!(normal[1].0, 0x1000);
+        assert_eq!(normal[1].1, super::stage_id("compute").unwrap());
+        assert_eq!(normal[2].0, 0x2000);
+        assert_eq!(normal[2].1, super::stage_id("pixel").unwrap());
+        assert_eq!(normal[3].0, super::SHADOW_CB.0.0);
+
+        // Blackwell -Od host: SHADOW_CB is skipped, others keep identical digests.
+        let guarded = folder.active_fingerprints(true);
+        assert_eq!(guarded.len(), 3);
+        assert_eq!(&guarded[..], &normal[..3]);
+
+        // Editing 1 replacement changes only that entry's 16-byte digest.
+        let mut edited = folder;
+        edited.files.get_mut(&k1).unwrap().bytes.push(99);
+        let after = edited.active_fingerprints(false);
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[0], normal[0]);
+        assert_eq!(after[1], normal[1]);
+        assert_ne!(after[2].2, normal[2].2);
+        assert_eq!(after[3], normal[3]);
     }
 }

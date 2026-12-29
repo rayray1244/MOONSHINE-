@@ -29,38 +29,48 @@
 //! only pipelines made for their blob alone are passed over, and one that a
 //! draw asks for is always described.
 //!
-//! Each `warm-manifest-v2-<identity>.bin` beside the blobs holds [`MAGIC`], the
-//! identity (32 bytes), then records in strictly increasing key order. Each
-//! record pairs a 16-byte title pipeline key with a 16-byte blob name. The
-//! final 32 bytes are the BLAKE3 digest of the header and all records. A
-//! damaged manifest is discarded in full because even an incorrect name can
-//! refer to a usable blob for a different pipeline. When entries change,
-//! `super::blobs::save_created` publishes the whole file by atomic rename.
+//! Each `warm-manifest-v3-<base_identity>.bin` beside the blobs holds [`MAGIC`]
+//! (`VICMAN03`), the 32-byte `base_identity`, the 32-byte `code_digest`, the
+//! 4-byte `postfx` strip flags, sorted per-replacement `(hash, stage_id, digest)`
+//! fingerprints, then sorted `(title_key, blob_name)` records, followed by a
+//! trailing 32-byte BLAKE3 digest over all preceding bytes. Legacy
+//! `warm-manifest-v2-*` files are left untouched for downgrades and decoded
+//! alongside v3 by `cache_gc` (`decode_any_blobs`). Editing 1–5 shader
+//! replacements or toggling postfx invalidates ONLY affected pipelines; a
+//! `code_digest` change carries entries forward under amplified `Trial`
+//! verification rather than wiping the cache up front.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
 //! off; `verify` makes each pipeline the manifest would pass over anyway and
 //! warns of an entry whose name differs. Any other value warns and is on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use larp_shader::emit::Strips;
 
-const FILE_PREFIX: &str = "warm-manifest-v2-";
+const FILE_PREFIX: &str = "warm-manifest-v3-";
 /// Keep a few configurations across upgrades without accumulating a file per executable forever.
 const KEEP_MANIFESTS: usize = 8;
-const MAGIC: &[u8; 8] = b"VICMAN02";
+const MAGIC: &[u8; 8] = b"VICMAN03";
+const V2_MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v2";
+const VERSION: &[u8] = b"warm-manifest-v3";
 const IDENTITY: usize = 32;
-const HEADER: usize = MAGIC.len() + IDENTITY;
+/// Magic + 32-byte base_identity prefix shared by both v2 and v3 headers.
+const HEADER_PREFIX: usize = MAGIC.len() + IDENTITY;
+/// Fixed part of the VICMAN03 header:
+/// `magic[8] + base_identity[32] + code_digest[32] + postfx[4] + rep_count[4]`.
+const V3_FIXED_HEADER: usize = MAGIC.len() + IDENTITY + 32 + 4 + 4;
+/// Size of one per-replacement fingerprint record: `hash_u64[8] + stage_id[1] + rep_digest[16]`.
+const REP_RECORD: usize = 8 + 1 + 16;
 const RECORD: usize = 32;
 /// The digest of the sources a blob's name follows from (`build.rs`).
 const PIPELINE_CODE: &str = env!("LARP_PIPELINE_CODE");
@@ -80,9 +90,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VIEW_AGE",
     // These waits affect command recording only, never the pipeline description.
     "LARP_RTAS_COPY_BARRIER",
-    // Profile storage is independent of pipeline descriptions. The actual
-    // post-processing settings are hashed separately in identity_now.
+    // Profile, game, and cache paths are independent of pipeline descriptions.
+    // Active replacements and post-processing strips are tracked per-shader in
+    // the VICMAN03 header so edits or folder moves never wipe unrelated entries.
     "LARP_DATA_DIR",
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_DEPTH_OF_FIELD",
+    "LARP_VIGNETTE",
+    "LARP_DARK_EDGES",
+    "LARP_HEAT_HAZE",
     "LARP_LOADED_DETILE",
     "LARP_SDL",
     "LARP_UPLOAD_ARENA_SHARED",
@@ -590,23 +608,55 @@ pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
 type Entries = HashMap<[u8; 16], [u8; 16]>;
+type RepFingerprint = (u64, u8, [u8; 16]);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeaderMeta {
+    code_digest: [u8; 32],
+    postfx: Strips,
+    rep_fingerprints: Vec<RepFingerprint>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DecodedV3 {
+    header: HeaderMeta,
+    entries: Entries,
+}
 
 struct Loaded {
     generation: u64,
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    current_header: HeaderMeta,
+    /// Present when the on-disk header differed on load (code digest,
+    /// replacements, or postfx), so mid-startup flushes never prematurely
+    /// claim the upgraded header before startup drains cleanly.
+    saved_header: Option<HeaderMeta>,
+    /// `(hash_u64, stage_id)` of replacements added, removed, or edited since
+    /// the manifest was written.
+    dirty_shaders: HashSet<(u64, u8)>,
+    /// Screen effects whose toggle state changed since the manifest was written.
+    changed_postfx: Strips,
+    /// Memoized `postfx_strips_for(&container, changed_postfx).any()` per shader hash.
+    postfx_cache: Mutex<HashMap<u64, bool>>,
+    /// True when `saved.code_digest != current_code_digest` and non-empty
+    /// entries were carried forward under amplified `Trial` verification.
+    carry_forward: bool,
     state: Mutex<State>,
     trial: Trial,
     trimmed: Once,
 }
 
 /// Checks a sample of the manifest in every run: the first
-/// [`Trial::FIRST`] entries asked for and one in 256 of the rest, spread over
-/// the whole startup queue by their keys. Each run takes others.
-#[derive(Default)]
+/// [`Trial::FIRST`] entries asked for and one in 256 of the rest (or
+/// [`Trial::AMPLIFIED_FIRST`] and one in 128 when carrying forward across a
+/// `code_digest` change), spread over the whole startup queue by their keys.
+/// Each run takes others.
 struct Trial {
-    /// The first byte of the keys this run checks.
+    first: u64,
+    mask: u8,
+    /// The masked first byte of the keys this run checks.
     slice: u8,
     asked: AtomicU64,
     checked: AtomicU64,
@@ -615,17 +665,40 @@ struct Trial {
     dropped: AtomicBool,
 }
 
+impl Default for Trial {
+    fn default() -> Self {
+        Self {
+            first: Self::FIRST,
+            mask: Self::NORMAL_MASK,
+            slice: 0,
+            asked: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
+            wrong: AtomicU64::new(0),
+            dropped: AtomicBool::new(false),
+        }
+    }
+}
+
 impl Trial {
     const FIRST: u64 = 64;
+    const AMPLIFIED_FIRST: u64 = 128;
+    const NORMAL_MASK: u8 = 0xff;
+    const AMPLIFIED_MASK: u8 = 0x7f;
 
-    fn new() -> Self {
+    fn new(amplified: bool) -> Self {
         let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos());
-        Self { slice: blake3::hash(&now.to_le_bytes()).as_bytes()[0], ..Self::default() }
+        let byte = blake3::hash(&now.to_le_bytes()).as_bytes()[0];
+        let (first, mask) = if amplified {
+            (Self::AMPLIFIED_FIRST, Self::AMPLIFIED_MASK)
+        } else {
+            (Self::FIRST, Self::NORMAL_MASK)
+        };
+        Self { first, mask, slice: byte & mask, ..Self::default() }
     }
 
     fn takes(&self, key: &str) -> bool {
-        self.asked.fetch_add(1, Ordering::Relaxed) < Self::FIRST
-            || hex16(key).is_some_and(|key| key[0] == self.slice)
+        self.asked.fetch_add(1, Ordering::Relaxed) < self.first
+            || hex16(key).is_some_and(|key| (key[0] & self.mask) == self.slice)
     }
 
     /// Counts a checked entry. Whether the manifest is of other code: at
@@ -640,8 +713,21 @@ impl Trial {
 
 struct State {
     entries: Entries,
-    /// Changed since the file was read or written.
-    dirty: bool,
+    /// Keys already re-described in this run when selective invalidation is active.
+    refreshed: HashSet<[u8; 16]>,
+    /// Entries changed since the file was read or written.
+    entries_dirty: bool,
+    /// Whether `current_header` is safe to publish (header matched on load, no
+    /// saved file existed, `Trial` dropped old entries, or startup finished).
+    header_promoted: bool,
+    /// Whether the file on disk still needs `current_header` written.
+    header_dirty: bool,
+}
+
+impl State {
+    fn needs_flush(&self) -> bool {
+        self.entries_dirty || (self.header_promoted && self.header_dirty)
+    }
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
@@ -650,6 +736,54 @@ static FLUSHING: Mutex<()> = Mutex::new(());
 
 fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn code_digest() -> [u8; 32] {
+    *blake3::Hash::from_hex(PIPELINE_CODE)
+        .expect("LARP_PIPELINE_CODE is a 64-char BLAKE3 hex digest")
+        .as_bytes()
+}
+
+fn encode_postfx(s: Strips) -> [u8; 4] {
+    [u8::from(s.vignette), u8::from(s.gradient), u8::from(s.dof), u8::from(s.heat_haze)]
+}
+
+fn decode_postfx(bytes: [u8; 4]) -> Option<Strips> {
+    if bytes.iter().any(|&b| b > 1) {
+        return None;
+    }
+    Some(Strips {
+        vignette: bytes[0] != 0,
+        gradient: bytes[1] != 0,
+        dof: bytes[2] != 0,
+        heat_haze: bytes[3] != 0,
+    })
+}
+
+fn strips_diff(a: Strips, b: Strips) -> Strips {
+    Strips {
+        vignette: a.vignette != b.vignette,
+        gradient: a.gradient != b.gradient,
+        dof: a.dof != b.dof,
+        heat_haze: a.heat_haze != b.heat_haze,
+    }
+}
+
+fn diff_replacements(saved: &[RepFingerprint], current: &[RepFingerprint]) -> HashSet<(u64, u8)> {
+    let saved_map: HashMap<(u64, u8), [u8; 16]> = saved.iter().map(|&(h, s, d)| ((h, s), d)).collect();
+    let current_map: HashMap<(u64, u8), [u8; 16]> = current.iter().map(|&(h, s, d)| ((h, s), d)).collect();
+    let mut dirty = HashSet::new();
+    for (&k, &digest) in &saved_map {
+        if current_map.get(&k) != Some(&digest) {
+            dirty.insert(k);
+        }
+    }
+    for (&k, &digest) in &current_map {
+        if saved_map.get(&k) != Some(&digest) {
+            dirty.insert(k);
+        }
+    }
+    dirty
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -673,12 +807,15 @@ pub(crate) fn load() {
         return;
     }
     let generation = larp_shader::emit::settings_generation();
-    let Some(identity) = identity_now(dir) else { return };
-    let (loaded, found) = load_from(dir, identity, mode);
+    let Some((identity, current_header)) = identity_now(dir) else { return };
+    let (loaded, found) = load_from(dir, identity, current_header, mode);
     if generation != loaded.generation || !crate::shader_cache::check_warm_index() {
         return;
     }
     let count = state(&loaded).entries.len();
+    let dirty_reps = loaded.dirty_shaders.len();
+    let changed_postfx = loaded.changed_postfx;
+    let carry_forward = loaded.carry_forward;
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -690,6 +827,9 @@ pub(crate) fn load() {
         tracing::info!(
             entries = count,
             file = found,
+            dirty_replacements = dirty_reps,
+            postfx_changed = changed_postfx.any(),
+            carry_forward,
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
@@ -708,19 +848,24 @@ fn manifest_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
 }
 
 /// Rebuild missing or invalid manifests from the usual pipeline descriptions.
-/// Leave both forms of unchecked v1 manifest untouched for downgrades.
-fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'static str) {
+/// Leave older v1 and v2 manifests untouched for downgrades.
+fn load_from(
+    dir: &Path,
+    identity: [u8; IDENTITY],
+    current_header: HeaderMeta,
+    mode: Mode,
+) -> (Loaded, &'static str) {
     let path = manifest_path(dir, &identity);
     let read = match std::fs::read(&path) {
-        Ok(bytes) => decode(&bytes, &identity).ok_or("invalid manifest"),
+        Ok(bytes) => decode_v3(&bytes, &identity).ok_or("invalid manifest"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err("none"),
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
             Err("unreadable")
         }
     };
-    let (entries, found) = match read {
-        Ok(entries) => {
+    let (entries, saved_header, dirty_shaders, changed_postfx, carry_forward, found) = match read {
+        Ok(decoded) => {
             // A fully warm configuration can run for months without a
             // checkpoint. Count a successful load for retention too, once
             // per process. Read-only caches remain usable.
@@ -729,18 +874,61 @@ fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'sta
             {
                 let _ = file.set_modified(std::time::SystemTime::now());
             }
-            (entries, "current")
+            let code_changed = decoded.header.code_digest != current_header.code_digest;
+            let dirty_shaders = diff_replacements(
+                &decoded.header.rep_fingerprints,
+                &current_header.rep_fingerprints,
+            );
+            let changed_postfx = strips_diff(decoded.header.postfx, current_header.postfx);
+            let header_changed = code_changed || !dirty_shaders.is_empty() || changed_postfx.any();
+            let carry_forward = code_changed && !decoded.entries.is_empty();
+            let found = if !header_changed {
+                "current"
+            } else if carry_forward {
+                "carry-forward"
+            } else {
+                "selective"
+            };
+            (
+                decoded.entries,
+                header_changed.then_some(decoded.header),
+                dirty_shaders,
+                changed_postfx,
+                carry_forward,
+                found,
+            )
         }
-        Err(reason) => (Entries::new(), reason),
+        Err(reason) => (
+            Entries::new(),
+            None,
+            HashSet::new(),
+            Strips::default(),
+            false,
+            reason,
+        ),
     };
-    let state = Mutex::new(State { entries, dirty: false });
+    let header_dirty = saved_header.is_some();
+    let header_promoted = saved_header.is_none() || entries.is_empty();
+    let state = Mutex::new(State {
+        entries,
+        refreshed: HashSet::new(),
+        entries_dirty: false,
+        header_promoted,
+        header_dirty,
+    });
     let loaded = Loaded {
         generation: larp_shader::emit::settings_generation(),
         mode,
         path,
         identity,
+        current_header,
+        saved_header,
+        dirty_shaders,
+        changed_postfx,
+        postfx_cache: Mutex::new(HashMap::new()),
+        carry_forward,
         state,
-        trial: Trial::new(),
+        trial: Trial::new(carry_forward),
         trimmed: Once::new(),
     };
     (loaded, found)
@@ -765,12 +953,107 @@ pub(crate) fn mode() -> Mode {
     active().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
-/// The blob's name the manifest has for the title pipeline with `key`.
+/// Returns whether a shader (by `(hash, stage)` or container bytes when postfx
+/// toggled) requires its pipeline to be re-described rather than skipped.
+fn shader_is_dirty(loaded: &Loaded, hash: &str, stage: &str, container: &[u8]) -> bool {
+    let hash_u64 = u64::from_str_radix(hash, 16).ok();
+    if !loaded.dirty_shaders.is_empty() {
+        match (hash_u64, crate::shader_replace::stage_id(stage)) {
+            (Some(h), Some(stage_id)) if loaded.dirty_shaders.contains(&(h, stage_id)) => return true,
+            (None, _) | (_, None) => return true,
+            _ => {}
+        }
+    }
+    if loaded.changed_postfx.any() {
+        if let Some(h) = hash_u64 {
+            let cache = loaded.postfx_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&affected) = cache.get(&h) {
+                return affected;
+            }
+            drop(cache);
+            let affected = larp_shader::emit::postfx_strips_for(container, loaded.changed_postfx).any();
+            loaded
+                .postfx_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(h, affected);
+            return affected;
+        }
+        return larp_shader::emit::postfx_strips_for(container, loaded.changed_postfx).any();
+    }
+    false
+}
+
+fn expected_for_loaded<'a>(
+    loaded: &Loaded,
+    key: &str,
+    shaders: impl IntoIterator<Item = (&'a str, &'a str, &'a [u8])>,
+) -> Option<String> {
+    let key_bytes = hex16(key)?;
+    if !loaded.dirty_shaders.is_empty() || loaded.changed_postfx.any() {
+        let mut is_dirty = false;
+        for (hash, stage, container) in shaders {
+            if shader_is_dirty(loaded, hash, stage, container) {
+                is_dirty = true;
+                break;
+            }
+        }
+        if is_dirty {
+            let mut st = state(loaded);
+            if !st.refreshed.contains(&key_bytes) {
+                if st.entries.remove(&key_bytes).is_some() {
+                    st.entries_dirty = true;
+                }
+                return None;
+            }
+            return st.entries.get(&key_bytes).map(to_hex);
+        }
+    }
+    let name = *state(loaded).entries.get(&key_bytes)?;
+    Some(to_hex(&name))
+}
+
+/// The blob's name the manifest has for the title pipeline with `key` and
+/// `shaders`, invalidating selectively when any shader in the pipeline was
+/// affected by a replacement edit or postfx toggle.
+pub(crate) fn expected_for(key: &str, shaders: &[Arc<super::Shader>]) -> Option<String> {
+    let loaded = active()?;
+    expected_for_loaded(
+        loaded,
+        key,
+        shaders
+            .iter()
+            .map(|s| (s.hash.as_str(), s.stage, s.container.as_slice())),
+    )
+}
+
+/// The blob's name the manifest has for the title pipeline with `key` (when
+/// the caller does not have the pipeline's shaders handy, e.g. offline
+/// `drawn_shaders_to_prepare`). Conservatively returns `None` if selective
+/// shader/postfx invalidation is pending and `key` has not yet been refreshed.
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = active()?;
-    let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
+    let key_bytes = hex16(key)?;
+    let st = state(loaded);
+    if (!loaded.dirty_shaders.is_empty() || loaded.changed_postfx.any()) && !st.refreshed.contains(&key_bytes) {
+        return None;
+    }
+    let name = *st.entries.get(&key_bytes)?;
     Some(to_hex(&name))
+}
+
+fn note_loaded(loaded: &Loaded, key: &str, name: Option<&str>, run_own: bool) {
+    let mut st = state(loaded);
+    if described_into(&mut st.entries, key, name, run_own) {
+        st.entries_dirty = true;
+    }
+    if (!loaded.dirty_shaders.is_empty() || loaded.changed_postfx.any())
+        && !run_own
+        && name.and_then(hex16).is_some()
+        && let Some(key_bytes) = hex16(key)
+    {
+        st.refreshed.insert(key_bytes);
+    }
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -781,10 +1064,7 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = active() else { return };
-    let mut state = state(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
-        state.dirty = true;
-    }
+    note_loaded(loaded, key, name.as_deref(), run_own);
 }
 
 /// [`note`] in `entries`; whether that changed them.
@@ -804,9 +1084,9 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
     let (Some(loaded), Some(key)) = (active(), hex16(key)) else { return };
-    let mut state = state(loaded);
-    if state.entries.remove(&key).is_some() {
-        state.dirty = true;
+    let mut st = state(loaded);
+    if st.entries.remove(&key).is_some() {
+        st.entries_dirty = true;
     }
 }
 
@@ -819,21 +1099,20 @@ pub(crate) fn tried(decision: Warm, key: &str) -> Warm {
     decision
 }
 
-/// Whether the name the pipeline with `key` was described under (`actual`)
-/// is the one the manifest has; a mismatch is counted and said. Drops every
-/// entry once the [`Trial`] fails.
-pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool {
+fn verified_on(loaded: &Loaded, key: &str, expected: &str, actual: Option<&str>) -> bool {
     let right = actual == Some(expected);
-    if let Some(loaded) = active()
-        && loaded.mode == Mode::On
+    if loaded.mode == Mode::On
         && loaded.trial.fails(right)
         // Once: workers go on to note the right names.
         && !loaded.trial.dropped.swap(true, Ordering::Relaxed)
     {
-        let mut state = state(loaded);
-        let entries = std::mem::take(&mut state.entries).len();
-        state.dirty = true;
-        drop(state);
+        let mut st = state(loaded);
+        let entries = std::mem::take(&mut st.entries).len();
+        st.refreshed.clear();
+        st.header_promoted = true;
+        st.header_dirty = true;
+        st.entries_dirty = true;
+        drop(st);
         tracing::warn!(entries, "pipeline warm manifest: its names are not this build's, made anew");
     }
     if right {
@@ -851,10 +1130,49 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
     false
 }
 
-/// A change of the pipeline code can rebuild the manifest entirely from existing
-/// blobs. Neither new blob writes nor new title creations are required.
+/// Whether the name the pipeline with `key` was described under (`actual`)
+/// is the one the manifest has; a mismatch is counted and said. Drops every
+/// entry once the [`Trial`] fails.
+pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool {
+    if let Some(loaded) = active() {
+        return verified_on(loaded, key, expected, actual);
+    }
+    actual == Some(expected)
+}
+
+fn promote_header(loaded: &Loaded) {
+    if loaded.trial.dropped.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut st = state(loaded);
+    if st.header_promoted {
+        return;
+    }
+    // Carry-forward across a code_digest change requires at least one verified
+    // trial sample (unless empty or Verify mode) before upgrading the header.
+    if loaded.carry_forward
+        && loaded.mode == Mode::On
+        && !st.entries.is_empty()
+        && loaded.trial.checked.load(Ordering::Relaxed) == 0
+    {
+        return;
+    }
+    st.header_promoted = true;
+}
+
+/// Called once startup finishes draining (`make::progress`, right before
+/// `blobs::startup_drained`): promotes carried-forward / selectively
+/// invalidated headers so the checkpoint updates `code_digest`, `postfx`, and
+/// `rep_fingerprints` on disk.
+pub(crate) fn startup_finished() {
+    let Some(loaded) = active() else { return };
+    promote_header(loaded);
+}
+
+/// A change of the pipeline code or header metadata can rebuild or upgrade the
+/// manifest entirely from existing blobs.
 pub(super) fn waiting() -> bool {
-    active().is_some_and(|loaded| state(loaded).dirty)
+    active().is_some_and(|loaded| state(loaded).needs_flush())
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
@@ -867,10 +1185,10 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     // until then nothing may be collected as unlisted.
     let drained = crate::cache_gc::ready() && !loaded.trial.dropped.load(Ordering::Relaxed);
     let result = flush_loaded(loaded);
-    if drained && !matches!(result, Some(Err(_))) && !state(loaded).dirty {
+    if drained && !matches!(result, Some(Err(_))) && !state(loaded).needs_flush() {
         // A no-op checkpoint can be a fully warm start. GC independently
         // requires this exact snapshot to exist and verify on disk.
-        crate::cache_gc::schedule(&loaded.path, decode, write_whole, || {
+        crate::cache_gc::schedule(&loaded.path, decode_any_blobs, write_whole, || {
             active().is_some() && super::blobs::gc_idle()
         }, super::blobs::gc_removed);
     }
@@ -879,16 +1197,28 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let (count, mut bytes) = {
-        let mut state = state(loaded);
-        if !state.dirty {
+    let (count, prev_dirty, mut bytes, entries_offset) = {
+        let mut st = state(loaded);
+        if !st.needs_flush() {
             return None;
         }
-        state.dirty = false;
-        let entries = state.entries.iter().map(|(k, v)| (*k, *v));
-        (entries.len(), snapshot(&loaded.identity, entries))
+        let header = if st.header_promoted {
+            &loaded.current_header
+        } else {
+            loaded.saved_header.as_ref().unwrap_or(&loaded.current_header)
+        };
+        let was_entries_dirty = st.entries_dirty;
+        let was_header_dirty = st.header_dirty;
+        let promoted = st.header_promoted;
+        st.entries_dirty = false;
+        if promoted {
+            st.header_dirty = false;
+        }
+        let entries = st.entries.iter().map(|(k, v)| (*k, *v));
+        let (bytes, entries_offset) = snapshot(&loaded.identity, header, entries);
+        (st.entries.len(), (was_entries_dirty, was_header_dirty, promoted), bytes, entries_offset)
     };
-    finish_snapshot(&mut bytes);
+    finish_snapshot(&mut bytes, entries_offset);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
             loaded.trimmed.call_once(|| trim_manifests(&loaded.path));
@@ -901,23 +1231,33 @@ fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
             Some(Ok(count))
         }
         Err(e) => {
-            state(loaded).dirty = true;
+            let mut st = state(loaded);
+            if prev_dirty.0 {
+                st.entries_dirty = true;
+            }
+            if prev_dirty.1 && prev_dirty.2 {
+                st.header_dirty = true;
+            }
             Some(Err(e))
         }
     }
 }
 
-/// Retention only needs to recognize our own files. Reuse also requires the digest.
-fn matches_header(header: &[u8; HEADER], identity: &[u8; IDENTITY]) -> bool {
+/// Retention only needs to recognize our own v3 files. Reuse also requires the digest.
+fn matches_v3_prefix(header: &[u8; HEADER_PREFIX], identity: &[u8; IDENTITY]) -> bool {
     header.starts_with(MAGIC) && header[MAGIC.len()..] == identity[..]
 }
 
-/// Verify the entire snapshot before trusting any mapping.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+fn matches_v2_header(header: &[u8; HEADER_PREFIX], identity: &[u8; IDENTITY]) -> bool {
+    header.starts_with(V2_MAGIC) && header[V2_MAGIC.len()..] == identity[..]
+}
+
+/// Verify an entire `VICMAN02` snapshot before trusting any mapping (for GC).
+fn decode_v2(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
-    let (header, payload) = body.split_first_chunk::<HEADER>()?;
+    let (header, payload) = body.split_first_chunk::<HEADER_PREFIX>()?;
     let (records, tail) = payload.as_chunks::<RECORD>();
-    if !matches_header(header, identity) || !tail.is_empty() || blake3::hash(body).as_bytes() != digest {
+    if !matches_v2_header(header, identity) || !tail.is_empty() || blake3::hash(body).as_bytes() != digest {
         return None;
     }
     let mut entries = Entries::with_capacity(records.len());
@@ -933,29 +1273,116 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     Some(entries)
 }
 
-/// Copy the records directly into the file buffer while holding the state lock.
-/// Allocate the digest space now so we can finish the snapshot in place.
+/// Verify an entire `VICMAN03` snapshot before trusting its header or entries.
+fn decode_v3(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<DecodedV3> {
+    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
+    let (fixed, rest) = body.split_first_chunk::<V3_FIXED_HEADER>()?;
+    if &fixed[..8] != MAGIC || &fixed[8..40] != identity {
+        return None;
+    }
+    if blake3::hash(body).as_bytes() != digest {
+        return None;
+    }
+    let code_digest: [u8; 32] = fixed[40..72].try_into().ok()?;
+    let postfx = decode_postfx(fixed[72..76].try_into().ok()?)?;
+    let rep_count = u32::from_le_bytes(fixed[76..80].try_into().ok()?) as usize;
+    let rep_bytes_len = rep_count.checked_mul(REP_RECORD)?;
+    let (rep_bytes, after_reps) = rest.split_at_checked(rep_bytes_len)?;
+    let (entry_count_bytes, entry_bytes) = after_reps.split_first_chunk::<4>()?;
+    let entry_count = u32::from_le_bytes(*entry_count_bytes) as usize;
+    let expected_entry_bytes = entry_count.checked_mul(RECORD)?;
+    if entry_bytes.len() != expected_entry_bytes {
+        return None;
+    }
+
+    let mut rep_fingerprints = Vec::with_capacity(rep_count);
+    let mut prev_rep: Option<(u64, u8)> = None;
+    for chunk in rep_bytes.chunks_exact(REP_RECORD) {
+        let hash = u64::from_le_bytes(chunk[0..8].try_into().ok()?);
+        let stage_id = chunk[8];
+        let rep_digest: [u8; 16] = chunk[9..25].try_into().ok()?;
+        if prev_rep.is_some_and(|last| last >= (hash, stage_id)) {
+            return None;
+        }
+        prev_rep = Some((hash, stage_id));
+        rep_fingerprints.push((hash, stage_id, rep_digest));
+    }
+
+    let (records, tail) = entry_bytes.as_chunks::<RECORD>();
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut entries = Entries::with_capacity(entry_count);
+    let mut prev_key: Option<&[u8; 16]> = None;
+    for record in records {
+        let (key, name) = record.split_first_chunk::<16>()?;
+        if prev_key.is_some_and(|last| last >= key) {
+            return None;
+        }
+        prev_key = Some(key);
+        entries.insert(*key, name.try_into().ok()?);
+    }
+
+    Some(DecodedV3 {
+        header: HeaderMeta { code_digest, postfx, rep_fingerprints },
+        entries,
+    })
+}
+
+/// Decodes either a `VICMAN03` (`warm-manifest-v3-*`) or legacy `VICMAN02`
+/// (`warm-manifest-v2-*`) manifest into its live `(title_key -> blob_name)` map
+/// for `cache_gc`.
+pub(crate) fn decode_any_blobs(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+    if bytes.starts_with(MAGIC) {
+        decode_v3(bytes, identity).map(|decoded| decoded.entries)
+    } else if bytes.starts_with(V2_MAGIC) {
+        decode_v2(bytes, identity)
+    } else {
+        None
+    }
+}
+
+/// Copy the header and records directly into the file buffer while holding the
+/// state lock. Allocate the digest space now so we can finish the snapshot in place.
 fn snapshot(
     identity: &[u8; IDENTITY],
+    header: &HeaderMeta,
     entries: impl ExactSizeIterator<Item = ([u8; 16], [u8; 16])>,
-) -> Vec<u8> {
-    let end = HEADER + entries.len() * RECORD;
+) -> (Vec<u8>, usize) {
+    let mut reps = header.rep_fingerprints.clone();
+    reps.sort_unstable_by_key(|&(h, s, _)| (h, s));
+    reps.dedup_by_key(|(h, s, _)| (*h, *s));
+    let rep_count = u32::try_from(reps.len()).expect("replacement fingerprint count fits in u32");
+    let entry_count = u32::try_from(entries.len()).expect("manifest entry count fits in u32");
+    let entries_offset = V3_FIXED_HEADER + reps.len() * REP_RECORD + 4;
+    let end = entries_offset + entries.len() * RECORD;
     let mut bytes = vec![0; end + blake3::OUT_LEN];
     bytes[..MAGIC.len()].copy_from_slice(MAGIC);
-    bytes[MAGIC.len()..HEADER].copy_from_slice(identity);
-    let (records, _) = bytes[HEADER..end].as_chunks_mut::<RECORD>();
+    bytes[MAGIC.len()..HEADER_PREFIX].copy_from_slice(identity);
+    bytes[40..72].copy_from_slice(&header.code_digest);
+    bytes[72..76].copy_from_slice(&encode_postfx(header.postfx));
+    bytes[76..80].copy_from_slice(&rep_count.to_le_bytes());
+    let mut pos = V3_FIXED_HEADER;
+    for (hash, stage_id, rep_digest) in reps {
+        bytes[pos..pos + 8].copy_from_slice(&hash.to_le_bytes());
+        bytes[pos + 8] = stage_id;
+        bytes[pos + 9..pos + 25].copy_from_slice(&rep_digest);
+        pos += REP_RECORD;
+    }
+    bytes[pos..pos + 4].copy_from_slice(&entry_count.to_le_bytes());
+    let (records, _) = bytes[entries_offset..end].as_chunks_mut::<RECORD>();
     for (record, (key, name)) in records.iter_mut().zip(entries) {
         record[..16].copy_from_slice(&key);
         record[16..].copy_from_slice(&name);
     }
-    bytes
+    (bytes, entries_offset)
 }
 
-/// Sort and hash after releasing the state lock. Reading each unique key
-/// as big-endian preserves the v2 byte order without comparing blob names.
-fn finish_snapshot(bytes: &mut [u8]) {
+/// Sort entries and hash after releasing the state lock. Reading each unique key
+/// as big-endian preserves the byte order without comparing blob names.
+fn finish_snapshot(bytes: &mut [u8], entries_offset: usize) {
     let (body, digest) = bytes.split_at_mut(bytes.len() - blake3::OUT_LEN);
-    let (records, tail) = body[HEADER..].as_chunks_mut::<RECORD>();
+    let (records, tail) = body[entries_offset..].as_chunks_mut::<RECORD>();
     debug_assert!(tail.is_empty());
     records.sort_unstable_by_key(|record| u128::from_be_bytes(*record.first_chunk().unwrap()));
     digest.copy_from_slice(blake3::hash(body).as_bytes());
@@ -982,7 +1409,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Best effort after the first successful publication. Keep this file and
 /// the most recently used others. Never walk blob buckets or touch the
-/// older formats, temporary files, links or a file whose header doesn't match.
+/// older formats (v1/v2), temporary files, links or a file whose header doesn't match.
 fn trim_manifests(current: &Path) {
     let Some(dir) = current.parent() else { return };
     let Ok(files) = std::fs::read_dir(dir) else { return };
@@ -1002,9 +1429,9 @@ fn trim_manifests(current: &Path) {
     others.sort_unstable();
     let mut kept = 1;
     for (modified, path, identity) in others.into_iter().rev() {
-        let mut header = [0; HEADER];
+        let mut header = [0; HEADER_PREFIX];
         if File::open(&path).and_then(|mut f| f.read_exact(&mut header)).is_err()
-            || !matches_header(&header, &identity)
+            || !matches_v3_prefix(&header, &identity)
         {
             continue;
         }
@@ -1045,31 +1472,34 @@ fn to_hex(bytes: &[u8; 16]) -> String {
     })
 }
 
-/// What a blob's name follows from, beyond the title pipeline's key.
+/// Leaf directory name of the blobs' folder (`blobs`, `blobs-pix`,
+/// `blobs-<vkd3d_host>`), independent of the absolute filesystem path so moving
+/// or copying the cache preserves the manifest's base identity.
+fn dir_leaf(dir: &Path) -> Vec<u8> {
+    dir.file_name()
+        .unwrap_or_else(|| dir.as_os_str())
+        .as_encoded_bytes()
+        .to_vec()
+}
+
+/// What identifies the `warm-manifest-v3-<base_identity>.bin` file itself.
+/// `code_digest`, `postfx`, and per-replacement fingerprints live inside the
+/// file header instead so edits or updates trigger selective invalidation or
+/// carry-forward rather than wiping all entries.
 #[derive(Clone)]
 struct Parts {
-    /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
+    /// Leaf folder name of the blobs' folder (`blobs`, `blobs-pix`, or `blobs-<vkd3d_host>`).
     dir: Vec<u8>,
-    /// [`PIPELINE_CODE`]: the translator, the host's description of a pipeline
-    /// and the other sources a name follows from.
-    code: &'static str,
-    /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::code`].
+    /// The translation's settings ([`translation_settings`]).
     translation: [u8; 32],
-    /// The screen effects left out (`crate::shader_cache::postfx_asked`):
-    /// given by the settings file, not the environment, they change the
-    /// translation of the programs they strip and drop their replacements.
-    postfx: Strips,
     diagnostics: bool,
-    /// The shader replacements (`crate::shader_replace::identity`).
-    replacements: [u8; 32],
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
     /// Whether the static samplers filter at 16x (`crate::sampler::aniso16`):
     /// asked by the settings file or the environment.
     aniso16: bool,
-    /// The loaded D3D12 runtime's modules: path and bytes.
+    /// The loaded D3D12 runtime's modules: module name and DLL content digest only.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1084,12 +1514,8 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(self.code.as_bytes());
         part(&self.translation);
-        let postfx = self.postfx;
-        part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
-        part(&self.replacements);
         part(self.samplers);
         part(&[u8::from(self.aniso16)]);
         for module in &self.modules {
@@ -1104,27 +1530,29 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) without a host.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+/// This run's base identity and v3 header metadata, `None` without a host.
+fn identity_now(dir: &Path) -> Option<([u8; IDENTITY], HeaderMeta)> {
     // Key the same active shadow variant as the pipeline workers. Without a
     // selected adapter there is no reliable replacement identity to reuse.
     crate::host::host()?;
     let parts = Parts {
-        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        code: PIPELINE_CODE,
+        dir: dir_leaf(dir),
         translation: translation_settings(),
-        // The settings file is read before the title runs (`larp_hle::settings::load`),
-        // so before its first pipeline loads the manifest (`make::listed`).
-        postfx: crate::shader_cache::postfx_asked(),
         diagnostics: cfg!(feature = "diagnostics"),
-        replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         aniso16: crate::sampler::aniso16(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    let header = HeaderMeta {
+        code_digest: code_digest(),
+        // The settings file is read before the title runs (`larp_hle::settings::load`),
+        // so before its first pipeline loads the manifest (`make::listed`).
+        postfx: crate::shader_cache::postfx_asked(),
+        rep_fingerprints: crate::shader_replace::active_fingerprints(),
+    };
+    Some((parts.identity(), header))
 }
 
 /// The settings a translation runs with, matching `crate::shader_cache::build`.
@@ -1137,31 +1565,12 @@ fn translation_settings_for(settings: &larp_shader::emit::EffectiveSettings) -> 
     larp_shader::emit::settings_hash(settings)
 }
 
-/// The loaded module `name`: its path and the bytes of its file, or that it
-/// is not loaded.
-fn module(name: &str) -> Vec<u8> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-    const ROOM: usize = 32_768;
+/// Hashes `name` and the file contents at `path` ONLY (never the filesystem path),
+/// so installing a new release folder beside an older one with identical
+/// `D3D12Core.dll` keeps a 100% cache hit.
+fn module_fingerprint(name: &str, path: &Path) -> Vec<u8> {
     let mut out = name.as_bytes().to_vec();
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: a terminated name; no reference is taken.
-    let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
-    if handle.is_null() {
-        out.extend_from_slice(b": not loaded");
-        return out;
-    }
-    let mut path = vec![0u16; ROOM];
-    // SAFETY: a module's handle and a buffer of the length given.
-    let length = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
-    let Some(path) = path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) else {
-        out.extend_from_slice(b": no path");
-        return out;
-    };
-    let path = PathBuf::from(OsString::from_wide(path));
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match module_bytes(&path) {
+    match module_bytes(path) {
         Ok(identity) => {
             out.push(1);
             out.extend_from_slice(&identity);
@@ -1172,6 +1581,32 @@ fn module(name: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The loaded module `name`: its name and the bytes of its file (never its
+/// filesystem path), or that it is not loaded.
+fn module(name: &str) -> Vec<u8> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    const ROOM: usize = 32_768;
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a terminated name; no reference is taken.
+    let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if handle.is_null() {
+        let mut out = name.as_bytes().to_vec();
+        out.extend_from_slice(b": not loaded");
+        return out;
+    }
+    let mut path = vec![0u16; ROOM];
+    // SAFETY: a module's handle and a buffer of the length given.
+    let length = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
+    let Some(path) = path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) else {
+        let mut out = name.as_bytes().to_vec();
+        out.extend_from_slice(b": no path");
+        return out;
+    };
+    let path = PathBuf::from(OsString::from_wide(path));
+    module_fingerprint(name, &path)
 }
 
 /// The bytes of the file at `path`, hashed: a replaced module changes this
@@ -1217,10 +1652,52 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 mod tests {
     use super::*;
 
-    fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
-        let mut bytes = snapshot(identity, entries.into_iter());
-        finish_snapshot(&mut bytes);
+    fn header() -> HeaderMeta {
+        HeaderMeta {
+            code_digest: [0xaa; 32],
+            postfx: Strips::default(),
+            rep_fingerprints: Vec::new(),
+        }
+    }
+
+    fn encode_with(
+        identity: &[u8; IDENTITY],
+        hdr: &HeaderMeta,
+        entries: Vec<([u8; 16], [u8; 16])>,
+    ) -> Vec<u8> {
+        let (mut bytes, entries_offset) = snapshot(identity, hdr, entries.into_iter());
+        finish_snapshot(&mut bytes, entries_offset);
         bytes
+    }
+
+    fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+        encode_with(identity, &header(), entries)
+    }
+
+    fn encode_v2(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+        let mut records: Vec<[u8; RECORD]> = entries
+            .into_iter()
+            .map(|(k, v)| {
+                let mut rec = [0u8; RECORD];
+                rec[..16].copy_from_slice(&k);
+                rec[16..].copy_from_slice(&v);
+                rec
+            })
+            .collect();
+        records.sort_unstable_by_key(|r| u128::from_be_bytes(*r.first_chunk().unwrap()));
+        let mut bytes = Vec::with_capacity(HEADER_PREFIX + records.len() * RECORD + blake3::OUT_LEN);
+        bytes.extend_from_slice(V2_MAGIC);
+        bytes.extend_from_slice(identity);
+        for r in records {
+            bytes.extend_from_slice(&r);
+        }
+        let digest = blake3::hash(&bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+        decode_v3(bytes, identity).map(|d| d.entries)
     }
 
     mod cache_gc {
@@ -1248,7 +1725,7 @@ mod tests {
                 File::options().write(true).open(&file)?.set_modified(old)?;
             }
             fs::write(&a, encode(&[1; IDENTITY], vec![(name(1), hex16(&graphics).unwrap())]))?;
-            let run = |path: &Path| crate::cache_gc::test_collect(path, decode, write_whole, || true);
+            let run = |path: &Path| crate::cache_gc::test_collect(path, decode_any_blobs, write_whole, || true);
             assert_eq!(run(&a), Ok((0, 0)));
             fs::write(&b, encode(&[2; IDENTITY], vec![(name(1), name(2))]))?;
             assert_eq!(run(&b), Ok((0, 0)));
@@ -1294,7 +1771,7 @@ mod tests {
             make_old(&shader(2), b"VSH5")?;
             make_old(&shader(3), b"VSH6")?;
             fs::write(shader(4), b"VSH4")?;
-            let run = |idle| crate::cache_gc::test_collect(&current, decode, write_whole, idle);
+            let run = |idle| crate::cache_gc::test_collect(&current, decode_any_blobs, write_whole, idle);
             let idle = || true;
             assert_eq!(run(idle), Err("missing current manifest"));
             fs::write(&other, encode(&[2; IDENTITY], vec![(name(1), key(2))]))?;
@@ -1304,7 +1781,7 @@ mod tests {
             fs::write(&current, encode(&[1; IDENTITY], vec![(name(1), key(1))]))?;
             let valid = fs::read(&other)?;
             let mut corrupt = valid.clone();
-            corrupt[HEADER] ^= 1;
+            corrupt[V3_FIXED_HEADER] ^= 1;
             fs::write(&other, corrupt)?;
             assert_eq!(run(idle), Err("invalid retained manifest"));
             fs::write(&other, valid)?;
@@ -1333,35 +1810,80 @@ mod tests {
             assert!(current.exists() && other.exists());
             fs::remove_dir_all(dir)
         }
+
+        #[test]
+        fn v3_manifest_coexists_with_v2_and_protects_both_blob_sets() -> io::Result<()> {
+            use std::fs;
+            let dir = fixture("gc-v2-v3")?;
+            let root = dir.join("pipelines/blobs");
+            let bucket = root.join("01");
+            fs::create_dir_all(&bucket)?;
+            let key = |n| { let mut k = [n; 16]; k[0] = 1; k };
+            let blob = |n: u8| bucket.join(format!("{n:02x}").repeat(15));
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400);
+            let mut payload = b"VICBLOB1".to_vec();
+            payload.extend(1u64.to_le_bytes());
+            payload.extend([0; 17]);
+            for i in 1..=3 {
+                fs::write(blob(i), &payload)?;
+                File::options().write(true).open(blob(i))?.set_modified(old)?;
+            }
+            let v3_current = manifest_path(&root, &[1; IDENTITY]);
+            let v2_hex = blake3::Hash::from_bytes([2; IDENTITY]).to_hex();
+            let v2_retained = root.join(format!("warm-manifest-v2-{v2_hex}.bin"));
+            let v3_retired = manifest_path(&root, &[3; IDENTITY]);
+            fs::write(&v3_current, encode(&[1; IDENTITY], vec![(name(1), key(1))]))?;
+            fs::write(&v2_retained, encode_v2(&[2; IDENTITY], vec![(name(2), key(2))]))?;
+            fs::write(&v3_retired, encode(&[3; IDENTITY], vec![(name(3), key(3))]))?;
+            let run = || crate::cache_gc::test_collect(&v3_current, decode_any_blobs, write_whole, || true);
+            assert_eq!(run(), Ok((0, 0)));
+            fs::remove_file(&v3_retired)?;
+            assert_eq!(run(), Ok((1, 0)));
+            assert!(blob(1).exists(), "v3 live blob must survive");
+            assert!(blob(2).exists(), "legacy v2 live blob must survive");
+            assert!(!blob(3).exists(), "orphan blob must be reclaimed");
+            fs::remove_dir_all(dir)
+        }
     }
 
     #[test]
     fn checkpoint_sorts_by_the_full_key_and_preserves_key_name_pairs() {
         let identity = [7; IDENTITY];
+        let hdr = HeaderMeta {
+            code_digest: [0x11; 32],
+            postfx: Strips { vignette: true, gradient: false, dof: true, heat_haze: false },
+            rep_fingerprints: vec![
+                (0x2000, 1, [0x22; 16]),
+                (0x1000, 2, [0x11; 16]),
+            ],
+        };
         let entries = (0..513u32).rev().map(|n| {
             let key = u128::from(n);
             (key.to_be_bytes(), (!key).to_be_bytes())
         });
-        let mut bytes = snapshot(&identity, entries);
-        finish_snapshot(&mut bytes);
-        let decoded = decode(&bytes, &identity).unwrap();
-        assert_eq!(decoded.len(), 513);
+        let (mut bytes, entries_offset) = snapshot(&identity, &hdr, entries);
+        finish_snapshot(&mut bytes, entries_offset);
+        let decoded = decode_v3(&bytes, &identity).unwrap();
+        assert_eq!(decoded.header.code_digest, hdr.code_digest);
+        assert_eq!(decoded.header.postfx, hdr.postfx);
+        assert_eq!(decoded.header.rep_fingerprints, vec![
+            (0x1000, 2, [0x11; 16]),
+            (0x2000, 1, [0x22; 16]),
+        ]);
+        assert_eq!(decoded.entries.len(), 513);
         for key in 0..513u128 {
-            assert_eq!(decoded[&key.to_be_bytes()], (!key).to_be_bytes());
+            assert_eq!(decoded.entries[&key.to_be_bytes()], (!key).to_be_bytes());
         }
     }
 
     fn parts() -> Parts {
         Parts {
-            dir: b"F:/cache/pipelines/blobs".to_vec(),
-            code: "a",
+            dir: b"blobs".to_vec(),
             translation: [2; 32],
-            postfx: Strips::default(),
             diagnostics: false,
-            replacements: [3; 32],
             samplers: b"title places",
             aniso16: true,
-            modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
+            modules: [b"d3d12.dll\x01\x11".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
     }
@@ -1424,21 +1946,15 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 17] = [
+        let flips: [(&str, Flip); 11] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("pipeline code", |p| p.code = "b"),
             ("translation settings", |p| p.translation[0] ^= 1),
-            ("depth of field left out", |p| p.postfx.dof = true),
-            ("vignette left out", |p| p.postfx.vignette = true),
-            ("dark edges left out", |p| p.postfx.gradient = true),
-            ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
-            ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
             ("the title's own anisotropy", |p| p.aniso16 = false),
             ("d3d12", |p| p.modules[0].push(b'!')),
-            ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
+            ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll\x01\x22".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
             ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
             ("env split", |p| p.env[0] = (b"LARP_X1".to_vec(), Vec::new())),
@@ -1485,11 +2001,13 @@ mod tests {
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_LOG_HITCH_DETAIL",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_GAME_DIR", "LARP_CACHE_DIR", "LARP_SHADER_REPLACE",
+            "LARP_DEPTH_OF_FIELD", "LARP_VIGNETTE", "LARP_DARK_EDGES", "LARP_HEAT_HAZE",
+            "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+        assert_eq!(names, [&b"LARP_PRELOADX"[..], b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
     }
 
     #[test]
@@ -1535,7 +2053,9 @@ mod tests {
             "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
             "LARP_CONTROLS", "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
-            "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
+            "LARP_DATA_DIR", "LARP_GAME_DIR", "LARP_CACHE_DIR", "LARP_SHADER_REPLACE",
+            "LARP_DEPTH_OF_FIELD", "LARP_VIGNETTE", "LARP_DARK_EDGES", "LARP_HEAT_HAZE",
+            "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
             "LARP_DLSS_MASK_COMBINE", "LARP_KEPT_HOLES_CREDIT",
             "LARP_RESET_TARGET_VIEWS", "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
@@ -1594,7 +2114,7 @@ mod tests {
         }
         for key in [
             "LARP_AUDIO_UNKNOWN", "LARP_XMA_UNKNOWN", "LARP_HAPTICS_UNKNOWN",
-            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
+            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_DLSS_INT8",
             "LARP_MODS_DIR", "LARP_MODS_DIR_ONLY", "LARP_NO_MODS", "LARP_MNK",
             "LARP_CAPTURE_UNKNOWN", "LARP_CAPTURE_WORLD_UNKNOWN", "LARP_CAPTUREX",
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",
@@ -1935,7 +2455,7 @@ mod tests {
             .chain(larp_shader::emit::key::LATER_SWITCHES)
             .copied()
             .filter(|&name| name != "LARP_AMD_FAST_FP")
-            .chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+            .chain(["LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -1968,14 +2488,18 @@ mod tests {
         let b = identity("mods/b");
         assert_ne!(a, b);
         for (id, blob) in [(a, name(2)), (b, name(3))] {
-            let (loaded, _) = load_from(&dir, id, Mode::On);
+            let (loaded, _) = load_from(&dir, id, header(), Mode::On);
             assert!(state(&loaded).entries.is_empty());
             assert!(flush_loaded(&loaded).is_none());
-            *state(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
+            {
+                let mut st = state(&loaded);
+                st.entries = Entries::from([(name(1), blob)]);
+                st.entries_dirty = true;
+            }
             assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
         }
         for (id, blob) in [(a, name(2)), (b, name(3))] {
-            let (loaded, _) = load_from(&dir, id, Mode::On);
+            let (loaded, _) = load_from(&dir, id, header(), Mode::On);
             let listed = state(&loaded).entries.get(&name(1)).copied();
             assert_eq!(listed, Some(blob));
             assert_eq!(warm_decision(loaded.mode, true, listed.is_some(), false), Warm::Normal);
@@ -1987,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_is_never_imported_or_overwritten_even_when_publication_retries() -> io::Result<()> {
+    fn v1_and_v2_are_never_imported_or_overwritten_even_when_publication_retries() -> io::Result<()> {
         let dir = fixture("rollback")?;
         let identity = parts().identity();
         let hex = blake3::Hash::from_bytes(identity).to_hex();
@@ -1999,23 +2523,30 @@ mod tests {
         for path in &v1_paths {
             std::fs::write(path, &v1)?;
         }
+        let v2_path = dir.join(format!("warm-manifest-v2-{hex}.bin"));
+        let v2 = encode_v2(&identity, vec![(name(1), name(2))]);
+        std::fs::write(&v2_path, &v2)?;
 
-        let (loaded, found) = load_from(&dir, identity, Mode::Verify);
+        let (loaded, found) = load_from(&dir, identity, header(), Mode::Verify);
         assert_eq!(found, "none");
-        assert_eq!(loaded.path, dir.join(format!("warm-manifest-v2-{hex}.bin")));
+        assert_eq!(loaded.path, dir.join(format!("warm-manifest-v3-{hex}.bin")));
         assert!(state(&loaded).entries.is_empty());
         assert!(flush_loaded(&loaded).is_none());
-        *state(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
+        {
+            let mut st = state(&loaded);
+            st.entries = Entries::from([(name(1), name(3))]);
+            st.entries_dirty = true;
+        }
         // Block the final rename after the temporary file was written.
         std::fs::create_dir(&loaded.path)?;
         assert!(flush_loaded(&loaded).unwrap().is_err());
-        assert!(state(&loaded).dirty);
-        assert_eq!(std::fs::read_dir(&dir)?.count(), 3);
+        assert!(state(&loaded).entries_dirty);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 4);
         std::fs::remove_dir(&loaded.path)?;
         assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
         let bytes = encode(&identity, vec![(name(1), name(3))]);
         for _ in 0..2 {
-            let (again, found) = load_from(&dir, identity, Mode::On);
+            let (again, found) = load_from(&dir, identity, header(), Mode::On);
             assert_eq!(found, "current");
             assert_eq!(state(&again).entries.get(&name(1)), Some(&name(3)));
             assert!(flush_loaded(&again).is_none());
@@ -2024,6 +2555,7 @@ mod tests {
         for path in v1_paths {
             assert_eq!(std::fs::read(path)?, v1);
         }
+        assert_eq!(std::fs::read(&v2_path)?, v2);
         std::fs::remove_dir_all(dir)
     }
 
@@ -2033,25 +2565,35 @@ mod tests {
         let id = parts().identity();
         let path = manifest_path(&dir, &id);
         std::fs::create_dir(&path)?;
-        let (unreadable, _) = load_from(&dir, id, Mode::On);
+        let (unreadable, _) = load_from(&dir, id, header(), Mode::On);
         assert!(state(&unreadable).entries.is_empty());
         assert!(flush_loaded(&unreadable).is_none());
         std::fs::remove_dir(&path)?;
         let mut damaged = encode(&id, vec![(name(1), name(2)), (name(5), name(6))]);
+        let entries_start = V3_FIXED_HEADER + 4;
         let mut truncated = damaged.clone();
-        truncated.drain(HEADER + RECORD..HEADER + 2 * RECORD);
-        damaged[HEADER + RECORD + 16] ^= 1;
-        for bytes in [damaged, truncated, vec![0; HEADER - 1], encode(&[8; IDENTITY], vec![(name(1), name(3))])] {
+        truncated.drain(entries_start + RECORD..entries_start + 2 * RECORD);
+        damaged[entries_start + RECORD + 16] ^= 1;
+        for bytes in [
+            damaged,
+            truncated,
+            vec![0; V3_FIXED_HEADER - 1],
+            encode(&[8; IDENTITY], vec![(name(1), name(3))]),
+        ] {
             std::fs::write(&path, bytes)?;
-            let (loaded, found) = load_from(&dir, id, Mode::On);
+            let (loaded, found) = load_from(&dir, id, header(), Mode::On);
             assert_eq!(found, "invalid manifest");
             assert!(state(&loaded).entries.is_empty());
             let listed = state(&loaded).entries.contains_key(&name(1));
             assert_eq!(warm_decision(loaded.mode, true, listed, true), Warm::Normal);
             assert!(flush_loaded(&loaded).is_none());
-            *state(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
+            {
+                let mut st = state(&loaded);
+                st.entries = Entries::from([(name(1), name(4))]);
+                st.entries_dirty = true;
+            }
             assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
-            let (recovered, _) = load_from(&dir, id, Mode::On);
+            let (recovered, _) = load_from(&dir, id, header(), Mode::On);
             assert_eq!(state(&recovered).entries, Entries::from([(name(1), name(4))]));
             assert!(flush_loaded(&recovered).is_none());
         }
@@ -2072,6 +2614,7 @@ mod tests {
         let untouched = [
             dir.join("warm-manifest-v1.bin"),
             dir.join(format!("warm-manifest-v1-{hex}.bin")),
+            dir.join(format!("warm-manifest-v2-{hex}.bin")),
             old(90),
             old(91).with_extension("123.tmp"),
         ];
@@ -2081,11 +2624,11 @@ mod tests {
         }
         std::fs::create_dir(old(93))?;
         // The oldest file is still in use, without any new entries to save.
-        let (warm, found) = load_from(&dir, [1; IDENTITY], Mode::On);
+        let (warm, found) = load_from(&dir, [1; IDENTITY], header(), Mode::On);
         assert_eq!(found, "current");
         assert!(flush_loaded(&warm).is_none());
-        let (loaded, _) = load_from(&dir, [99; IDENTITY], Mode::On);
-        state(&loaded).dirty = true;
+        let (loaded, _) = load_from(&dir, [99; IDENTITY], header(), Mode::On);
+        state(&loaded).entries_dirty = true;
         assert_eq!(flush_loaded(&loaded).unwrap()?, 0);
         assert!(loaded.path.is_file());
         for i in 1..=KEEP_MANIFESTS + 1 {
@@ -2101,34 +2644,48 @@ mod tests {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("larp-checkpoint-{}-{nonce}", std::process::id()));
         let entries = Entries::from([(name(1), name(2))]);
-        let (loaded, _) = load_from(&dir, [7; IDENTITY], Mode::On);
-        *state(&loaded) = State { entries: entries.clone(), dirty: true };
+        let (loaded, _) = load_from(&dir, [7; IDENTITY], header(), Mode::On);
+        {
+            let mut st = state(&loaded);
+            st.entries = entries.clone();
+            st.entries_dirty = true;
+        }
         // A file in the directory's place forces a real failed write.
         std::fs::write(&dir, b"occupied")?;
         assert!(flush_loaded(&loaded).unwrap().is_err());
-        assert!(state(&loaded).dirty);
+        assert!(state(&loaded).entries_dirty);
         std::fs::remove_file(&dir)?;
         assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
         assert_eq!(decode(&std::fs::read(&loaded.path)?, &loaded.identity), Some(entries));
-        assert!(!state(&loaded).dirty);
+        assert!(!state(&loaded).entries_dirty);
         assert!(flush_loaded(&loaded).is_none());
         std::fs::remove_file(&loaded.path)?;
         std::fs::remove_dir(dir)
     }
 
     #[test]
-    fn v2_round_trips_deterministically_and_replaces_the_whole_file() -> io::Result<()> {
+    fn v3_round_trips_deterministically_and_replaces_the_whole_file() -> io::Result<()> {
         let identity = [7u8; IDENTITY];
+        let hdr = HeaderMeta {
+            code_digest: [0x55; 32],
+            postfx: Strips { vignette: true, gradient: false, dof: false, heat_haze: true },
+            rep_fingerprints: vec![(0xdead_beef_0000_0001, 2, [0x77; 16])],
+        };
         let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
-        let bytes = encode(&identity, entries.clone());
-        assert_eq!(bytes.len(), HEADER + 3 * RECORD + blake3::OUT_LEN);
-        let (body, digest) = bytes.split_at(HEADER + 3 * RECORD);
-        assert_eq!(&body[..MAGIC.len()], b"VICMAN02");
+        let bytes = encode_with(&identity, &hdr, entries.clone());
+        let expected_body_len = V3_FIXED_HEADER + REP_RECORD + 4 + 3 * RECORD;
+        assert_eq!(bytes.len(), expected_body_len + blake3::OUT_LEN);
+        let (body, digest) = bytes.split_at(expected_body_len);
+        assert_eq!(&body[..MAGIC.len()], b"VICMAN03");
         assert_eq!(digest, blake3::hash(body).as_bytes());
+        let decoded = decode_v3(&bytes, &identity).unwrap();
+        assert_eq!(decoded.header, hdr);
         let expected: Entries = entries.iter().copied().collect();
-        assert_eq!(decode(&bytes, &identity), Some(expected));
-        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
-        assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
+        assert_eq!(decoded.entries, expected);
+        assert_eq!(bytes, encode_with(&identity, &hdr, entries.iter().rev().copied().collect()));
+        assert_eq!(decode_v3(&bytes, &[8u8; IDENTITY]), None);
+        assert_eq!(decode_any_blobs(&bytes, &identity), Some(expected.clone()));
+        assert_eq!(decode_any_blobs(&encode_v2(&identity, entries.clone()), &identity), Some(expected));
         let empty = encode(&identity, vec![]);
         assert_eq!(decode(&empty, &identity), Some(Entries::new()));
 
@@ -2144,39 +2701,429 @@ mod tests {
     #[test]
     fn any_damaged_byte_truncation_or_suffix_rejects_the_whole_snapshot() {
         let id = parts().identity();
-        let mut bytes = encode(&id, vec![(name(1), name(2)), (name(3), name(4))]);
+        let hdr = HeaderMeta {
+            code_digest: [0x33; 32],
+            postfx: Strips { vignette: false, gradient: true, dof: false, heat_haze: false },
+            rep_fingerprints: vec![(0x1111, 0, [0x44; 16]), (0x2222, 1, [0x55; 16])],
+        };
+        let mut bytes = encode_with(&id, &hdr, vec![(name(1), name(2)), (name(3), name(4))]);
         for i in 0..bytes.len() {
-            assert!(decode(&bytes[..i], &id).is_none(), "truncated to {i} bytes");
+            assert!(decode_v3(&bytes[..i], &id).is_none(), "truncated to {i} bytes");
             bytes[i] ^= 1;
-            assert!(decode(&bytes, &id).is_none(), "flipped byte {i}");
+            assert!(decode_v3(&bytes, &id).is_none(), "flipped byte {i}");
             bytes[i] ^= 1;
         }
         for n in 1..=RECORD {
             bytes.push(9);
-            assert!(decode(&bytes, &id).is_none(), "{n} extra bytes");
+            assert!(decode_v3(&bytes, &id).is_none(), "{n} extra bytes");
         }
     }
 
     #[test]
-    fn even_a_matching_digest_requires_a_v2_header_and_whole_sorted_unique_records() {
+    fn even_a_matching_digest_requires_a_v3_header_and_whole_sorted_unique_records() {
         let id = parts().identity();
         let check_invalid = |mut body: Vec<u8>| {
             let digest = blake3::hash(&body);
             body.extend_from_slice(digest.as_bytes());
-            assert!(decode(&body, &id).is_none());
+            assert!(decode_v3(&body, &id).is_none());
         };
-        let mut body = encode(&id, vec![(name(1), name(2)), (name(3), name(4))]);
-        body.truncate(HEADER + 2 * RECORD);
-        let mut v1 = body.clone();
-        v1[..MAGIC.len()].copy_from_slice(b"VICMAN01");
-        check_invalid(v1);
+        let hdr = HeaderMeta {
+            code_digest: [0x11; 32],
+            postfx: Strips::default(),
+            rep_fingerprints: vec![(0x100, 1, [0xaa; 16]), (0x200, 1, [0xbb; 16])],
+        };
+        let mut body = encode_with(&id, &hdr, vec![(name(1), name(2)), (name(3), name(4))]);
+        body.truncate(body.len() - blake3::OUT_LEN);
+        // Wrong magic.
+        let mut v2_magic = body.clone();
+        v2_magic[..MAGIC.len()].copy_from_slice(b"VICMAN02");
+        check_invalid(v2_magic);
+        // Invalid postfx flag byte (> 1).
+        let mut bad_postfx = body.clone();
+        bad_postfx[72] = 2;
+        check_invalid(bad_postfx);
+        // Unsorted replacement records (swap 0x200 into slot 0).
+        let mut bad_reps = body.clone();
+        bad_reps[V3_FIXED_HEADER..V3_FIXED_HEADER + 8].copy_from_slice(&0x200u64.to_le_bytes());
+        check_invalid(bad_reps);
+        // Truncated entry record.
         let mut torn = body.clone();
         torn.pop();
         check_invalid(torn);
-        body[HEADER..HEADER + 16].copy_from_slice(&name(3));
+        // Duplicate / unsorted entry keys.
+        let entries_start = V3_FIXED_HEADER + 2 * REP_RECORD + 4;
+        body[entries_start..entries_start + 16].copy_from_slice(&name(3));
         check_invalid(body.clone());
-        body[HEADER..HEADER + 16].copy_from_slice(&name(5));
+        body[entries_start..entries_start + 16].copy_from_slice(&name(5));
         check_invalid(body);
+    }
+
+    #[test]
+    fn replacement_edit_invalidates_only_pipelines_using_that_shader() -> io::Result<()> {
+        let dir = fixture("selective-rep")?;
+        let id = parts().identity();
+        let px_stage = crate::shader_replace::stage_id("pixel").unwrap();
+        let vs_stage = crate::shader_replace::stage_id("vertex").unwrap();
+        let hash_a = 0x1111_2222_3333_4444u64;
+        let hash_b = 0x5555_6666_7777_8888u64;
+        let hash_v = 0xaaaa_bbbb_cccc_ddddu64;
+
+        let saved_hdr = HeaderMeta {
+            code_digest: [0x99; 32],
+            postfx: Strips::default(),
+            rep_fingerprints: vec![
+                (hash_a, px_stage, [0x01; 16]),
+                (hash_b, px_stage, [0x02; 16]),
+            ],
+        };
+        let k1 = to_hex(&name(1));
+        let k2 = to_hex(&name(2));
+        let k3 = to_hex(&name(3));
+        let b1 = name(11);
+        let b2 = name(12);
+        let b3 = name(13);
+        let path = manifest_path(&dir, &id);
+        std::fs::write(&path, encode_with(&id, &saved_hdr, vec![(name(1), b1), (name(2), b2), (name(3), b3)]))?;
+
+        // Edit ONLY (hash_a, pixel); leave (hash_b, pixel) unchanged.
+        let new_hdr = HeaderMeta {
+            code_digest: [0x99; 32],
+            postfx: Strips::default(),
+            rep_fingerprints: vec![
+                (hash_a, px_stage, [0xff; 16]),
+                (hash_b, px_stage, [0x02; 16]),
+            ],
+        };
+        let (loaded, found) = load_from(&dir, id, new_hdr.clone(), Mode::On);
+        assert_eq!(found, "selective");
+        assert!(!loaded.carry_forward);
+        assert_eq!(loaded.dirty_shaders.len(), 1);
+        assert!(loaded.dirty_shaders.contains(&(hash_a, px_stage)));
+
+        // P1 uses (hash_a, pixel) -> MUST be invalidated (None) and evicted.
+        assert_eq!(
+            expected_for_loaded(
+                &loaded,
+                &k1,
+                [("aaaabbbbccccdddd", "vertex", &[][..]), ("1111222233334444", "pixel", &[][..])],
+            ),
+            None
+        );
+        // P2 uses (hash_b, pixel) -> untouched, hits manifest!
+        assert_eq!(
+            expected_for_loaded(
+                &loaded,
+                &k2,
+                [("aaaabbbbccccdddd", "vertex", &[][..]), ("5555666677778888", "pixel", &[][..])],
+            ),
+            Some(to_hex(&b2))
+        );
+        // P3 uses (hash_a, vertex) -> different stage, untouched, hits manifest!
+        assert_eq!(
+            expected_for_loaded(
+                &loaded,
+                &k3,
+                [("1111222233334444", "vertex", &[][..])],
+            ),
+            Some(to_hex(&b3))
+        );
+        let _ = vs_stage;
+
+        // Rebuilding P1 updates its entry and marks it refreshed.
+        let b1_new = name(99);
+        note_loaded(&loaded, &k1, Some(&to_hex(&b1_new)), false);
+        assert_eq!(
+            expected_for_loaded(
+                &loaded,
+                &k1,
+                [("aaaabbbbccccdddd", "vertex", &[][..]), ("1111222233334444", "pixel", &[][..])],
+            ),
+            Some(to_hex(&b1_new))
+        );
+
+        // Mid-startup flush keeps saved_hdr on disk (crash-safe) until startup finishes.
+        assert_eq!(flush_loaded(&loaded).unwrap()?, 3);
+        let mid = decode_v3(&std::fs::read(&path)?, &id).unwrap();
+        assert_eq!(mid.header, saved_hdr);
+
+        // Once startup finishes, promote_header upgrades the header on disk to new_hdr.
+        promote_header(&loaded);
+        assert_eq!(flush_loaded(&loaded).unwrap()?, 3);
+        let upgraded = decode_v3(&std::fs::read(&path)?, &id).unwrap();
+        assert_eq!(upgraded.header, new_hdr);
+        assert_eq!(upgraded.entries.get(&name(1)), Some(&b1_new));
+        assert_eq!(upgraded.entries.get(&name(2)), Some(&b2));
+        assert_eq!(upgraded.entries.get(&name(3)), Some(&b3));
+        assert!(flush_loaded(&loaded).is_none());
+
+        // Adding or removing a replacement also marks only that shader dirty.
+        let added = HeaderMeta {
+            rep_fingerprints: vec![
+                (hash_a, px_stage, [0xff; 16]),
+                (hash_b, px_stage, [0x02; 16]),
+                (hash_v, vs_stage, [0x03; 16]),
+            ],
+            ..new_hdr.clone()
+        };
+        assert_eq!(
+            diff_replacements(&new_hdr.rep_fingerprints, &added.rep_fingerprints),
+            HashSet::from([(hash_v, vs_stage)])
+        );
+        assert_eq!(
+            diff_replacements(&added.rep_fingerprints, &new_hdr.rep_fingerprints),
+            HashSet::from([(hash_v, vs_stage)])
+        );
+
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn moving_cache_and_module_paths_preserves_base_identity() -> io::Result<()> {
+        let dir = fixture("portable-paths")?;
+        let install_a = dir.join("MOONSHINE-v0.11.1");
+        let install_b = dir.join("MOONSHINE-v0.12.0");
+        std::fs::create_dir_all(&install_a)?;
+        std::fs::create_dir_all(&install_b)?;
+        let dll_a = install_a.join("D3D12Core.dll");
+        let dll_b = install_b.join("D3D12Core.dll");
+        let dll_bytes = b"identical D3D12Core.dll payload bytes";
+        std::fs::write(&dll_a, dll_bytes)?;
+        std::fs::write(&dll_b, dll_bytes)?;
+
+        // Identical leaf dir + identical DLL bytes in different folders + different path env vars -> identical base_identity!
+        let make_parts = |cache_root: &str, game_dir: &str, rep_dir: &str, dll: &Path| {
+            let mut p = parts();
+            p.dir = dir_leaf(&PathBuf::from(cache_root).join("pipelines/blobs"));
+            p.modules[1] = module_fingerprint("D3D12Core.dll", dll);
+            p.env = blob_env(
+                [
+                    ("LARP_GAME_DIR", game_dir),
+                    ("LARP_CACHE_DIR", cache_root),
+                    ("LARP_SHADER_REPLACE", rep_dir),
+                ]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            );
+            p.identity()
+        };
+        let id_a = make_parts(r"C:\MOONSHINE-v0.11.1\cache", r"D:\GameA", r"C:\MOONSHINE-v0.11.1\shader-replace", &dll_a);
+        let id_b = make_parts(r"E:\NewFolder\MOONSHINE-v0.12.0\cache", r"F:\GameB", r"E:\NewFolder\shader-replace", &dll_b);
+        assert_eq!(id_a, id_b);
+
+        // Distinct blob leaf buckets (`blobs` vs `blobs-pix` vs `blobs-<vkd3d_host>`) stay isolated.
+        assert_ne!(dir_leaf(Path::new(r"C:\cache\pipelines\blobs")), dir_leaf(Path::new(r"C:\cache\pipelines\blobs-pix")));
+        assert_ne!(dir_leaf(Path::new(r"C:\cache\pipelines\blobs")), dir_leaf(Path::new(r"C:\cache\pipelines\blobs-0123456789abcdef")));
+
+        // Changing 1 byte in D3D12Core.dll DOES change module_fingerprint and base_identity.
+        std::fs::write(&dll_b, b"modified  D3D12Core.dll payload bytes")?;
+        let id_changed = make_parts(r"E:\NewFolder\MOONSHINE-v0.12.0\cache", r"F:\GameB", r"E:\NewFolder\shader-replace", &dll_b);
+        assert_ne!(id_a, id_changed);
+
+        std::fs::remove_dir_all(dir)
+    }
+
+    /// Builds a minimal valid DXBC container carrying a native GFX10 pixel shader
+    /// (`words`) and an optional tag part (e.g. `b"Composite"`).
+    fn synthetic_dxbc_ps(words: &[u32], tag: &[u8]) -> Vec<u8> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let record_off = 0x68usize;
+        let stage_data_off = record_off + 0x54;
+        const PS_PATCHES: usize = 0x14c;
+        const PATCH_BYTES: usize = 4 + 10 * 10 * 4;
+        let stage_data_len = PS_PATCHES + 8 * PATCH_BYTES;
+        let code_off = stage_data_off + stage_data_len;
+        let mut payload = vec![0u8; code_off + code.len()];
+        payload[0..8].copy_from_slice(&6u64.to_le_bytes()); // GRAPHICS_SLOT_COUNT
+        for slot_off in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[slot_off..slot_off + 8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        }
+        payload[0x30..0x38].copy_from_slice(&(record_off as u64).to_le_bytes()); // PS slot
+        payload[record_off..record_off + 8].copy_from_slice(&(code_off as u64).to_le_bytes());
+        payload[record_off + 8..record_off + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        for mrt in 0..8 {
+            let at = stage_data_off + PS_PATCHES + mrt * PATCH_BYTES;
+            payload[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        payload[code_off..].copy_from_slice(&code);
+
+        // FSSM wrapper: "FSSM" + version 0x101 + payload len (u64) + payload
+        let mut fssm = Vec::with_capacity(16 + payload.len());
+        fssm.extend_from_slice(b"FSSM");
+        fssm.extend_from_slice(&0x101u32.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+
+        // Uncompressed stored zlib stream (RFC 1950 + RFC 1951).
+        let len16 = u16::try_from(fssm.len()).unwrap();
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in &fssm {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut zlib = Vec::with_capacity(2 + 5 + fssm.len() + 4);
+        zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&fssm);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        // XBCH wrapper: "XBCH" + version 3 + packed_size (u64) + unpacked_size (u64) + zlib
+        let mut xbch = Vec::with_capacity(24 + zlib.len());
+        xbch.extend_from_slice(b"XBCH");
+        xbch.extend_from_slice(&3u32.to_le_bytes());
+        xbch.extend_from_slice(&(zlib.len() as u64).to_le_bytes());
+        xbch.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        xbch.extend_from_slice(&zlib);
+
+        // DXIL part with XDAT header at +0x18 pointing to XBCH at +0x30.
+        let mut dxil = vec![0u8; 0x30];
+        dxil[0x18..0x1c].copy_from_slice(b"XDAT");
+        dxil[0x1c..0x20].copy_from_slice(&1u32.to_le_bytes());
+        dxil[0x20..0x24].copy_from_slice(&0x24u32.to_le_bytes());
+        dxil[0x24..0x28].copy_from_slice(&0x0du32.to_le_bytes()); // KIND_NATIVE
+        dxil[0x28..0x2c].copy_from_slice(&0x30u32.to_le_bytes());
+        dxil[0x2c..0x30].copy_from_slice(&(xbch.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(&xbch);
+
+        // DXBC container with 2 parts: DXIL + ILDN (tag).
+        let part0_off = 0x20 + 8;
+        let part1_off = part0_off + 8 + dxil.len();
+        let total = part1_off + 8 + tag.len();
+        let mut out = vec![0u8; 0x20];
+        out[0..4].copy_from_slice(b"DXBC");
+        out[0x14..0x16].copy_from_slice(&1u16.to_le_bytes());
+        out[0x18..0x1c].copy_from_slice(&(total as u32).to_le_bytes());
+        out[0x1c..0x20].copy_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(part0_off as u32).to_le_bytes());
+        out.extend_from_slice(&(part1_off as u32).to_le_bytes());
+        out.extend_from_slice(b"DXIL");
+        out.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dxil);
+        out.extend_from_slice(b"ILDN");
+        out.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        out.extend_from_slice(tag);
+        out
+    }
+
+    #[test]
+    fn postfx_toggle_invalidates_only_affected_shaders() -> io::Result<()> {
+        let dir = fixture("selective-postfx")?;
+        let id = parts().identity();
+
+        // Build a real vignette-guarded PS_Composite container and an unrelated plain PS container.
+        let mut vig_words = vec![
+            0xf400_0000 | (10 << 18) | (8 << 6), // s_buffer_load_dwordx4 s[8:11], ..., 544
+            0xfa00_0000 | 544,
+            0xbf8c_0000, // s_waitcnt
+            0xbf06_800b, // s_cmp_eq_u32 s11, 0
+            0xbf85_0053, // s_cbranch_scc1 +83
+        ];
+        vig_words.resize(vig_words.len() + 83, 0xbf80_0000);
+        vig_words.push(0xbf81_0000); // s_endpgm
+        let vig_container = synthetic_dxbc_ps(&vig_words, b"PS_Composite_Wrapped");
+        let plain_container = synthetic_dxbc_ps(&[0xbf81_0000], b"PS_WorldGbuffer_Wrapped");
+        let vig_only = Strips { vignette: true, ..Strips::default() };
+        assert_eq!(larp_shader::emit::postfx_strips_for(&vig_container, vig_only), vig_only);
+        assert_eq!(larp_shader::emit::postfx_strips_for(&plain_container, vig_only), Strips::default());
+
+        let saved_hdr = HeaderMeta { code_digest: [0xaa; 32], postfx: Strips::default(), rep_fingerprints: vec![] };
+        let k_vig = to_hex(&name(1));
+        let k_plain = to_hex(&name(2));
+        let path = manifest_path(&dir, &id);
+        std::fs::write(&path, encode_with(&id, &saved_hdr, vec![(name(1), name(11)), (name(2), name(12))]))?;
+
+        // Toggle vignette strip ON (LARP_VIGNETTE=0).
+        let toggled_hdr = HeaderMeta { postfx: vig_only, ..saved_hdr.clone() };
+        let (loaded, found) = load_from(&dir, id, toggled_hdr.clone(), Mode::On);
+        assert_eq!(found, "selective");
+        assert_eq!(loaded.changed_postfx, vig_only);
+
+        // Pipeline containing PS_Composite is invalidated; unrelated world pipeline stays cached!
+        assert_eq!(
+            expected_for_loaded(&loaded, &k_vig, [("1111111111111111", "pixel", vig_container.as_slice())]),
+            None
+        );
+        assert_eq!(
+            expected_for_loaded(&loaded, &k_plain, [("2222222222222222", "pixel", plain_container.as_slice())]),
+            Some(to_hex(&name(12)))
+        );
+
+        // Toggling DOF instead does NOT invalidate the vignette-only composite shader!
+        let dof_hdr = HeaderMeta {
+            postfx: Strips { dof: true, ..Strips::default() },
+            ..saved_hdr
+        };
+        let (dof_loaded, _) = load_from(&dir, id, dof_hdr, Mode::On);
+        assert_eq!(
+            expected_for_loaded(&dof_loaded, &k_vig, [("1111111111111111", "pixel", vig_container.as_slice())]),
+            Some(to_hex(&name(11)))
+        );
+
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn carry_forward_amplified_trial_accepts_valid_entries_and_drops_on_mismatch() -> io::Result<()> {
+        let dir = fixture("carry-forward")?;
+        let id = parts().identity();
+        let old_hdr = HeaderMeta { code_digest: [0x10; 32], postfx: Strips::default(), rep_fingerprints: vec![] };
+        let new_hdr = HeaderMeta { code_digest: [0x20; 32], postfx: Strips::default(), rep_fingerprints: vec![] };
+        let entries: Vec<_> = (0..200u32)
+            .map(|n| (u128::from(n + 1).to_be_bytes(), u128::from(n + 1001).to_be_bytes()))
+            .collect();
+        let path = manifest_path(&dir, &id);
+        std::fs::write(&path, encode_with(&id, &old_hdr, entries.clone()))?;
+
+        // 1. Valid carry-forward: entries are preserved under amplified Trial (FIRST=128, 1-in-128).
+        let (loaded, found) = load_from(&dir, id, new_hdr.clone(), Mode::On);
+        assert_eq!(found, "carry-forward");
+        assert!(loaded.carry_forward);
+        assert_eq!(loaded.trial.first, Trial::AMPLIFIED_FIRST);
+        assert_eq!(loaded.trial.mask, Trial::AMPLIFIED_MASK);
+        assert_eq!(state(&loaded).entries.len(), 200);
+        // Amplified trial verifies first 128 entries and ~1-in-128 of the rest.
+        let key_hex = |n: u32| blake3::hash(&n.to_le_bytes()).to_hex()[..32].to_owned();
+        assert!((0..Trial::AMPLIFIED_FIRST as u32).all(|n| loaded.trial.takes(&key_hex(n))));
+        let rest_sampled = (1000..65_000u32).filter(|&n| loaded.trial.takes(&key_hex(n))).count();
+        assert!((350..700).contains(&rest_sampled), "expected ~500 (1-in-128), got {rest_sampled}");
+
+        // Before any trial check runs, promote_header holds off upgrading code_digest.
+        promote_header(&loaded);
+        assert!(!state(&loaded).header_promoted);
+
+        // Passing trial checks allow promote_header + flush to persist new_hdr with all 200 entries.
+        for &(k, v) in &entries[..128] {
+            assert!(verified_on(&loaded, &to_hex(&k), &to_hex(&v), Some(&to_hex(&v))));
+        }
+        assert!(!loaded.trial.dropped.load(Ordering::Relaxed));
+        promote_header(&loaded);
+        assert!(state(&loaded).header_promoted);
+        assert_eq!(flush_loaded(&loaded).unwrap()?, 200);
+        let upgraded = decode_v3(&std::fs::read(&path)?, &id).unwrap();
+        assert_eq!(upgraded.header, new_hdr);
+        assert_eq!(upgraded.entries.len(), 200);
+
+        // 2. Failing carry-forward (>= 4 mismatches and >= 2% wrong) drops all entries and rebuilds cleanly.
+        let newer_hdr = HeaderMeta { code_digest: [0x30; 32], ..new_hdr };
+        let (failing, found) = load_from(&dir, id, newer_hdr.clone(), Mode::On);
+        assert_eq!(found, "carry-forward");
+        assert_eq!(state(&failing).entries.len(), 200);
+        let wrong_blob = to_hex(&name(0xfe));
+        for &(k, v) in &entries[..4] {
+            assert!(!verified_on(&failing, &to_hex(&k), &to_hex(&v), Some(&wrong_blob)));
+        }
+        assert!(failing.trial.dropped.load(Ordering::Relaxed));
+        assert!(state(&failing).entries.is_empty());
+        assert!(state(&failing).header_promoted);
+        // Freshly rebuilt entries flush cleanly under newer_hdr.
+        note_loaded(&failing, &to_hex(&entries[0].0), Some(&wrong_blob), false);
+        assert_eq!(flush_loaded(&failing).unwrap()?, 1);
+        let rebuilt = decode_v3(&std::fs::read(&path)?, &id).unwrap();
+        assert_eq!(rebuilt.header, newer_hdr);
+        assert_eq!(rebuilt.entries, Entries::from([(entries[0].0, name(0xfe))]));
+
+        std::fs::remove_dir_all(dir)
     }
 
     #[test]

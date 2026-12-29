@@ -555,14 +555,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         }
         // 000cc v_readfirstlane_b32 s7, v4  [uniform]
         s7 = v4;
-        // 000d0 s_bfe_u32 s8, s7, lit(0x00080000)
-        s8 = ubfe(s7, 0x00080000u & 31u, (0x00080000u >> 16u) & 0x7fu);
+        // 000d0 s_bfe_u32 s8, s7, lit(0x00080000) -> widened 9-bit tile x (bits 0..8)
+        s8 = s7 & 0x1ffu;
         scc = s8 != 0u;
-        // 000d8 s_bfe_u32 s10, s7, lit(0x00080008)
-        s10 = ubfe(s7, 0x00080008u & 31u, (0x00080008u >> 16u) & 0x7fu);
+        // 000d8 s_bfe_u32 s10, s7, lit(0x00080008) -> widened 9-bit tile y (bits 9..16)
+        s10 = (s7 >> 9u) & 0xffu;
         scc = s10 != 0u;
-        // 000e0 s_bfe_u32 s9, s7, lit(0x00100010)
-        s9 = ubfe(s7, 0x00100010u & 31u, (0x00100010u >> 16u) & 0x7fu);
+        // 000e0 s_bfe_u32 s9, s7, lit(0x00100010) -> widened tile flags (bits 16..31 | 1)
+        s9 = (s7 >> 16u) | 1u;
         scc = s9 != 0u;
         s7 = (s10 << (4u & 31u));   // 000e8
         scc = s7 != 0u;
@@ -18744,7 +18744,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     // lanes before loading dimensions. Keep all writers for mixed tiles.
     if (scc) {
         uint2 tileXY = uint2(s86, s87) >> 4u;
-        bool commonTile = WaveActiveAllEqual(tileXY.x | (tileXY.y << 8u));
+        bool commonTile = WaveActiveAllEqual(tileXY.x | (tileXY.y << 9u));
         if (WaveIsFirstLane() || !commonTile) {
             uint2 extent = uint2(asfloat(rs129.Load2(68u + (ud[2].x & 12u))));
             uint2 tiles = (extent + 15u) >> 4u;

@@ -25,6 +25,7 @@ mod runtimes;
 mod save_import;
 mod settings;
 mod shortcut;
+mod trophies;
 #[allow(dead_code)]
 mod updater;
 mod window_state;
@@ -1247,6 +1248,9 @@ fn main() {
             rp_local_server_status,
             rp_open_server_folder,
             rp_connect,
+            trophies::load_trophies,
+            trophies::save_trophy_settings,
+            trophies::reset_trophies,
         ])
         .run(tauri::generate_context!())
         .expect("VODKA Launcher failed to start");
