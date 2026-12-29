@@ -19,69 +19,45 @@ fn centered(canvas: &mut Canvas, rect: Rect, label: &str, style: TextStyle, colo
     canvas.text(Point::new(x, y), &label, style, colour);
 }
 
-/// The project's icon, `size` wide: the logo and its plus on an evening sky.
+/// The MOONSHINE icon, `size` wide: golden crescent moon and spark on a midnight-indigo sky.
 /// It keeps its own colours in every theme.
 pub fn logo(canvas: &mut Canvas, at: Point, size: f32) {
-    // `launcher/public/brand/icon.svg`. The logo keeps its own coordinates there.
-    enum Edge {
-        Line(i16, i16),
-        Quad(i16, i16, i16, i16),
-    }
-    use Edge::{Line, Quad};
-    const LETTER: &[Edge] = &[
-        Line(622, 644), Quad(615, 621, 636, 621), Line(690, 621), Quad(708, 621, 715, 640),
-        Line(766, 780), Line(825, 655), Quad(852, 585, 916, 612), Quad(929, 619, 922, 632),
-        Quad(858, 618, 835, 671), Quad(882, 637, 907, 666), Quad(868, 655, 814, 716),
-        Quad(865, 681, 893, 696), Quad(853, 696, 798, 766), Quad(830, 734, 875, 732),
-        Line(818, 841), Quad(807, 861, 790, 861), Line(749, 861), Quad(721, 861, 708, 831),
-    ];
-    // The plus is a little larger than in the picture, so it survives at 20 pixels.
-    const PLUS: [(f32, f32); 12] = [
-        (200.0, 158.0), (222.0, 158.0), (222.0, 178.0), (242.0, 178.0), (242.0, 200.0), (222.0, 200.0),
-        (222.0, 220.0), (200.0, 220.0), (200.0, 200.0), (180.0, 200.0), (180.0, 178.0), (200.0, 178.0),
-    ];
-    const SKY: [Rgb; 3] = [Rgb::hex(0xffb64d), Rgb::hex(0xff5b7f), Rgb::hex(0x7a2a93)];
-    const INK: Rgb = Rgb::hex(0xfff4e8);
-    const STEPS: usize = 8;
+    const SKY: [Rgb; 3] = [Rgb::hex(0x161a30), Rgb::hex(0x1d183b), Rgb::hex(0x311c52)];
+    const MOON: Rgb = Rgb::hex(0xf8e6b4);
+    const STAR: Rgb = Rgb::hex(0xffc966);
     if !size.is_finite() || size <= 0.0 {
         return;
     }
-    // The square leaves no margin here, unlike in the 256-unit picture.
     let unit = size / 240.0;
-    let place = |x: f32, y: f32| Point::new(at.x + (x - 8.0) * unit, at.y + (y - 8.0) * unit);
+    let place = |x: f32, y: f32| Point::new(at.x + x * unit, at.y + y * unit);
     let square = Rect::new(at.x, at.y, size, size);
     let scale = canvas.scale();
     for row in (at.y * scale).floor() as i32..((at.y + size) * scale).ceil() as i32 {
         let y = row as f32 / scale;
         let t = ((y + 0.5 / scale - at.y) / size).clamp(0.0, 1.0);
-        let colour = if t < 0.48 { SKY[0].mix(SKY[1], t / 0.48) } else { SKY[1].mix(SKY[2], (t - 0.48) / 0.52) };
+        let colour = if t < 0.5 { SKY[0].mix(SKY[1], t / 0.5) } else { SKY[1].mix(SKY[2], (t - 0.5) / 0.5) };
         let strip = Rect::new(at.x, y, size, 1.0 / scale);
         canvas.clipped(strip, |canvas| canvas.rounded(square, 56.0 * unit, colour));
     }
-    let point = |x: i16, y: i16| place(f32::from(x) * 0.6667 - 388.0, f32::from(y) * 0.6667 - 359.5);
-    let mut points = Vec::with_capacity(LETTER.len() * STEPS);
-    let mut start = at;
-    for edge in LETTER {
-        match *edge {
-            Line(x, y) => {
-                start = point(x, y);
-                points.push(start);
-            }
-            Quad(cx, cy, x, y) => {
-                let control = point(cx, cy);
-                let end = point(x, y);
-                for i in 1..=STEPS {
-                    let t = i as f32 / STEPS as f32;
-                    let u = 1.0 - t;
-                    let quad = |a, b, c| u * u * a + 2.0 * u * t * b + t * t * c;
-                    points.push(Point::new(quad(start.x, control.x, end.x), quad(start.y, control.y, end.y)));
-                }
-                start = end;
-            }
-        }
+    // Crescent moon polygon: outer arc (r=72 around 114,124) minus inner cutout (r=62 around 142,108).
+    let mut moon = Vec::with_capacity(48);
+    let (ox, oy, or) = (114.0_f32, 124.0_f32, 72.0_f32);
+    let (ix, iy, ir) = (144.0_f32, 108.0_f32, 60.0_f32);
+    for step in 0..=24 {
+        let a = -0.95_f32 + (step as f32 / 24.0) * 4.55_f32;
+        moon.push(place(ox + or * a.cos(), oy + or * a.sin()));
     }
-    canvas.polygon(&points, INK);
-    canvas.polygon(&PLUS.map(|(x, y)| place(x, y)), INK);
+    for step in (0..=20).rev() {
+        let a = -0.55_f32 + (step as f32 / 20.0) * 3.85_f32;
+        moon.push(place(ix + ir * a.cos(), iy + ir * a.sin()));
+    }
+    canvas.polygon(&moon, MOON);
+    // 4-point star at upper right of the crescent.
+    const SPARK: [(f32, f32); 8] = [
+        (174.0, 52.0), (181.0, 71.0), (200.0, 78.0), (181.0, 85.0),
+        (174.0, 104.0), (167.0, 85.0), (148.0, 78.0), (167.0, 71.0),
+    ];
+    canvas.polygon(&SPARK.map(|(x, y)| place(x, y)), STAR);
 }
 
 /// `theme` for what lies on the pills of the evening sky.

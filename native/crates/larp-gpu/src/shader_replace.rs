@@ -240,7 +240,6 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("776d835da5ffa646.compute"),
     promotion_contract!("7c1419b5888b6d38.compute"),
     promotion_contract!("7c649c422f6208e4.pixel", no_tuavs),
-    promotion_contract!("7e39ed4b99383eeb.pixel", no_tuavs),
     promotion_contract!("804b342cb4b9d1e9.compute"),
     promotion_contract!("84eafa50504bc9ef.compute"),
     promotion_contract!("85f8e9aba7fde2a6.compute"),
@@ -492,6 +491,9 @@ const SHADOW_ALPHA_CB: ReplacementKey = (ReplacementHash(0x922e_1d0e_e1e1_9a85),
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
 const FACE_RIG: ReplacementKey = (ReplacementHash(0x0aa7_9340_9479_4dbf), "compute");
 
+// Written and tuned specifically for NVIDIA wave-32 cards; non-NVIDIA cards keep translation.
+const NVIDIA_ALONE: ReplacementKey = (ReplacementHash(0x5772_4872_8544_d74b), "compute");
+
 fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u32) -> bool {
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
@@ -640,6 +642,9 @@ impl Replacements {
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
         ) {
+            return None;
+        }
+        if key == NVIDIA_ALONE && !larp_shader::emit::host_nvidia() {
             return None;
         }
         if matches!(key, SHADOW_CB | SHADOW_ALPHA_CB) && use_od {

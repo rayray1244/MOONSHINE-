@@ -232,7 +232,6 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("776d835da5ffa646.compute"),
     promotion_contract!("7c1419b5888b6d38.compute"),
     promotion_contract!("7c649c422f6208e4.pixel", no_tuavs),
-    promotion_contract!("7e39ed4b99383eeb.pixel", no_tuavs),
     promotion_contract!("804b342cb4b9d1e9.compute"),
     promotion_contract!("84eafa50504bc9ef.compute"),
     promotion_contract!("85f8e9aba7fde2a6.compute"),

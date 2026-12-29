@@ -25,4 +25,8 @@ const RETIRED: &[&str] = &[
     "72c739b61097456d.vertex",
     "f841ad74ec6e7367.mesh",
     "5bd95fdec765c0d6.mesh",
+    // Faulty deferred lighting/IBL pass (84 float-to-uint G-buffer albedo truncations,
+    // e.g. `uint v42 = v41.x`, zeroing diffuse albedo [0..1) and rendering buildings,
+    // roads, and vehicles pitch black while characters/emissives stay lit).
+    "7e39ed4b99383eeb.pixel",
 ];

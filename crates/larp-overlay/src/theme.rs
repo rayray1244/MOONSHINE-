@@ -114,10 +114,10 @@ impl Theme {
         warn: Rgb::hex(0xffdf7a),
         on_warn: Rgb::hex(0x1a1200),
         danger: Rgb::hex(0xff9aa8),
-        glow: Rgb::hex(0xff6f86),
-        sky_top: Rgb::hex(0x5b2180),
-        sky_mid: Rgb::hex(0xe8437f),
-        sky_low: Rgb::hex(0xff9150),
+        glow: Rgb::hex(0xff8c69),
+        sky_top: Rgb::hex(0x16082e),
+        sky_mid: Rgb::hex(0x3f176c),
+        sky_low: Rgb::hex(0x9a3276),
         night: Rgb::hex(0x2a0f45),
         day: Rgb::hex(0xfff4e8),
     };
@@ -138,10 +138,10 @@ impl Theme {
         warn: Rgb::hex(0xbfa06c),
         on_warn: Rgb::hex(0x1a1200),
         danger: Rgb::hex(0xbf7575),
-        glow: Rgb::hex(0xc9c9c9),
-        sky_top: Rgb::hex(0x161616),
-        sky_mid: Rgb::hex(0x3c3c3c),
-        sky_low: Rgb::hex(0x7d7d7d),
+        glow: Rgb::hex(0xc9d4e6),
+        sky_top: Rgb::hex(0x07090f),
+        sky_mid: Rgb::hex(0x131826),
+        sky_low: Rgb::hex(0x273145),
         night: Rgb::hex(0x0c0c0c),
         day: Rgb::hex(0xf2f2f2),
     };
@@ -163,9 +163,9 @@ impl Theme {
         on_warn: Rgb::hex(0xffffff),
         danger: Rgb::hex(0x943d3d),
         glow: Rgb::hex(0x3a3a38),
-        sky_top: Rgb::hex(0x4c5a68),
-        sky_mid: Rgb::hex(0x8f6f66),
-        sky_low: Rgb::hex(0xcf9d7d),
+        sky_top: Rgb::hex(0x384658),
+        sky_mid: Rgb::hex(0x745d63),
+        sky_low: Rgb::hex(0xc49177),
         night: Rgb::hex(0x2b2623),
         day: Rgb::hex(0xfdfdfc),
     };
@@ -187,9 +187,9 @@ impl Theme {
         on_warn: Rgb::hex(0x1a1200),
         danger: Rgb::hex(0xff5c6c),
         glow: Rgb::hex(0xff86b4),
-        sky_top: Rgb::hex(0x1d0f3a),
-        sky_mid: Rgb::hex(0x7b2a8e),
-        sky_low: Rgb::hex(0xff4d8d),
+        sky_top: Rgb::hex(0x100626),
+        sky_mid: Rgb::hex(0x3c1468),
+        sky_low: Rgb::hex(0xc92d78),
         night: Rgb::hex(0x0b0714),
         day: Rgb::hex(0xfff6fb),
     };
@@ -211,9 +211,9 @@ impl Theme {
         on_warn: Rgb::hex(0x1a1200),
         danger: Rgb::hex(0xff667a),
         glow: Rgb::hex(0x5ff0c0),
-        sky_top: Rgb::hex(0x06253a),
-        sky_mid: Rgb::hex(0x0f6f86),
-        sky_low: Rgb::hex(0x3fc7bd),
+        sky_top: Rgb::hex(0x041524),
+        sky_mid: Rgb::hex(0x0a3c59),
+        sky_low: Rgb::hex(0x1b8c99),
         night: Rgb::hex(0x06111a),
         day: Rgb::hex(0xeef9ff),
     };
@@ -235,9 +235,9 @@ impl Theme {
         on_warn: Rgb::hex(0x1a1200),
         danger: Rgb::hex(0xff4f79),
         glow: Rgb::hex(0xffc06a),
-        sky_top: Rgb::hex(0x3b1230),
-        sky_mid: Rgb::hex(0xa62f4f),
-        sky_low: Rgb::hex(0xff7f45),
+        sky_top: Rgb::hex(0x1f091d),
+        sky_mid: Rgb::hex(0x631b3d),
+        sky_low: Rgb::hex(0xd4563d),
         night: Rgb::hex(0x120a0d),
         day: Rgb::hex(0xfff5ee),
     };
@@ -258,10 +258,10 @@ impl Theme {
         warn: Rgb::hex(0xc2a46e),
         on_warn: Rgb::hex(0x1a1200),
         danger: Rgb::hex(0xc67d81),
-        glow: Rgb::hex(0xc9c9c9),
-        sky_top: Rgb::hex(0x161616),
-        sky_mid: Rgb::hex(0x3c3c3c),
-        sky_low: Rgb::hex(0x7d7d7d),
+        glow: Rgb::hex(0xc9d4e6),
+        sky_top: Rgb::hex(0x07090f),
+        sky_mid: Rgb::hex(0x131826),
+        sky_low: Rgb::hex(0x273145),
         night: Rgb::hex(0x0c0c0c),
         day: Rgb::hex(0xf2f2f2),
     };
@@ -283,9 +283,9 @@ impl Theme {
         on_warn: Rgb::hex(0xffffff),
         danger: Rgb::hex(0x8c3838),
         glow: Rgb::hex(0x3a3a38),
-        sky_top: Rgb::hex(0x4c5a68),
-        sky_mid: Rgb::hex(0x8f6f66),
-        sky_low: Rgb::hex(0xcf9d7d),
+        sky_top: Rgb::hex(0x384658),
+        sky_mid: Rgb::hex(0x745d63),
+        sky_low: Rgb::hex(0xc49177),
         night: Rgb::hex(0x2b2623),
         day: Rgb::hex(0xfdfdfc),
     };
@@ -306,10 +306,10 @@ impl Theme {
         warn: Rgb::hex(0xb8b8b8),
         on_warn: Rgb::hex(0x1a1200),
         danger: Rgb::hex(0xffffff),
-        glow: Rgb::hex(0xc9c9c9),
-        sky_top: Rgb::hex(0x161616),
-        sky_mid: Rgb::hex(0x3c3c3c),
-        sky_low: Rgb::hex(0x7d7d7d),
+        glow: Rgb::hex(0xc9d4e6),
+        sky_top: Rgb::hex(0x07090f),
+        sky_mid: Rgb::hex(0x131826),
+        sky_low: Rgb::hex(0x273145),
         night: Rgb::hex(0x0c0c0c),
         day: Rgb::hex(0xf2f2f2),
     };
@@ -491,6 +491,9 @@ mod tests {
             for declaration in rules.iter().flat_map(|body| body.split(';')) {
                 if let Some(token) = declaration.trim().strip_prefix("--") {
                     let (key, value) = token.split_once(':').unwrap();
+                    if key.trim() == "star-opacity" {
+                        continue;
+                    }
                     assert!(Rgb::parse(value.trim()).is_some(), "{name}: {token}");
                     spec.push_str(&format!(";{key}={value}"));
                 }

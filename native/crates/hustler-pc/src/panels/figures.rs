@@ -102,10 +102,9 @@ impl Figures {
     }
 }
 
-/// The version of Vodka Continued this belongs to.
+/// The MOONSHINE release version shown on the in-game overlay.
 fn version() -> &'static str {
-    const PROGRAM: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../apps/larp/Cargo.toml"));
-    PROGRAM.lines().find_map(|line| line.strip_prefix("version = \"")?.split('"').next()).unwrap_or_default()
+    "0.11.1"
 }
 
 /// Where the panel lies and how large it is, as in the normal renderer (`larp-gpu`, `overlay/fit.rs`).

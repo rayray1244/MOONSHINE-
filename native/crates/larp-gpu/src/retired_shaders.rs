@@ -9,4 +9,8 @@
 /// tested ways. An old folder must not be mixed with a new build.)
 const RETIRED: &[&str] = &[
     "23f70fe3863757dc.vertex",
+    // Faulty deferred lighting/IBL pass (84 float-to-uint G-buffer albedo truncations,
+    // e.g. `uint v42 = v41.x`, zeroing diffuse albedo [0..1) and rendering buildings,
+    // roads, and vehicles pitch black while characters/emissives stay lit).
+    "7e39ed4b99383eeb.pixel",
 ];

@@ -13,10 +13,16 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use larp_shader::RootType;
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, USER_RTAS};
-use larp_shader::emit::{HostShader, Strips, USER_ZERO};
+use larp_shader::emit::{HostShader, Strips, USER_MEMORY_BASE, USER_VIEW_BIAS, USER_ZERO};
 
 use crate::native_pack::{Form, Pack, check_of};
 use crate::shader_replace::{fingerprint, stage_name};
+
+/// The sun shadow's tile programs (depth pass and classifier): with views promoted into the
+/// root signature, whole 16x16 tiles of lit pixels come out in shadow. Match Normal's
+/// `sun_tile_lean_compute_guard` and Tequila's `SUN_TILES` by translating unpromoted (heap-only)
+/// and never applying hand-written replacements to these two hashes.
+const SUN_TILES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
 
 /// Places of the stages in the pack.
 const PLACES: [&str; 5] = ["quad", "vertex", "pixel", "compute", "mesh"];
@@ -52,7 +58,7 @@ pub fn settings() -> Result<String> {
     }
     let _ = crate::shader_replace::open();
     let rep = blake3::Hash::from_bytes(crate::shader_replace::identity()).to_hex();
-    Ok(format!("{adapter} {} rep:{}", crate::shader_cache::settings(), &rep[..16]))
+    Ok(format!("{adapter} {} rep:{} sun-heap", crate::shader_cache::settings(), &rep[..16]))
 }
 
 fn plain() -> Form {
@@ -70,17 +76,22 @@ fn described(host: &HostShader) -> Option<HostShader> {
     let structures = USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS);
     let mut new = host.clone();
     new.dxil = Vec::new();
+    let mut changed = false;
     for word in &mut new.user_data {
         let RootType::Other(what) = word.root else { continue };
-        if !structures.contains(&what) {
-            continue;
+        if structures.contains(&what) {
+            let register = SLOT_RTAS + (what - USER_RTAS) as u8;
+            // (An entry of a table is 32 bytes, eight words.)
+            new.promoted_srvs.push((register, word.slot, word.dword / 8, u32::from(host.root_uavs.contains(&register))));
+            (word.root, word.slot, word.dword) = (RootType::Other(USER_ZERO), 0, 0);
+            changed = true;
+        } else if matches!(what, USER_VIEW_BIAS | USER_MEMORY_BASE) {
+            // Native binds exact addresses and has no host memory base table; match Tequila `bindings.rs`.
+            (word.root, word.slot, word.dword) = (RootType::Other(USER_ZERO), 0, 0);
+            changed = true;
         }
-        let register = SLOT_RTAS + (what - USER_RTAS) as u8;
-        // (An entry of a table is 32 bytes, eight words.)
-        new.promoted_srvs.push((register, word.slot, word.dword / 8, u32::from(host.root_uavs.contains(&register))));
-        (word.root, word.slot, word.dword) = (RootType::Other(USER_ZERO), 0, 0);
     }
-    (new.promoted_srvs.len() > host.promoted_srvs.len()).then_some(new)
+    changed.then_some(new)
 }
 
 fn native_program(container: &[u8]) -> Option<larp_shader::NativeProgram> {
@@ -95,6 +106,14 @@ fn native_program(container: &[u8]) -> Option<larp_shader::NativeProgram> {
 fn translated(container: &[u8], quad: bool) -> Result<(HostShader, Vec<u8>)> {
     let hash_hex = blake3::hash(container).to_hex();
     let hash = &hash_hex[..16];
+    if SUN_TILES.contains(&hash) {
+        let (host, bindings) = crate::shader_cache::interface(container, quad, Form::new(true, Strips::default()))?;
+        let bindings = match described(&host) {
+            Some(new) => crate::shader_cache::interface_of(container, quad, &new),
+            None => bindings,
+        };
+        return Ok((host, bindings));
+    }
     let replacement_stage = if quad {
         None
     } else {

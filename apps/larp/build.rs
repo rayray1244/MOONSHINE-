@@ -59,13 +59,13 @@ fn icon() {
     let res = exe_icon::resource(&ico).unwrap_or_else(|| panic!("{}: not a whole icon file", from.display()));
     let version = env!("CARGO_PKG_VERSION");
     let strings = [
-        ("CompanyName", "Vodka Continued"),
-        ("FileDescription", "Vodka Continued"),
+        ("CompanyName", "MOONSHINE"),
+        ("FileDescription", "MOONSHINE"),
         ("FileVersion", version),
-        ("InternalName", "vodka-continued"),
-        ("LegalCopyright", "VODKA by skuza and contributors, GPL-3.0-or-later"),
-        ("OriginalFilename", "vodka-continued.exe"),
-        ("ProductName", "Vodka Continued"),
+        ("InternalName", "moonshine"),
+        ("LegalCopyright", "MOONSHINE (GPL-3.0-or-later)"),
+        ("OriginalFilename", "moonshine.exe"),
+        ("ProductName", "MOONSHINE"),
         ("ProductVersion", version),
     ];
     let res = exe_icon::with_version(res, version, &strings).unwrap_or_else(|| panic!("no version in {version}"));
