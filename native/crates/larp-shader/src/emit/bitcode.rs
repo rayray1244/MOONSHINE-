@@ -190,6 +190,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -473,6 +475,10 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Float(u32::from(bits)))
+    }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
@@ -525,10 +531,31 @@ impl Module {
     /// The value of an f32 constant; `None` for anything else.
     pub fn f32_value(&self, v: V) -> Option<f32> {
         match v {
-            V::Const(i) => match self.consts[i as usize].1 {
-                Const::Float(bits) => Some(f32::from_bits(bits)),
-                _ => None,
-            },
+            V::Const(i) => {
+                let (ty, c) = &self.consts[i as usize];
+                match c {
+                    Const::Float(bits) if self.types[ty.0 as usize] == TypeDef::Float => {
+                        Some(f32::from_bits(*bits))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The raw IEEE-754 binary16 bitpattern of a `half` constant; `None` for anything else.
+    pub fn f16_value(&self, v: V) -> Option<u16> {
+        match v {
+            V::Const(i) => {
+                let (ty, c) = &self.consts[i as usize];
+                match c {
+                    Const::Float(bits) if self.types[ty.0 as usize] == TypeDef::Half => {
+                        Some(*bits as u16)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -538,12 +565,15 @@ impl Module {
         loop {
             match v {
                 V::Const(i) => {
-                    return match self.consts[i as usize].1 {
-                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                    let (ty, c) = &self.consts[i as usize];
+                    return match c {
+                        Const::Float(bits) if self.types[ty.0 as usize] == TypeDef::Float => {
+                            Some(f32::from_bits(*bits))
+                        }
                         Const::Int(bits)
-                            if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) =>
+                            if matches!(self.types[ty.0 as usize], TypeDef::Int(32)) =>
                         {
-                            Some(f32::from_bits(bits as u32))
+                            Some(f32::from_bits(*bits as u32))
                         }
                         _ => None,
                     };
@@ -2674,7 +2704,9 @@ impl Module {
                         // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
                         // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
                         // sign-bit negations strictly IEEE-exact.
-                        let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                        let is_fneg = *op == Bin::Sub
+                            && (self.f32_value(*a) == Some(0.0)
+                                || matches!(self.f16_value(*a), Some(0x0000 | 0x8000)));
                         if self.fast_fp
                             && !strict_fp[i as usize]
                             && !is_fneg

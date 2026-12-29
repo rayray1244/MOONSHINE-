@@ -102,6 +102,10 @@ mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;
+/// Values from a mesh to a pixel program through memory ([`translate_through_memory`]), over the
+/// title's own programs and synthetic DXIL validation cases.
+#[cfg(test)]
+mod through_memory_tests;
 #[cfg(test)]
 mod partial_wave_tests;
 #[cfg(test)]
@@ -150,15 +154,16 @@ pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
-    PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
-    SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
-    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
-    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
-    USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
-    view_heap_limit, view_title_limit,
+    PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, RING_BYTES, RING_SIZE,
+    RING_START, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY,
+    SHIFT_STRUCTURE, SLOT_RING, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV,
+    SLOT_TABLES, SLOT_WORDS, TABLE_SLOT_MASK, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
+    USER_PROMOTED_SRV_SHIFTS, USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit,
+    set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use lower::native_fp16_enabled;
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting,
@@ -209,6 +214,130 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
     })
+}
+
+/// Adaptive Wave32 mesh shader `LocalSize=32` folding mode (`LARP_MESH_LS32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MeshLs32 {
+    /// Disabled (`0`/`off`/`false`/`no`): keep console mesh workgroup size (`[128, 1, 1]`).
+    Off = 0,
+    /// Default adaptive mode on Wave32 (unset, `auto`/`1`/`on`/`true`/`yes`): fold proven
+    /// lane-independent, zero-LDS, zero-barrier, zero-UAV-write mesh shaders with compact
+    /// output storage (`<= 8 KiB`, e.g. depth/shadow/lightweight geometry) to `[32, 1, 1]`
+    /// single-warp multi-pass execution, keeping heavy high-attribute G-Buffer / foliage
+    /// mesh shaders (`> 8 KiB`) at `[128, 1, 1]` to preserve SM active-warp latency hiding.
+    Auto = 1,
+    /// Explicit A/B mode (`all`): fold all proven safe zero-LDS, zero-barrier, zero-UAV-write,
+    /// lane-independent mesh shaders regardless of output byte size.
+    All = 2,
+}
+
+fn parse_mesh_ls32(value: Option<&str>) -> MeshLs32 {
+    match value.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            MeshLs32::Off
+        }
+        Some(v) if v.eq_ignore_ascii_case("all") => MeshLs32::All,
+        _ => MeshLs32::Auto,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MESH_LS32: std::cell::Cell<Option<MeshLs32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_MESH_LS32` (default [`MeshLs32::Auto`] on Wave32; `0`/`off`/`false`/`no` disables,
+/// `all` folds every proven-safe mesh for A/B testing): controls Wave32 single-warp
+/// `LocalSize=32` folding for formally-proven-safe mesh shaders.
+pub fn mesh_ls32() -> MeshLs32 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MESH_LS32.get() {
+        return mode;
+    }
+    parse_mesh_ls32(std::env::var("LARP_MESH_LS32").ok().as_deref())
+}
+
+fn parse_heap_at_root(value: Option<&str>, nvidia: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("words")
+                || v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => nvidia,
+    }
+}
+
+thread_local! {
+    static HEAP_AT_ROOT_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with `LARP_HEAP_AT_ROOT` (`SLOT_WORDS`) disabled on the current thread.
+/// Used by `inline_cs` when re-emitting temporary `SLOT_TABLES` loads that `fold_lists`
+/// immediately folds into root constants.
+pub fn with_heap_at_root_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HEAP_AT_ROOT_DISABLED.set(self.0);
+        }
+    }
+    let _reset = Reset(HEAP_AT_ROOT_DISABLED.replace(true));
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HEAP_AT_ROOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether translated shaders read named entries of their descriptor word lists at a root address
+/// ([`SLOT_WORDS`], `bitcode::heap_root`; `LARP_HEAP_AT_ROOT=words`) instead of through the
+/// `t<SLOT_TABLES>` raw buffer view. Default ON on NVIDIA profiles unless disabled via
+/// `LARP_HEAP_AT_ROOT=0|off|false|no`, or opt-in via `words`/`1`/`on`/`true`/`yes`.
+pub fn heap_at_root() -> bool {
+    if HEAP_AT_ROOT_DISABLED.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_HEAP_AT_ROOT.get() {
+        return on;
+    }
+    parse_heap_at_root(std::env::var("LARP_HEAP_AT_ROOT").ok().as_deref(), host_nvidia())
+}
+
+#[cfg(test)]
+#[test]
+fn heap_at_root_defaults_on_for_nvidia_and_honors_overrides() {
+    assert!(parse_heap_at_root(None, true));
+    assert!(!parse_heap_at_root(None, false));
+    for off in ["0", "off", "OFF", "false", "no", " No "] {
+        assert!(!parse_heap_at_root(Some(off), true));
+        assert!(!parse_heap_at_root(Some(off), false));
+    }
+    for on in ["words", "WORDS", "1", "on", "true", "yes"] {
+        assert!(parse_heap_at_root(Some(on), true));
+        assert!(parse_heap_at_root(Some(on), false));
+    }
 }
 
 /// Use the host's float multiply for the legacy multiply family.
@@ -628,12 +757,16 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let first = translate_for_host(container);
+    translate_with_ring(container, false)
+}
+
+fn translate_with_ring(container: &[u8], ring: bool) -> Result<HostShader, ShaderError> {
+    let first = translate_for_host_mode(container, ring);
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program that
     // does not translate for 64 lanes is translated once more with the forms for 32 lanes,
     // the ones tested on NVIDIA. Every program that translates stays as it was.
     if matches!(first, Err(ShaderError::Unsupported { .. })) && host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32() {
-        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
+        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host_mode(container, ring)) {
             return Ok(shader);
         }
     }
@@ -653,7 +786,7 @@ pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, Shad
 
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
 /// asks for).
-fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
+fn translate_for_host_mode(container: &[u8], ring: bool) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
@@ -665,12 +798,12 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+        match translate_built_mode(&c, &native, &q, ring) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built_mode(&c, &native, &p, ring)
 }
 
 /// A pixel variant paired only with a reduced mesh output signature.
@@ -717,6 +850,30 @@ pub fn link_mesh(
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] of a mesh or pixel program's container, as the half of a pair whose values go
+/// from one to the other through memory ([`SLOT_RING`]). An error for a program of another stage,
+/// one that hands on or reads no value, a mesh program that writes memory or has values for a
+/// whole primitive, and one with values past the rows left for it.
+pub fn translate_through_memory(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_with_ring(container, true)
+}
+
+/// The values (dwords) the vertex or mesh program of `container` hands on for a vertex, without
+/// the system's: what [`translate_through_memory`] would keep in memory.
+pub fn values_handed_on(container: &[u8]) -> u32 {
+    let Ok(c) = Container::parse(container) else {
+        return 0;
+    };
+    let Some(Ok(outputs)) = c.part(FourCC::OSG1).map(|part| signature(part.data)) else {
+        return 0;
+    };
+    outputs
+        .iter()
+        .filter(|e| e.kind == 0)
+        .map(|e| u32::from(e.cols))
+        .sum()
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -823,11 +980,16 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// lane going on past the kill if `LARP_KILLS_GO_ON` takes it ([`kills_go_on`]: an AMD
 /// card's default but on RDNA 2, unless turned off), else with the killed lanes leaving at the
 /// kill.
-fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_built_mode(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    ring: bool,
+) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
-        return structure::without_live_quads(|| translate_structured(c, native, p));
+        return structure::without_live_quads(|| translate_structured_mode(c, native, p, ring));
     }
     if no_live_quads() {
         if kills_go_on_takes(kills_go_on(), lower::host_is_amd(), kills_go_on_default(), by_hash::hash(c))
@@ -835,20 +997,22 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         {
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match with_discard_helpers(by_hash::hash(c), || translate_structured(c, native, p)) {
+            return match with_discard_helpers(by_hash::hash(c), || {
+                translate_structured_mode(c, native, p, ring)
+            }) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
-                    structure::without_live_quads(|| translate_structured(c, native, p))
+                    structure::without_live_quads(|| translate_structured_mode(c, native, p, ring))
                 }
                 r => r,
             };
         }
-        return structure::without_live_quads(|| translate_structured(c, native, p));
+        return structure::without_live_quads(|| translate_structured_mode(c, native, p, ring));
     }
-    match translate_structured(c, native, p) {
+    match translate_structured_mode(c, native, p, ring) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
             FELL_BACK.with(|f| f.set(Some(e)));
-            structure::without_live_quads(|| translate_structured(c, native, p))
+            structure::without_live_quads(|| translate_structured_mode(c, native, p, ring))
         }
         r => r,
     }
@@ -1201,15 +1365,20 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
-/// [`translate_built`] of one structurisation.
-fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+/// [`translate_built_mode`] of one structurisation.
+fn translate_structured_mode(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    ring: bool,
+) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(p, native)?;
     let st = st?;
-    emit(c, native, p, &st, &io, &res)
+    emit_mode(c, native, p, &st, &io, &res, ring)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -1221,6 +1390,18 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_mode(c, native, p, st, io, res, false)
+}
+
+fn emit_mode(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    ring: bool,
+) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
@@ -1231,11 +1412,11 @@ pub fn emit(
     let gone = by_hash::stripped_gone(c);
     let loops_open = by_hash::loops_open(c);
     let r = ir::with_gone(gone, || {
-        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
+        ir::with_loops_open(loops_open, || match emit_forms_mode(c, native, p, st, io, res, ring) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                lower::with_measured_descriptors(|| emit_forms_mode(c, native, p, st, io, res, ring))
             }
             r => r,
         })
@@ -1248,14 +1429,14 @@ pub fn emit(
     r
 }
 
-/// [`emit`]: the forms tried.
-fn emit_forms(
+fn emit_forms_mode(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    ring: bool,
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
@@ -1266,7 +1447,7 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
-    let chosen = choose_form(c, native, p, st, io, res)?;
+    let chosen = choose_form_mode(c, native, p, st, io, res, ring)?;
     // Only the winning attempt matters. For instance, 2cc4c197ee29e291
     // discards an earlier attempt with a divergent barrier.
     let need_pairs = chosen.loop_barriers || chosen.split_lds_atomics;
@@ -1379,13 +1560,14 @@ fn settled<T>(r: Result<T, ShaderError>, paired_err: Option<(usize, &'static str
     }
 }
 
-fn choose_form(
+fn choose_form_mode(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    ring: bool,
 ) -> Result<Form, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
@@ -1401,7 +1583,7 @@ fn choose_form(
             return local.map(|(shader, _)| shader);
         }
     }
-    let original = emit_program(c, native, p, st, io, res);
+    let original = emit_program_mode(c, native, p, st, io, res, ring);
     let original_needs = lower::take_needs();
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -1580,7 +1762,7 @@ fn choose_form(
                 let (again, wide) = ir::without_stall_guard(|| {
                     lower::take_needs();
                     lower::take_live_quads();
-                    choose_form(c, native, p, st, io, res)
+                    choose_form_mode(c, native, p, st, io, res, ring)
                 });
                 if again.is_ok() && !wide {
                     return again;
@@ -1638,7 +1820,7 @@ fn choose_form(
         let tio = io::raise(&tp, native)?;
         let tres = resource::track(&tp, &native.layout, native.stage, Some(&tst))?;
         lower::take_needs();
-        let attempt = emit_program(c, native, &tp, &tst, &tio, &tres);
+        let attempt = emit_program_mode(c, native, &tp, &tst, &tio, &tres, ring);
         let tneeds = lower::take_needs();
         let out = match attempt {
             // (a descriptor joined after a per-lane skip, as above: widened where possible in a
@@ -1659,7 +1841,7 @@ fn choose_form(
                         lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
                     })
                 } else {
-                    lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
+                    lower::with_split_joins(|| emit_program_mode(c, native, &tp, &tst, &tio, &tres, ring))
                 }
             }
             r => r,
@@ -1667,7 +1849,7 @@ fn choose_form(
         out.map(|(shader, _)| shader)
     })();
     if threaded.is_err() && deferred_split_joins {
-        let split = lower::with_split_joins(|| emit_program(c, native, p, st, io, res));
+        let split = lower::with_split_joins(|| emit_program_mode(c, native, p, st, io, res, ring));
         return settled(split.map(|(shader, _)| shader), paired_err);
     }
     settled(threaded, paired_err)
@@ -1942,6 +2124,18 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(Form, Option<u32>), ShaderError> {
+    emit_program_mode(c, native, p, st, io, res, false)
+}
+
+fn emit_program_mode(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    ring: bool,
+) -> Result<(Form, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -2022,6 +2216,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        ring,
     };
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));

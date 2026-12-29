@@ -50,6 +50,7 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
         outputs: vec![],
         prims: vec![],
         mesh_stride: 0,
+        ring: false,
     };
     take_needs();
     let first = lower(&parts);
@@ -132,6 +133,7 @@ fn check_select(wave64: bool, retry: bool) {
         outputs: vec![],
         prims: vec![],
         mesh_stride: 0,
+        ring: false,
     };
     let shared = Shared::of(&parts);
     let bad = Default::default();

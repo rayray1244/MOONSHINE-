@@ -12,10 +12,12 @@
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
-//! default, stated), plus a separate -Od tiled-shadow variant for affected
-//! Blackwell drivers. Validation is on and also writes the container's hash
-//! (native D3D12 refuses a container without one outside developer mode);
-//! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
+//! default, stated), `-enable-16bit-types` (native SM 6.2+ `float16_t` /
+//! `uint16_t` on SM 6.6 targets), plus a separate -Od tiled-shadow variant
+//! for affected Blackwell drivers. Validation is on and also writes the
+//! container's hash (native D3D12 refuses a container without one outside
+//! developer mode); `-Qstrip_reflect` drops the reflection part, which no
+//! runtime reads.
 //!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
@@ -138,7 +140,7 @@ fn dxc() -> PathBuf {
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-enable-16bit-types", "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -232,7 +234,7 @@ fn replacements() {
         .open(repo.join("target").join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
-    let mut include = None;
+    let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
     newest_include(&shaders, &mut include);
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();

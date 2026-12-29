@@ -266,17 +266,83 @@ fn count(queue: usize, at: usize) {
 }
 
 static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static COMPUTE_WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncPreludeSplit {
+    Never,
+    Waiting,
+    Always,
+}
+
+fn async_prelude_split_mode(value: Option<&str>) -> AsyncPreludeSplit {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no" | "never") => AsyncPreludeSplit::Never,
+        Some("1" | "on" | "true" | "yes" | "always") => AsyncPreludeSplit::Always,
+        _ => AsyncPreludeSplit::Waiting,
+    }
+}
 
 fn recent_compute(frame: u64, last: u64) -> bool {
     frame.checked_sub(last).is_some_and(|age| age <= 4)
 }
 
-/// Expose the upload fence ahead of title work only while compute is active.
+fn should_split_async_prelude(
+    async_on: bool,
+    mode: AsyncPreludeSplit,
+    frame: u64,
+    last_compute: u64,
+    waiting: u32,
+) -> bool {
+    if !async_on {
+        return false;
+    }
+    match mode {
+        AsyncPreludeSplit::Never => false,
+        AsyncPreludeSplit::Waiting => waiting > 0,
+        AsyncPreludeSplit::Always => recent_compute(frame, last_compute),
+    }
+}
+
+/// Marks a compute-queue submission currently blocked waiting to acquire
+/// `Host::submitted`, so an in-progress graphics submission can split its
+/// upload prelude into an early fence group only when compute is actually
+/// waiting for it.
+pub(crate) struct ComputeWaitGuard(bool);
+
+impl ComputeWaitGuard {
+    pub(crate) fn enter(waiting: bool) -> Self {
+        if waiting {
+            COMPUTE_WAITING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Self(waiting)
+    }
+}
+
+impl Drop for ComputeWaitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            COMPUTE_WAITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+/// Expose the upload fence ahead of title work only when explicitly requested
+/// (`LARP_ASYNC_PRELUDE_SPLIT=1`) or when a compute submission is queued
+/// waiting on the submission lock. `LARP_ASYNC_PRELUDE_SPLIT=0` disables
+/// splitting altogether.
 pub(crate) fn split_async_prelude() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| async_compute() && !std::env::var("LARP_ASYNC_PRELUDE_SPLIT")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
-        && recent_compute(crate::frame::current(), LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed))
+    static MODE: std::sync::OnceLock<AsyncPreludeSplit> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        async_prelude_split_mode(std::env::var("LARP_ASYNC_PRELUDE_SPLIT").ok().as_deref())
+    });
+    should_split_async_prelude(
+        async_compute(),
+        mode,
+        crate::frame::current(),
+        LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed),
+        COMPUTE_WAITING.load(std::sync::atomic::Ordering::Acquire),
+    )
 }
 
 #[test]
@@ -285,6 +351,38 @@ fn async_prelude_requires_recent_compute() {
     assert!(recent_compute(0, 0));
     assert!(recent_compute(12, 8));
     assert!(!recent_compute(13, 8));
+}
+
+#[test]
+fn async_prelude_split_defaults_to_queued_compute_and_honors_overrides() {
+    assert_eq!(async_prelude_split_mode(None), AsyncPreludeSplit::Waiting);
+    assert_eq!(async_prelude_split_mode(Some("")), AsyncPreludeSplit::Waiting);
+    for v in ["0", "off", "false", "no", "NEVER"] {
+        assert_eq!(async_prelude_split_mode(Some(v)), AsyncPreludeSplit::Never, "{v}");
+    }
+    for v in ["1", "on", "true", "yes", "ALWAYS"] {
+        assert_eq!(async_prelude_split_mode(Some(v)), AsyncPreludeSplit::Always, "{v}");
+    }
+    // Off when async compute itself is disabled.
+    assert!(!should_split_async_prelude(false, AsyncPreludeSplit::Always, 10, 10, 1));
+    assert!(!should_split_async_prelude(false, AsyncPreludeSplit::Waiting, 10, 10, 1));
+    // Waiting mode only splits while a compute submission is queued.
+    assert!(!should_split_async_prelude(true, AsyncPreludeSplit::Waiting, 10, 10, 0));
+    assert!(should_split_async_prelude(true, AsyncPreludeSplit::Waiting, 10, u64::MAX, 1));
+    // Never mode disables splitting even when compute is waiting.
+    assert!(!should_split_async_prelude(true, AsyncPreludeSplit::Never, 10, 10, 2));
+    // Always mode splits whenever compute ran recently, even with none queued.
+    assert!(should_split_async_prelude(true, AsyncPreludeSplit::Always, 10, 8, 0));
+    assert!(!should_split_async_prelude(true, AsyncPreludeSplit::Always, 20, 8, 1));
+    // Guard tracks waiting count symmetrically.
+    let base = COMPUTE_WAITING.load(std::sync::atomic::Ordering::Acquire);
+    {
+        let _idle = ComputeWaitGuard::enter(false);
+        assert_eq!(COMPUTE_WAITING.load(std::sync::atomic::Ordering::Acquire), base);
+        let _active = ComputeWaitGuard::enter(true);
+        assert_eq!(COMPUTE_WAITING.load(std::sync::atomic::Ordering::Acquire), base + 1);
+    }
+    assert_eq!(COMPUTE_WAITING.load(std::sync::atomic::Ordering::Acquire), base);
 }
 
 /// A submission is prepared for host queue `queue`.

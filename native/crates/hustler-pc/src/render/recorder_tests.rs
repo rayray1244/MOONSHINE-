@@ -585,7 +585,7 @@ fn table_words_reuse_only_their_own_fresh_buffer() {
     });
     let reused = || d.r.views.counts.reused_buffers();
     for slot_entries in [vec![], vec![(TABLE_A, 0)]] {
-        let plan = Plan { slot_entries, system: None, stages: Vec::new(), dwords: 0 };
+        let plan = Plan { slot_entries, system: None, words_root: None, stages: Vec::new(), dwords: 0 };
         d.rec.tables[0][0] = Table { run: NONE, cells: entries.to_vec(), ..Table::default() };
         let before = reused();
         // SAFETY: the desk owns both records and the buffer stays live.
@@ -688,7 +688,7 @@ fn ready_table_words_change_with_the_numbered_entries() {
     persistent(&d);
     // Both 20 and 22 have short addresses. Each slot requires one of
     // those entries to be a descriptor number instead.
-    let plan = Plan { slot_entries: vec![(TABLE_A, 0), (TABLE_B, 2)], system: None, stages: Vec::new(), dwords: 0 };
+    let plan = Plan { slot_entries: vec![(TABLE_A, 0), (TABLE_B, 2)], system: None, words_root: None, stages: Vec::new(), dwords: 0 };
     let layout = d.layout(3, &[], &[], &[]);
     d.rec.tables[0][0] = Table { layout, run: 20, ..Table::default() };
     // SAFETY: the layout, immutable plan and three persistent views live through these lookups.

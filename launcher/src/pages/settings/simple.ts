@@ -93,7 +93,7 @@ export async function applyAutoOptimizePc(): Promise<void> {
   state.config.launch.rainFix = true
   state.config.launch.ultrawide = uw
   state.config.launch.resolution = res
-  state.config.launch.noLetterbox = !uw
+  state.config.launch.noLetterbox = uw
 
   // 2. Vendor & VRAM-tier upscaler + frame gen + latency + lossless hygiene
   const upscalerMode = gb >= 15 ? 'quality' : gb >= 10 ? 'balanced' : 'performance'
@@ -135,6 +135,47 @@ export async function applyAutoOptimizePc(): Promise<void> {
   await flushPendingWrites()
   const gpuLabel = compactGpuName(hw?.gpu) || 'PC'
   setNotice(t('Auto-optimized for {0}: {1}', gpuLabel, summaryParts.join(' · ')))
+  views.drawSettingsTabContent()
+  views.updateChrome()
+}
+
+/**
+ * 1-Click PS5 Pro DualSense (Max) preset:
+ * Enables Native HID, Adaptive Triggers, HD Haptics (USB & Bluetooth),
+ * Built-in Speaker, Wanted Stars Player LEDs, Character Light Bar, and Touchpad.
+ */
+export async function applyDualSensePs5ProPreset(): Promise<void> {
+  state.config.launch.dsInput = 'native'
+  state.config.launch.dsTriggers = true
+  state.config.launch.dsTriggerStrength = 'strong'
+  state.config.launch.dsHaptics = true
+  state.config.launch.dsLightbar = 'dynamic'
+
+  const presetSettings: Record<string, string> = {
+    controller_connection: 'auto',
+    controller_vibration_strength: '10',
+    controller_trigger_strength: '10',
+    controller_speaker: 'on',
+    controller_speaker_volume: '10',
+    controller_speaker_phone: 'on',
+    controller_cop_scanner: 'on',
+    controller_light_bar: 'on',
+    controller_light_bar_jason: 'blue',
+    controller_light_bar_lucia: 'magenta',
+    controller_wanted_stars: 'on',
+    controller_touchpad: 'map and swipes',
+    controller_led_brightness: 'high',
+    controller_touchpad_split: 'on',
+  }
+  for (const [key, value] of Object.entries(presetSettings)) {
+    if (state.definitions.size === 0 || state.definitions.has(key)) {
+      saveTitleSetting(key, value)
+    }
+  }
+
+  await saveConfig(t('PS5 Pro DualSense (Max)'))
+  await flushPendingWrites()
+  setNotice(t('PS5 Pro DualSense preset applied.'))
   views.drawSettingsTabContent()
   views.updateChrome()
 }
@@ -207,6 +248,18 @@ export function renderSimpleSettings(): string {
   const curRes = state.config.launch.resolution || 'default'
 
   const gameDir = state.config.paths.gameDir || '—'
+
+  const dsTriggersOn = state.config.launch.dsTriggers
+  const dsHapticsOn = state.config.launch.dsHaptics
+  const gyroRaw = settingValue('controller_gyro_aim')
+  const gyroVal = gyroRaw === 'default' ? 'off' : gyroRaw
+  const lightbarColorRaw = settingValue('controller_light_bar_color')
+  const lightbarColorVal = lightbarColorRaw === 'default' ? 'default' : lightbarColorRaw
+  const lightbarChoices = state.definitions.get('controller_light_bar_color')?.choices ?? [
+    'blue', 'red', 'amber', 'magenta', 'green', 'purple', 'white', 'battery', 'weather',
+  ]
+  const speakerRaw = settingValue('controller_speaker')
+  const speakerVal = speakerRaw === 'default' ? 'on' : speakerRaw
 
   return `
     <div class="simple-wrap">
@@ -371,6 +424,59 @@ export function renderSimpleSettings(): string {
             ${tx('Controls & Keybinds')} →
           </button>
         </section>
+
+        <section class="simple-card simple-card-wide">
+          <div class="simple-card-head">
+            <h3>${tx('DualSense PS5 Pro')}</h3>
+            <button type="button" class="btn sm primary simple-ds-preset" data-simple-action="dualsense-ps5-pro">
+              ${tx('PS5 Pro DualSense (Max)')}
+            </button>
+          </div>
+
+          <div class="simple-ds-grid">
+            <div class="simple-ds-col">
+              <label class="simple-toggle-row">
+                <span>${tx('Adaptive triggers')}</span>
+                <input type="checkbox" class="switch" data-simple-toggle="ds_triggers"${dsTriggersOn ? ' checked' : ''}>
+              </label>
+
+              <label class="simple-toggle-row">
+                <span>${tx('HD Haptics (USB & Bluetooth)')}</span>
+                <input type="checkbox" class="switch" data-simple-toggle="ds_haptics"${dsHapticsOn ? ' checked' : ''}>
+              </label>
+
+              <div class="simple-inline-row">
+                <label for="simple-ds-speaker">${tx('Controller speaker')}</label>
+                <select id="simple-ds-speaker" class="input simple-select" data-simple-select="controller_speaker">
+                  <option value="off"${speakerVal === 'off' ? ' selected' : ''}>${tx('Off')}</option>
+                  <option value="on"${speakerVal === 'on' ? ' selected' : ''}>${tx('Controller only')}</option>
+                  <option value="both"${speakerVal === 'both' ? ' selected' : ''}>${tx('Controller and main output')}</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="simple-ds-col">
+              <div class="simple-field">
+                <div class="simple-inline-label">${tx('Gyro aiming')}</div>
+                <div class="simple-pills cols-3">
+                  ${pill('controller_gyro_aim', 'off', t('Off'), gyroVal === 'off')}
+                  ${pill('controller_gyro_aim', 'while aiming', t('While aiming'), gyroVal === 'while aiming')}
+                  ${pill('controller_gyro_aim', 'always on', t('Always on'), gyroVal === 'always on')}
+                </div>
+              </div>
+
+              <div class="simple-inline-row">
+                <label for="simple-ds-lightbar">${tx('Light bar')}</label>
+                <select id="simple-ds-lightbar" class="input simple-select" data-simple-select="controller_light_bar_color">
+                  <option value="default"${lightbarColorVal === 'default' ? ' selected' : ''}>${tx('Dynamic (game)')}</option>
+                  ${lightbarChoices.map(color =>
+                    `<option value="${esc(color)}"${lightbarColorVal === color ? ' selected' : ''}>${esc(formatChoiceLabel(color))}</option>`
+                  ).join('')}
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   `
@@ -407,7 +513,7 @@ export async function handleSimpleSettingsClick(
         saveTitleSetting('frame_generator', provider)
       }
       saveTitleSetting('frame_generation', val)
-    } else if (key === 'frame_rate' || key === 'perf_overlay') {
+    } else if (key === 'frame_rate' || key === 'perf_overlay' || key === 'controller_gyro_aim') {
       saveTitleSetting(key, val)
     }
     views.drawSettingsTabContent()
@@ -431,6 +537,7 @@ export async function handleSimpleSettingsClick(
     const act = actionBtn.dataset.simpleAction
     if (act === 'pick-game') await cb.pickGameDir()
     else if (act === 'open-controls') cb.openControls()
+    else if (act === 'dualsense-ps5-pro') await applyDualSensePs5ProPreset()
     return true
   }
 
@@ -454,12 +561,18 @@ export async function handleSimpleSettingsChange(
       await cb.changeLanguage(target.value as Language)
       return true
     }
+    if (key === 'controller_light_bar_color' || key === 'controller_speaker') {
+      saveTitleSetting(key, target.value)
+      views.drawSettingsTabContent()
+      views.updateChrome()
+      return true
+    }
   }
   if (target instanceof HTMLInputElement && target.dataset.simpleToggle) {
     const key = target.dataset.simpleToggle
     if (key === 'ultrawide') {
       state.config.launch.ultrawide = target.checked
-      state.config.launch.noLetterbox = !target.checked
+      state.config.launch.noLetterbox = target.checked
       if (target.checked && isUltrawideMonitor()) {
         state.config.launch.resolution = bestNativeResolution()
       }
@@ -472,6 +585,16 @@ export async function handleSimpleSettingsChange(
     } else if (key === 'low_latency') {
       const k = isAmdGpu() ? 'anti_lag' : 'reflex'
       saveTitleSetting(k, target.checked ? 'on' : 'off')
+    } else if (key === 'ds_triggers') {
+      state.config.launch.dsTriggers = target.checked
+      if (target.checked) {
+        if (state.config.launch.dsInput === 'sdl') state.config.launch.dsInput = 'auto'
+        if (state.config.launch.dsTriggerStrength === 'off') state.config.launch.dsTriggerStrength = 'strong'
+      }
+      await saveConfig(t('Adaptive triggers'))
+    } else if (key === 'ds_haptics') {
+      state.config.launch.dsHaptics = target.checked
+      await saveConfig(t('HD Haptics (USB & Bluetooth)'))
     }
     views.drawSettingsTabContent()
     views.updateChrome()

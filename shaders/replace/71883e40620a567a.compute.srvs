@@ -1,0 +1,6 @@
+# Native root SRVs for 71883e40620a567a (shift <ud_dword>, then <t_reg> <table_slot> <entry> <max_bytes>)
+# Raw table UAV u0 space2 packs its 2-bit alignment bias at bits 30..31 of ud[2].w (raw_uav_shift_base = 0).
+shift 11
+128 0 22 16
+129 1 1 84
+130 0 34 16

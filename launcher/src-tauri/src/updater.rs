@@ -20,7 +20,6 @@ use crate::config::Config;
 
 mod history;
 mod install;
-pub use history::previous_releases;
 
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {

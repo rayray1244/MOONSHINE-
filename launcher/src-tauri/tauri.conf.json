@@ -28,7 +28,7 @@
   "bundle": {
     "active": false,
     "icon": ["icons/icon.ico"],
-    "publisher": "Vodka Continued",
-    "copyright": "VODKA by skuza and contributors, GPL-3.0-or-later"
+    "publisher": "MOONSHINE",
+    "copyright": "MOONSHINE (based on VODKA by skuza and contributors), GPL-3.0-or-later"
   }
 }

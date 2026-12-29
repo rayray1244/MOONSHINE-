@@ -22,6 +22,7 @@ pub(super) enum Id {
     WheelWeaponSwitch,
     AutoPadLayout,
     PromptStyle,
+    DualSenseStatus,
     Bind(usize),
     ResetDefaults,
 }
@@ -66,6 +67,7 @@ enum Field {
         set: fn(usize) -> Save,
     },
     Key(Option<&'static mnk::ControlMeta>),
+    Status(fn() -> String),
     Reset,
 }
 
@@ -137,6 +139,11 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
                 get: || mnk::prompt_mode() as usize,
                 set: |i| mnk::set_prompt_mode(mnk::PromptMode::ALL[i]),
             },
+        ),
+        Id::DualSenseStatus => (
+            "Controller status",
+            "Connected PlayStation controller model, link and battery status.",
+            Status(crate::modules::gameinput::dualsense_status_line),
         ),
         Id::KeyboardDriving => (
             "Keyboard vehicle controls",
@@ -255,7 +262,7 @@ pub(super) fn index(id: Id) -> usize {
         Field::Slider { steps, get, .. } => nearest(steps, get()),
         Field::Switch { get, .. } => usize::from(get()),
         Field::Stepper { get, .. } => get(),
-        Field::Key(_) | Field::Reset => 0,
+        Field::Key(_) | Field::Status(_) | Field::Reset => 0,
     }
 }
 
@@ -264,7 +271,7 @@ pub(super) fn count(id: Id) -> usize {
         Field::Slider { steps, .. } => steps.len(),
         Field::Switch { .. } => 2,
         Field::Stepper { names, .. } => names.len(),
-        Field::Key(_) | Field::Reset => 0,
+        Field::Key(_) | Field::Status(_) | Field::Reset => 0,
     }
 }
 
@@ -295,6 +302,7 @@ pub(super) fn control(id: Id, shown: Option<usize>, listening: bool) -> Control 
             };
             Control::Key { text, listening }
         }
+        Field::Status(get) => Control::Fixed(get()),
         Field::Reset => Control::Button("Reset".to_owned()),
     }
 }
@@ -309,6 +317,7 @@ pub(super) fn default_text(id: Id) -> String {
         Field::Switch { default, .. } => if default { "On" } else { "Off" }.to_owned(),
         Field::Stepper { default, names, .. } => names[default].to_owned(),
         Field::Key(Some(meta)) => default_key(meta).to_owned(),
+        Field::Status(_) => "Live".to_owned(),
         Field::Key(None) | Field::Reset => String::new(),
     }
 }
@@ -323,7 +332,7 @@ pub(super) fn is_default(id: Id) -> bool {
         Field::Switch { default, get, .. } => get() == default,
         Field::Stepper { default, get, .. } => get() == default,
         Field::Key(Some(meta)) => mnk::format_binding(meta.key) == default_key(meta),
-        Field::Key(None) | Field::Reset => true,
+        Field::Key(None) | Field::Status(_) | Field::Reset => true,
     }
 }
 
@@ -371,7 +380,7 @@ pub(super) fn reset(id: Id) -> Result<(), String> {
         Field::Switch { default, set, .. } => set(default),
         Field::Stepper { default, set, .. } => set(default),
         Field::Key(Some(meta)) => mnk::reset_binding(meta),
-        Field::Key(None) => Err("unknown key binding".to_owned()),
+        Field::Key(None) | Field::Status(_) => Err("read-only status row".to_owned()),
         Field::Reset => mnk::reset_defaults(),
     })
 }
@@ -547,5 +556,41 @@ mod tests {
             assert_eq!(reset(Id::ResetDefaults).unwrap_err(), reason);
             assert_eq!(fs::read_to_string(path).unwrap(), "Enabled = 0\n");
         });
+    }
+
+    #[test]
+    fn dualsense_status_row_reflects_live_pad_telemetry() {
+        use crate::modules::gameinput::imu::{
+            self, ChargeState, PadModel, PadTelemetry, PadTransport,
+        };
+        imu::clear_telemetry();
+        assert_eq!(control(Id::DualSenseStatus, None, false), Control::Fixed("Not connected".into()));
+        assert_eq!(count(Id::DualSenseStatus), 0);
+        assert!(is_default(Id::DualSenseStatus));
+
+        imu::publish_telemetry(PadTelemetry {
+            connected: true,
+            model: PadModel::DualSense,
+            transport: PadTransport::Usb,
+            battery_pct: Some(80),
+            charging: ChargeState::Charging,
+        });
+        assert_eq!(
+            control(Id::DualSenseStatus, None, false),
+            Control::Fixed("DualSense · USB · 80% Charging".into())
+        );
+
+        imu::publish_telemetry(PadTelemetry {
+            connected: true,
+            model: PadModel::DualSenseEdge,
+            transport: PadTransport::Bluetooth,
+            battery_pct: Some(60),
+            charging: ChargeState::Discharging,
+        });
+        assert_eq!(
+            control(Id::DualSenseStatus, None, false),
+            Control::Fixed("DualSense Edge · Bluetooth · 60%".into())
+        );
+        imu::clear_telemetry();
     }
 }

@@ -324,6 +324,7 @@ fn info(s: &State, item: Item) -> Info {
 pub(super) fn status(s: &State, item: Item) -> Option<Status> {
     let text = match item {
         Item::Tracing(line) => return tracing_tab::status(line),
+        Item::Control(Id::DualSenseStatus) => "Live PlayStation controller link and battery level.".into(),
         Item::Control(_) if s.menu.rebind.is_some() => "Press a key or Mouse1 to Mouse5.".into(),
         Item::Control(_) => controls::active().err()?.to_owned(),
         Item::Pad(_) if s.menu.pad_rebind.is_some() => "Press a controller button within 5 seconds. Esc cancels.".into(),
@@ -363,4 +364,82 @@ pub(super) fn status(s: &State, item: Item) -> Option<Status> {
         }
     };
     (!text.is_empty()).then_some(Status { text, problem: false })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dualsense_status_footer_is_helpful_when_mnk_is_off() {
+        if !super::super::tests::isolated(&[]) {
+            return;
+        }
+        assert!(!crate::modules::gameinput::mnk::enabled());
+        let mut s = super::super::tests::closed_menu();
+        s.menu.open = true;
+        s.menu.page = Tab::ALL.iter().position(|&t| t == Tab::DualSense).unwrap();
+        let view = build(&mut s);
+        assert_eq!(s.menu.selected(), Some(Item::Control(Id::DualSenseStatus)));
+        assert_eq!(
+            view.status,
+            Some(Status {
+                text: "Live PlayStation controller link and battery level.".into(),
+                problem: false,
+            })
+        );
+        assert_eq!(
+            status(&s, Item::Control(Id::InvertY)),
+            Some(Status {
+                text: "Keyboard and mouse controls are off.".into(),
+                problem: false,
+            })
+        );
+    }
+
+    #[test]
+    fn dualsense_status_footer_is_helpful_when_mnk_is_on() {
+        use std::{env, fs, path::PathBuf, process, thread};
+        const CHILD: &str = "LARP_TEST_VIEW_MNK_ON";
+        if let Some(root) = env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            assert_eq!(root.parent(), Some(env::temp_dir().as_path()));
+            assert!(crate::modules::gameinput::mnk::enabled());
+            let mut s = super::super::tests::closed_menu();
+            s.menu.open = true;
+            s.menu.page = Tab::ALL.iter().position(|&t| t == Tab::DualSense).unwrap();
+            let view = build(&mut s);
+            assert_eq!(s.menu.selected(), Some(Item::Control(Id::DualSenseStatus)));
+            assert_eq!(
+                view.status,
+                Some(Status {
+                    text: "Live PlayStation controller link and battery level.".into(),
+                    problem: false,
+                })
+            );
+            assert_eq!(status(&s, Item::Control(Id::InvertY)), None);
+            return;
+        }
+        let current = thread::current();
+        let test = current.name().unwrap();
+        let name = test.rsplit("::").next().unwrap();
+        let root = env::temp_dir().join(format!("larp-view-{}-{name}", process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("bindings.ini");
+        let output = process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, &root)
+            .env("LARP_MNK", "1")
+            .env("LARP_MNK_BINDINGS", &path)
+            .env("LARP_DATA_DIR", &root)
+            .output();
+        fs::remove_dir_all(root).unwrap();
+        let output = output.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

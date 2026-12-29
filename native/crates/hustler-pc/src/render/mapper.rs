@@ -403,16 +403,31 @@ impl Mapper {
 
     /// Lists sent to `queue` from now on find all memory that was asked for before.
     pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+        let mut none = 0;
+        self.before_for(queue, &mut none)
+    }
+
+    /// Like [`Self::before`], tracking the last fence value already waited on by `queue` (`last_waited`)
+    /// so back-to-back submissions on the same queue skip redundant WDDM cross-queue `queue.Wait` calls
+    /// when no new tile mappings were issued.
+    pub(crate) fn before_for(&self, queue: &ID3D12CommandQueue, last_waited: &mut u64) -> Result<(), String> {
         if let Some(twins) = &self.twins {
             twins.before(queue)?;
         }
         let n = self.hurried()?;
-        if self.done() >= n {
+        if n <= *last_waited {
+            return Ok(());
+        }
+        let done = self.done();
+        if done >= n {
+            *last_waited = done;
             return Ok(());
         }
         self.waits.fetch_add(1, Relaxed);
         // SAFETY: both queues belong to the same device. The separate mapping queue can signal after this wait is queued.
-        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
+        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))?;
+        *last_waited = n;
+        Ok(())
     }
 
     pub(crate) fn line(&self) -> String {
@@ -625,6 +640,23 @@ pub(super) mod tests {
             assert!(m.done() >= n);
             m.map(&buffer, Some(&heap), &[row(11, turn % 4, 1)]);
             assert_eq!(gpu.read_buffer(&buffer, 11 * TILE + 200, 4)[0], turn as u8 + 1);
+        }
+        // Per-queue tracking skips redundant queue.Wait when no new mappings arrived on the same queue.
+        {
+            let _telling = m.telling.lock().unwrap();
+            m.map(&buffer, Some(&heap), &[row(12, 0, 1)]);
+            let waits = m.waits.load(Relaxed);
+            let mut q0_last = 0u64;
+            let mut q1_last = 0u64;
+            m.before_for(&gpu.queue, &mut q0_last).expect("first wait on q0");
+            assert_eq!(m.waits.load(Relaxed), waits + 1);
+            // Second submission on q0 with zero new mappings skips queue.Wait completely.
+            m.before_for(&gpu.queue, &mut q0_last).expect("deduped wait on q0");
+            assert_eq!(m.waits.load(Relaxed), waits + 1);
+            // A different queue still queues its own wait.
+            m.before_for(&gpu.queue, &mut q1_last).expect("first wait on q1");
+            assert_eq!(m.waits.load(Relaxed), waits + 2);
+            assert_eq!(q0_last, q1_last);
         }
         println!("{}", m.line());
         let said = gpu.complaints();

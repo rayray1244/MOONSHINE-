@@ -437,20 +437,26 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
 pub(crate) struct Twin {
     /// The colour texture.
     pub(crate) colour: std::sync::Arc<HostTexture>,
-    /// For a depth texture with a stencil plane, `colour` is the twin of
-    /// that plane (8 bits a texel) and this the buffer the two are copied
-    /// through: no colour format shares a family with a depth-stencil
-    /// format, but the host copies between a buffer and one plane.
+    /// Optional staging buffer for stencil copies if direct planar
+    /// `CopyTextureRegion` is not used (`None` for direct planar `R32G8X24`
+    /// and `R24G8` stencil copies).
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Typeless DXGI family of the host depth texture (`39`=R32, `53`=R16,
+    /// `19`=R32G8X24, `44`=R24G8).
+    depth_family: u32,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
-    /// formats and a 32-bit float otherwise. No host colour format holds
-    /// the bits of a 24-bit depth plane, so the two are not copied: a pass
-    /// draws the twin into the plane.
+    /// formats and a 32-bit float otherwise.
     /// Only a depth-plane UAV requests storage. Cache a failed allocation too.
     plane: OnceLock<Option<Arc<HostTexture>>>,
     /// Present for split formats even before the first depth-plane UAV.
     plane_desc: Option<ResourceDesc>,
+    /// Conservative dirty flags marking whether `colour` or `plane` may have
+    /// been written via UAV (never cleared globally across lists so parallel
+    /// out-of-order command-list recording can never drop a real write;
+    /// per-list sync deduplication lives in `HostList::synced_twin`).
+    dirty_colour: std::sync::atomic::AtomicBool,
+    dirty_plane: std::sync::atomic::AtomicBool,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -461,9 +467,50 @@ pub(crate) struct Twin {
 }
 
 impl Twin {
-    /// Stencil copies alone cannot prove the depth plane is in sync.
+    /// Whether this depth texture has a separate stencil plane (`R32G8X24` or
+    /// `R24G8`), where `colour` stands for plane 1 (stencil) and `plane` for
+    /// plane 0 (depth).
     pub(crate) fn has_plane(&self) -> bool {
         self.plane_desc.is_some()
+    }
+
+    /// Whether plane 0 (depth) can be copied directly between the depth
+    /// texture and `self.plane` via `CopyTextureRegion` (`R32G8X24_TYPELESS`
+    /// with an `R32_TYPELESS` depth twin; 24-bit `R24G8_TYPELESS` must keep
+    /// `record_plane_pass`).
+    pub(crate) fn direct_depth_plane_copy(&self) -> bool {
+        twin_direct_depth_plane(self.depth_family, self.plane_desc.map(|d| d.format))
+    }
+
+    /// Whether plane 1 (stencil) copies directly via `CopyTextureRegion`
+    /// without a staging `through` buffer.
+    pub(crate) fn direct_stencil_plane_copy(&self) -> bool {
+        self.has_plane() && self.through.is_none()
+    }
+
+    /// Marks `colour` (and `plane` when materialized) as potentially written
+    /// by a UAV bind, barrier, or clear.
+    pub(crate) fn mark_uav_dirty(&self) {
+        self.dirty_colour.store(true, std::sync::atomic::Ordering::Release);
+        if self.plane_if_made().is_some() {
+            self.dirty_plane.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(crate) fn mark_colour_dirty(&self) {
+        self.dirty_colour.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn mark_plane_dirty(&self) {
+        self.dirty_plane.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_colour_dirty(&self) -> bool {
+        self.dirty_colour.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn is_plane_dirty(&self) -> bool {
+        self.dirty_plane.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Barrier recording and memory accounting must never allocate a plane.
@@ -475,7 +522,7 @@ impl Twin {
         use windows::Win32::Graphics::Direct3D12::*;
         const UNORDERED_ACCESS: u32 = 0x8;
         let d = self.plane_desc?;
-        self.plane.get_or_init(|| {
+        let made = self.plane.get_or_init(|| {
             let host = crate::host::host()?;
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -505,7 +552,11 @@ impl Twin {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
             Some(Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)))
-        }).as_ref()
+        }).as_ref();
+        if made.is_some() {
+            self.mark_plane_dirty();
+        }
+        made
     }
 }
 
@@ -535,8 +586,9 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let (_, twin) = hosted(this, true)?;
-    #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
+        t.mark_colour_dirty();
+        #[cfg(feature = "diagnostics")]
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // SAFETY: as in `host_resource`: the twin lives as long as the host
@@ -555,6 +607,7 @@ pub(crate) fn twin_plane_resource<'a>(
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
     let plane = twin.plane_or_make()?;
+    twin.mark_plane_dirty();
     #[cfg(feature = "diagnostics")]
     twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: as in `twin_resource`. The OnceLock retains the same plane
@@ -569,6 +622,18 @@ fn twin_plane_format(format: u32) -> Option<u32> {
         19 | 44 => Some(if (118..=120).contains(&format) { 53 } else { 39 }),
         _ => None,
     }
+}
+
+/// Whether plane 0 of `depth_family` copies directly to/from `plane_format`
+/// via `CopyTextureRegion` (`R32G8X24_TYPELESS` plane 0 <-> `R32_TYPELESS`).
+fn twin_direct_depth_plane(depth_family: u32, plane_format: Option<u32>) -> bool {
+    depth_family == 19 && plane_format == Some(39)
+}
+
+/// Whether plane 1 (stencil) of `depth_family` copies directly to/from
+/// `R8_TYPELESS` via `CopyTextureRegion` without an intermediate staging buffer.
+fn twin_direct_stencil(depth_family: u32) -> bool {
+    matches!(depth_family, 19 | 44)
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -638,10 +703,10 @@ fn twin_texture(
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
     crate::host::note_texture("depth twin", &texture);
-    // The buffer a stencil plane and its twin are copied through: as big
-    // as the plane's mips and slices laid out for a copy (they follow the
-    // depth plane's in the texture's subresources).
-    let through = if stencil {
+    // Direct planar `CopyTextureRegion` handles stencil plane 1 <-> R8_TYPELESS
+    // for both `R32G8X24_TYPELESS` (19) and `R24G8_TYPELESS` (44), avoiding
+    // allocating an intermediate staging buffer.
+    let through = if stencil && !twin_direct_stencil(typeless) {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -671,8 +736,13 @@ fn twin_texture(
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
+        depth_family: typeless,
         plane: OnceLock::new(),
         plane_desc: plane_format.map(|format| ResourceDesc { format, ..d }),
+        // Conservative default for colour/stencil: UAVs may be registered in a
+        // title heap before mirroring on a parallel recording thread.
+        dirty_colour: std::sync::atomic::AtomicBool::new(true),
+        dirty_plane: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -693,12 +763,23 @@ mod twin_tests {
     fn only_split_depth_formats_have_a_plane_description() {
         for format in [118, 119, 120] {
             assert_eq!(twin_plane_format(format), Some(53));
+            assert!(!twin_direct_depth_plane(family(pc_format(format)), twin_plane_format(format)));
+            assert!(twin_direct_stencil(family(pc_format(format))));
         }
-        for format in [19, 20, 44, 45] {
+        for format in [19, 20] {
             assert_eq!(twin_plane_format(format), Some(39));
+            assert!(twin_direct_depth_plane(family(pc_format(format)), twin_plane_format(format)));
+            assert!(twin_direct_stencil(family(pc_format(format))));
+        }
+        for format in [44, 45] {
+            assert_eq!(twin_plane_format(format), Some(39));
+            assert!(!twin_direct_depth_plane(family(pc_format(format)), twin_plane_format(format)));
+            assert!(twin_direct_stencil(family(pc_format(format))));
         }
         for format in [39, 40, 53, 55] {
             assert_eq!(twin_plane_format(format), None);
+            assert!(!twin_direct_depth_plane(family(pc_format(format)), None));
+            assert!(!twin_direct_stencil(family(pc_format(format))));
         }
     }
 

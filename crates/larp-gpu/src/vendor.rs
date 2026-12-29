@@ -1616,6 +1616,11 @@ mod tests {
                 "let (is_buffer, cbv) = heap_load_kind(&mut self.s, self.cur, stride, host_is_amd());",
             ),
             ("shader/emit/lower.rs", "&& host_is_amd()"),
+            ("shader/emit/lower.rs", "_ => host_nvidia() || host_is_amd(),"),
+            (
+                "shader/emit/mod.rs",
+                "parse_heap_at_root(std::env::var(\"LARP_HEAP_AT_ROOT\").ok().as_deref(), host_nvidia())",
+            ),
             (
                 "shader/emit/mod.rs",
                 "EffectiveSettings, TranslatorFacts, effective_settings, set_translator_facts,",
@@ -1635,7 +1640,11 @@ mod tests {
             ("shader/emit/mod.rs", "pub use lower::{host_is_rdna2, set_host_rdna2};"),
             (
                 "shader/emit/mod.rs",
-                "VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,",
+                "VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit,",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "set_view_title_limit, view_heap_limit, view_title_limit,",
             ),
             (
                 "shader/emit/mod.rs",

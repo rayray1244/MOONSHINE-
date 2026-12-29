@@ -30,6 +30,12 @@ pub fn set(option: ControllerOption, value: Option<f32>) {
     if option == ControllerOption::MuteButton && value != Some(1.0) {
         super::speaker::unmute();
     }
+    if option == ControllerOption::GyroAim && !value.is_some_and(|v| v >= 0.5) {
+        super::imu::clear_gyro_aim();
+    }
+    if option == ControllerOption::GyroSteering && value != Some(1.0) {
+        super::imu::set_steering_x(0.0);
+    }
 }
 
 #[cfg(test)]

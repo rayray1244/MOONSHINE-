@@ -35,11 +35,16 @@ const REPLACED: [(usize, usize); 10] = [
 ];
 
 /// What the rest of this crate changes in the program, and how many bytes at most.
-const CHANGED_TOO: [(usize, usize, &str); 14] = [
+const CHANGED_TOO: [(usize, usize, &str); 23] = [
     (0x7C_5EE1, 5, "the camera's turn back to the middle in a vehicle"),
+    (0x83_CA10, 5, "a PlayStation pad's vehicle engine haptics"),
     (0xD1_AB6A, 5, "the notch in a PlayStation pad's trigger in vehicles"),
-    (0xE4_E3D0, 8, "the camera by the mouse"),
+    (0xE4_E3D0, 8, "the camera by the mouse and DualSense gyro"),
+    (0x112_D920, 12, "a PlayStation pad's 28-caller pad shake"),
+    (0x1AA_9BB0, 6, "a PlayStation pad speaker's spoken phone lines"),
+    (0x1D2_DD9D, 5, "a PlayStation pad speaker's Pad mix group"),
     (0x223_2FF0, 6, "the actions no pad has a button for"),
+    (0x223_4860, 12, "a PlayStation pad's Xbox rumble tracks dropper"),
     (0x22B_F310, 7, "the mouse on the menus"),
     (0x232_2A20, 5, "the map's end of its input"),
     (0x232_2DC0, 6, "the map's end"),
@@ -47,8 +52,12 @@ const CHANGED_TOO: [(usize, usize, &str); 14] = [
     (0x232_2EC3, 5, "the map's zoom"),
     (0x232_3392, 5, "the map's cursor"),
     (0x232_3DF0, 7, "the map's beginning of its input"),
-    (0x4E5_9960, 17, "a PlayStation pad's haptics"),
-    (0x619_4E18, 8, "a PlayStation pad's motors"),
+    (0x43A_2BA0, 16, "a PlayStation pad's PS5 rumble curve"),
+    (0x4DE_69CF, 5, "a PlayStation pad speaker's selector-6 fallback"),
+    (0x4DE_6AB3, 5, "a PlayStation pad speaker's selector group lookup"),
+    (0x4DE_6BC0, 6, "a PlayStation pad speaker's selector-6 send"),
+    (0x4E5_9960, 17, "a PlayStation pad's haptics and speaker capture"),
+    (0x5AD_0DD4, 5, "a PlayStation pad's Haptics_PS5_Gain (+20 dB)"),
     (0x65F_1CF0, 8, "a PlayStation pad's triggers and light"),
 ];
 
@@ -224,7 +233,7 @@ fn everything_finds_its_place_in_the_program() {
         unsafe {
             engine::install(base).unwrap();
             playstation::install_hook(base, size);
-            haptics::install(base);
+            haptics::install(base, size);
             mouselook::install_asked(base);
             vehicle::install(base);
             native_actions::install(base);

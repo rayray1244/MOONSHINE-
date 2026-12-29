@@ -11,6 +11,15 @@ use crate::{haptics, playstation, rumble};
 // Even generations are audible. Invalidate requests on each edge so even
 // a mute/unmute between worker ticks cannot replay a held effect.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
+/// The game's own "Vibration & Haptics Strength" (0..=10, default 10 -> 1.0),
+/// scaled squarely like the PS5 build's `0x684_8190`.
+static TITLE_FACTOR: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// The game's own vibration strength multiplier (`0.0..=1.0`, default `1.0`).
+#[allow(dead_code)]
+pub(crate) fn title_factor() -> f32 {
+    f32::from_bits(TITLE_FACTOR.load(Ordering::Relaxed))
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Feedback(u32);
@@ -51,6 +60,11 @@ impl Feedback {
 /// The strength is `strength` now, 0 to 10. The pads are told on the threads
 /// that tell them everything, also when the game asks for nothing more.
 pub(crate) fn set_strength(strength: u32) {
+    if strength <= 10 {
+        let factor = (strength as f32 / 10.0).powi(2);
+        TITLE_FACTOR.store(factor.to_bits(), Ordering::Release);
+        larp_loader::ps5_rumble::set_title_factor(factor);
+    }
     let previous = Feedback::current();
     let next = previous.with_strength(strength);
     if previous != next {

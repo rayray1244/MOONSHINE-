@@ -49,7 +49,16 @@ const PART: usize = 256;
 /// programs belong together. What this PC's own list of pipelines has comes on top.
 const PAIRS: &str = include_str!("pairs.txt");
 /// What the programs are translated with (the settings of the port's renderer).
-const SETTINGS: [(&str, &str); 3] = [("LARP_MESH_EXACT", "0"), ("LARP_MESH_LS32", "all"), ("LARP_PINGPONG_EXCHANGE", "0")];
+/// `LARP_MESH_LS32=auto` folds compact (<= 8 KiB) safe mesh shaders to [32, 1, 1] while keeping
+/// heavy (> 8 KiB) G-Buffer / foliage meshes at [128, 1, 1] for SM warp latency hiding
+/// (use `"all"` only for explicit A/B sweeps).
+const SETTINGS: [(&str, &str); 5] = [
+    ("LARP_FP16_FULL", "1"),
+    ("LARP_HEAP_AT_ROOT", "words"),
+    ("LARP_MESH_EXACT", "0"),
+    ("LARP_MESH_LS32", "auto"),
+    ("LARP_PINGPONG_EXCHANGE", "0"),
+];
 /// How Windows ends a program whose window is closed or that is stopped with Ctrl+C.
 const STOPPED: i32 = 0xC000_013A_u32 as i32;
 

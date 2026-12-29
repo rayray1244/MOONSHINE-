@@ -1016,8 +1016,11 @@ fn native_log_folder() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("VodkaContinued").join("Native");
-    (root.is_absolute() && fs::symlink_metadata(&root).ok()?.is_dir()).then_some(root)
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    ["MOONSHINE", "VodkaContinued"]
+        .into_iter()
+        .map(|brand| local.join(brand).join("Native"))
+        .find(|root| root.is_absolute() && fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()))
 }
 
 #[tauri::command]

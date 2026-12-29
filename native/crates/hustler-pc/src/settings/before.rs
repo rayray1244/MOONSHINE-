@@ -7,14 +7,6 @@
 
 /// There is nothing for them here yet.
 pub(super) const LATER: &[&str] = &[
-    "controller_connection",
-    "controller_cop_scanner",
-    "controller_haptics_boost",
-    "controller_light_bar",
-    "controller_light_bar_color",
-    "controller_light_bar_jason",
-    "controller_light_bar_lucia",
-    "controller_mute_button",
     "controller_remap_boat_circle",
     "controller_remap_boat_cross",
     "controller_remap_boat_down",
@@ -95,17 +87,6 @@ pub(super) const LATER: &[&str] = &[
     "controller_remap_touchpad_click",
     "controller_remap_triangle",
     "controller_remap_up",
-    "controller_speaker",
-    "controller_speaker_phone",
-    "controller_speaker_volume",
-    "controller_trigger_aim",
-    "controller_trigger_brake",
-    "controller_trigger_gas",
-    "controller_trigger_shoot",
-    "controller_trigger_stiffness",
-    "controller_trigger_strength",
-    "controller_vibration_strength",
-    "controller_wanted_stars",
     "hdr_black_level",
     "hdr_brightness",
     "hdr_peak_brightness",
@@ -184,7 +165,7 @@ pub(super) enum Says {
 }
 
 pub(super) fn says(key: &str, value: &str) -> Says {
-    if GONE.contains(&key) {
+    if GONE.contains(&key) || super::controller::has_dualsense(key) {
         Says::Nothing
     } else if !LATER.contains(&key) {
         Says::Unknown
@@ -204,7 +185,23 @@ mod tests {
     fn a_key_is_an_option_here_or_the_earlier_programs() {
         for key in LATER.iter().chain(GONE) {
             assert!(!SETTINGS.iter().any(|s| s.key == *key), "{key} is an option by now");
+            assert!(!super::super::controller::has_dualsense(key), "{key} is a DualSense option by now");
             assert_eq!(LATER.iter().chain(GONE).filter(|k| *k == key).count(), 1, "{key} stands there twice");
+        }
+    }
+
+    #[test]
+    fn dualsense_keys_are_no_longer_deferred() {
+        for key in [
+            "controller_light_bar",
+            "controller_light_bar_color",
+            "controller_led_brightness",
+            "controller_haptics_boost",
+            "controller_gyro_aim",
+            "controller_gyro_steering",
+            "controller_touchpad_split",
+        ] {
+            assert_eq!(says(key, "on"), Says::Nothing, "{key}");
         }
     }
 }

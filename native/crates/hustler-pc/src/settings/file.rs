@@ -21,17 +21,21 @@ pub(super) struct Entry<'a> {
     pub(super) value: &'a str,
 }
 
+fn is_ws_or_bom(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
 /// The key and the byte range of its value, excluding whitespace and comments.
 fn entry(line: &str) -> Option<(&str, std::ops::Range<usize>)> {
-    let t = line.trim_start();
+    let t = line.trim_start_matches(is_ws_or_bom);
     if t.is_empty() || t.starts_with([';', '#', '[']) {
         return None;
     }
     let (key, value) = t.split_once('=')?;
-    let value = value.trim_start();
+    let value = value.trim_start_matches(is_ws_or_bom);
     let start = line.len() - value.len();
-    let value = value.split([';', '#']).next()?.trim_end();
-    Some((key.trim(), start..start + value.len()))
+    let value = value.split([';', '#']).next()?.trim_end_matches(is_ws_or_bom);
+    Some((key.trim_matches(is_ws_or_bom), start..start + value.len()))
 }
 
 /// The section a page's options are in.
@@ -46,7 +50,7 @@ pub(super) fn section(page: Page) -> &'static str {
 impl File {
     pub(super) fn parse(text: &str) -> File {
         let bom = text.starts_with('\u{feff}');
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let text = text.trim_start_matches('\u{feff}');
         File {
             bom,
             newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
@@ -57,7 +61,7 @@ impl File {
     /// Lines that are not entries, comments, blank or a section header.
     pub(super) fn strays(&self) -> impl Iterator<Item = usize> + '_ {
         self.lines.iter().enumerate().filter_map(|(i, l)| {
-            let t = l.trim();
+            let t = l.trim_matches(is_ws_or_bom);
             let plain = t.is_empty()
                 || t.starts_with([';', '#'])
                 || (t.starts_with('[') && t.ends_with(']'));
@@ -102,12 +106,12 @@ impl File {
         }
         let line = format!("{key} = {value}");
         let header = format!("[{section}]");
-        match self.lines.iter().position(|l| l.trim() == header) {
+        match self.lines.iter().position(|l| l.trim_matches(is_ws_or_bom) == header) {
             Some(start) => {
                 // After the section's last entry, or its header.
                 let end = self.lines[start + 1..]
                     .iter()
-                    .position(|l| l.trim().starts_with('['))
+                    .position(|l| l.trim_start_matches(is_ws_or_bom).starts_with('['))
                     .map_or(self.lines.len(), |n| start + 1 + n);
                 let after = (start + 1..end)
                     .rev()
@@ -231,5 +235,77 @@ mod tests {
         file.set("first_person", "on", Page::Picture);
         file.set("first_person", "off", Page::Picture);
         assert_eq!(file.text(), "[picture]\nfirst_person =  off ; note\n");
+    }
+
+    #[test]
+    fn utf8_bom_parses_every_section_and_key_identically_to_plain_text() {
+        let snapshot = |file: &File| {
+            let strays: Vec<_> = file.strays().collect();
+            let entries: Vec<_> = file
+                .entries()
+                .map(|e| (e.line, e.key.to_owned(), e.value.to_owned()))
+                .collect();
+            (strays, entries)
+        };
+        let body = concat!(
+            "[picture]\n",
+            "frame_rate = 60 ; cap\n",
+            "hdr = on\n",
+            "\n",
+            "[untested]\n",
+            "shadow_quality = ultra # note\n",
+            "\n",
+            "[controller]\n",
+            "controller_gyro_aim = on\n",
+        );
+        let plain = File::parse(body);
+        for prefix in ["\u{feff}", "\u{feff}\u{feff}"] {
+            let bom_text = format!("{prefix}{body}");
+            let mut bom = File::parse(&bom_text);
+            assert_eq!(snapshot(&bom), snapshot(&plain));
+            assert_eq!(bom.strays().count(), 0);
+
+            let mut plain_edit = File::parse(body);
+            plain_edit.set("hdr", "off", Page::Picture);
+            plain_edit.set("vignette", "off", Page::Picture);
+            plain_edit.set("controller_speaker", "off", Page::Controller);
+            plain_edit.set("reflection_quality", "high", Page::Untested);
+
+            bom.set("hdr", "off", Page::Picture);
+            bom.set("vignette", "off", Page::Picture);
+            bom.set("controller_speaker", "off", Page::Controller);
+            bom.set("reflection_quality", "high", Page::Untested);
+
+            assert_eq!(snapshot(&bom), snapshot(&plain_edit));
+            assert_eq!(bom.text(), format!("\u{feff}{}", plain_edit.text()));
+            assert!(!plain_edit.text().starts_with('\u{feff}'));
+        }
+    }
+
+    #[test]
+    fn windows_notepad_crlf_and_mid_file_bom_do_not_drop_sections_or_keys() {
+        let body = concat!(
+            "\u{feff}[picture]\r\n",
+            "frame_rate = 120\r\n",
+            "\u{feff}[controller]\r\n",
+            "\u{feff}controller_gyro_aim = on\r\n",
+        );
+        let mut file = File::parse(body);
+        assert_eq!(file.strays().count(), 0);
+        let pairs: Vec<_> = file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("frame_rate".into(), "120".into()),
+                ("controller_gyro_aim".into(), "on".into()),
+            ]
+        );
+        file.set("hdr", "on", Page::Picture);
+        file.set("controller_speaker", "off", Page::Controller);
+        let saved = file.text();
+        assert_eq!(saved.matches("[picture]").count(), 1);
+        assert_eq!(saved.matches("[controller]").count(), 1);
+        assert!(saved.contains("frame_rate = 120\r\nhdr = on\r\n"));
+        assert!(saved.contains("controller_gyro_aim = on\r\ncontroller_speaker = off\r\n"));
     }
 }

@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use larp_game::settings::ControllerOption;
 
-use super::{options, playstation, touchpad};
+use super::{imu::WeatherMood, options, playstation, touchpad};
 use crate::vehicle::{Character, TriggerPlace};
 
 /// What was read of the player; the default is what not knowing means.
@@ -20,11 +20,18 @@ pub(super) struct Seat {
     pub place: TriggerPlace,
     pub character: Option<Character>,
     pub stars: Option<u8>,
+    pub weather: Option<WeatherMood>,
 }
 
 impl Default for Seat {
     fn default() -> Self {
-        Seat { gameplay: false, place: TriggerPlace::Unsure, character: None, stars: None }
+        Seat {
+            gameplay: false,
+            place: TriggerPlace::Unsure,
+            character: None,
+            stars: None,
+            weather: None,
+        }
     }
 }
 
@@ -48,7 +55,13 @@ fn pack(seat: Seat, ms: u64) -> u64 {
         Some(Character::Lucia) => 2,
     };
     let stars = seat.stars.map_or(0, |stars| u64::from(stars.min(14)) + 1);
-    (ms << TIME) | u64::from(seat.gameplay) | (place << 1) | (character << 3) | (stars << 5)
+    let weather = seat.weather.map_or(0, |mood| u64::from(mood.code()) + 1);
+    (ms << TIME)
+        | u64::from(seat.gameplay)
+        | (place << 1)
+        | (character << 3)
+        | (stars << 5)
+        | (weather << 9)
 }
 
 fn unpack(packed: u64, ms: u64) -> Seat {
@@ -68,6 +81,9 @@ fn unpack(packed: u64, ms: u64) -> Seat {
             _ => None,
         },
         stars: ((packed >> 5) & 0xf).checked_sub(1).map(|stars| stars as u8),
+        weather: ((packed >> 9) & 0x7)
+            .checked_sub(1)
+            .and_then(|code| WeatherMood::from_code(code as u8)),
     }
 }
 
@@ -92,8 +108,10 @@ pub(super) fn sample(gameplay: impl FnOnce() -> bool) {
     use ControllerOption::*;
     let stiff = options::chosen(AlwaysOnStiffness).is_some_and(|level| level >= 0.5);
     let gestures = touchpad::mode() != touchpad::TouchpadMode::Off;
+    let gyro = super::imu::gyro_aim_enabled() || super::imu::gyro_steering_enabled();
+    let weather_bar = options::chosen(LightBarColor).is_some_and(|v| (v - 9.0).abs() < 0.25);
     let seat = Seat {
-        gameplay: (stiff || gestures) && gameplay(),
+        gameplay: (stiff || gestures || gyro) && gameplay(),
         place: if any(&[AimTrigger, ShootTrigger, BrakeTrigger, GasTrigger]) {
             crate::mouselook::trigger_place()
         } else {
@@ -101,6 +119,7 @@ pub(super) fn sample(gameplay: impl FnOnce() -> bool) {
         },
         character: if any(&[JasonLightBar, LuciaLightBar]) { crate::mouselook::character() } else { None },
         stars: if options::chosen(WantedStars) == Some(1.0) { crate::mouselook::wanted_stars() } else { None },
+        weather: if weather_bar { crate::mouselook::weather_mood() } else { None },
     };
     PUBLISHED.store(pack(seat, ms()), Ordering::Release);
 }
@@ -115,11 +134,20 @@ mod tests {
             for place in [TriggerPlace::Unsure, TriggerPlace::OnFoot, TriggerPlace::Driving] {
                 for character in [None, Some(Character::Jason), Some(Character::Lucia)] {
                     for stars in [None, Some(0), Some(3), Some(6)] {
-                        let seat = Seat { gameplay, place, character, stars };
-                        let packed = pack(seat, 1000);
-                        assert_eq!(unpack(packed, 1000), seat);
-                        assert_eq!(unpack(packed, 1000 + FRESH_MS), seat);
-                        assert_eq!(unpack(packed, 1001 + FRESH_MS), Seat::default());
+                        for weather in [
+                            None,
+                            Some(WeatherMood::SunnyDay),
+                            Some(WeatherMood::Sunset),
+                            Some(WeatherMood::Night),
+                            Some(WeatherMood::Rain),
+                            Some(WeatherMood::Storm),
+                        ] {
+                            let seat = Seat { gameplay, place, character, stars, weather };
+                            let packed = pack(seat, 1000);
+                            assert_eq!(unpack(packed, 1000), seat);
+                            assert_eq!(unpack(packed, 1000 + FRESH_MS), seat);
+                            assert_eq!(unpack(packed, 1001 + FRESH_MS), Seat::default());
+                        }
                     }
                 }
             }

@@ -15,16 +15,20 @@
 
 mod aircraft;
 pub mod edge;
+mod endpoint;
 mod engine;
+mod engine_haptics;
 mod feedback;
 mod frame;
 mod haptics;
+pub mod imu;
 mod joined;
 mod keys;
 mod menumouse;
 pub mod mnk;
 mod mouselook;
 mod native_actions;
+pub mod options;
 pub mod pad;
 pub mod remap;
 mod playstation;
@@ -34,6 +38,8 @@ mod prompts;
 mod ps5_trigger;
 mod rumble;
 mod script;
+mod seat;
+mod speaker;
 pub mod sticks;
 pub mod touchpad;
 mod vehicle;
@@ -130,9 +136,10 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     rumble::start();
     // SAFETY: the caller's promise; each compares the program's code before it changes any.
     unsafe {
+        let size = image.info().size_of_image as usize;
         prompts::install(&image);
-        playstation::install_hook(base, image.info().size_of_image as usize);
-        haptics::install(base);
+        playstation::install_hook(base, size);
+        haptics::install(base, size);
         mouselook::install_asked(base);
         vehicle::install(base);
         native_actions::install(base);

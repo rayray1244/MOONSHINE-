@@ -134,8 +134,8 @@ test('Benchmark failures keep the exit status and log name in every language', a
 
 test('the driver cache row is translated in every locale', async () => {
   const lines = [
-    "NVIDIA shader cache for VODKA",
-    'About 17.3 GB, estimated from the files the driver opened for VODKA. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA\'s guide "Deleting NVIDIA Shader Cache files".',
+    "NVIDIA shader cache for MOONSHINE",
+    'About 17.3 GB, estimated from the files the driver opened for MOONSHINE. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA\'s guide "Deleting NVIDIA Shader Cache files".',
     'No estimate yet.',
     'No matching files observed.',
   ]
@@ -922,8 +922,8 @@ function requiredMessages() {
     "Enabled in Windows settings. The current state could not be checked.",
     "Disabled in Windows settings. The current state could not be checked.",
     "Check pending. Recheck when the installation is no longer in use.",
-    "The driver's shader heap is raised for vodka-continued.exe (fewer 0x887A0005 device resets).",
-    "Missing shader-replace folder next to vodka-continued.exe. Extract the full vodka-continued-win64.zip archive (including shader-replace) into one folder.",
+    "The driver's shader heap is raised for moonshine.exe (fewer 0x887A0005 device resets).",
+    "Missing shader-replace folder next to moonshine.exe. Extract the full MOONSHINE-Portable.zip archive (including shader-replace) into one folder.",
     "Downloading official archive",
     "Verifying archive files",
     "Installing verified files",
@@ -935,7 +935,7 @@ function requiredMessages() {
     "An operation is already running",
     "Stop VODKA before installing an update",
     "shader-replace is already clean.",
-    "vodka-continued.exe uses the High performance GPU from its next start.",
+    "moonshine.exe uses the High performance GPU from its next start.",
     "Choose an absolute path",
     "This drive does not exist",
     "Select a mods folder",
@@ -1045,13 +1045,13 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.equal(skipped.actions[0].action, 'open-logs')
   }
   assert.deepEqual(calls, [])
-  const init = 'VODKA could not initialize Direct3D 12 ({0}). See launcher.log for details.'
+  const init = 'MOONSHINE could not initialize Direct3D 12 ({0}). See launcher.log for details.'
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     for (const [startupError, expected, hex] of [
       [{ d3d12: 0x8007000E }, init, '0x8007000E'],
       [{ d3d12: 0x887A0004 }, init, '0x887A0004'],
-      ['enhancedBarriers', 'VODKA requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).', '0x887A0004'],
+      ['enhancedBarriers', 'MOONSHINE requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).', '0x887A0004'],
     ]) {
       const { text, actions } = state.refineFailureNotice({ kind: 'play', startupError, message: 'Play ended with exit code 1' })
       const localized = t(expected, hex)

@@ -725,8 +725,10 @@ const REPEAT_RECORD: u32 = 128;
 const _: () = assert!(RUN <= RECORDS_PER_GROUP);
 
 fn hoist_setting(value: Option<&str>) -> bool {
-    // Opt in until gameplay measurements establish a benefit.
-    value.is_some_and(|s| s.trim() == "1")
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 pub(crate) fn hoist_enabled() -> bool {
@@ -1277,11 +1279,15 @@ mod guarded_tests {
     use super::*;
 
     #[test]
-    fn clamp_hoist_off_keeps_legacy_recording() {
-        assert!(!hoist_setting(None));
-        assert!(!hoist_setting(Some("unknown")));
+    fn clamp_hoist_defaults_on_and_off_keeps_legacy_recording() {
+        assert!(hoist_setting(None));
+        assert!(hoist_setting(Some("")));
         assert!(hoist_setting(Some("1")));
+        assert!(hoist_setting(Some("on")));
         assert!(!hoist_setting(Some(" 0 ")));
+        assert!(!hoist_setting(Some("off")));
+        assert!(!hoist_setting(Some("false")));
+        assert!(!hoist_setting(Some("no")));
     }
 
     #[test]

@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::drivercache;
 use crate::list::{WorkerSlot, pack_owner, unpack_owner};
-use super::{Shader, headroom};
+use super::{Form, Shader, headroom};
 use super::host::{GraphicsState, HostPipeline};
 
 mod later;
@@ -425,8 +425,11 @@ pub(crate) struct Pending {
     #[cfg(feature = "diagnostics")]
     evidence: DropEvidence,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
-    /// made with its graphics state.
+    /// made with its graphics state; or its form whose values go through memory
+    /// ([`Pending::memory_of`]), likewise.
     base: Option<Arc<Pending>>,
+    /// Which of these it is (`Plain`: neither, and no `base`).
+    form: Form,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -479,6 +482,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             evidence: DropEvidence::default(),
             base: None,
+            form: Form::Plain,
         }
     }
 
@@ -486,6 +490,16 @@ impl Pending {
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        Self::variant_of(base, Form::Quad, quad_key(&base.key))
+    }
+
+    /// What the form of `base`'s host pipeline is made from whose mesh program hands its values on
+    /// through memory (`super::memory_pipeline`), likewise.
+    pub(crate) fn memory_of(base: &Arc<Pending>) -> Pending {
+        Self::variant_of(base, Form::Memory, memory_key(&base.key))
+    }
+
+    fn variant_of(base: &Arc<Pending>, form: Form, key: String) -> Pending {
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
@@ -494,7 +508,7 @@ impl Pending {
             preload_tier: AtomicU8::new(TIER_NONE),
             made: OnceLock::new(),
             drawn: Default::default(),
-            key: quad_key(&base.key),
+            key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             later: AtomicU8::new(later::NO),
@@ -504,6 +518,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             evidence: DropEvidence::default(),
             base: Some(base.clone()),
+            form,
         }
     }
 
@@ -574,10 +589,10 @@ impl Pending {
                 tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
                 None
             }
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), Form::Plain),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), self.form);
+                if let Some(p) = made.as_ref().filter(|_| self.form == Form::Quad) {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
                     crate::draw::quad_variant_made(p.quad_stage);
@@ -728,7 +743,7 @@ impl Pending {
                 first,
                 last,
                 key = %self.key(),
-                quad = self.base.is_some(),
+                quad = self.form == Form::Quad,
                 first_request_frame = ?self.first_request_frame(),
                 warmed = self.warmed.load(Ordering::Relaxed),
                 tier = self.preload_tier(),
@@ -806,12 +821,18 @@ impl Pending {
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop_any`]):
-    /// the shared container (never freed), and the low bit for a quad mask
-    /// variant's pixel stage, which is a program of its own.
+    /// the shared container (never freed), and the low bits for a quad mask
+    /// variant's pixel stage, which is a program of its own, and for both
+    /// stages of the form whose values go through memory.
     fn stage_keys(&self) -> impl Iterator<Item = (usize, &AtomicU8)> + '_ {
-        let quad = self.base.is_some();
+        let form = self.form;
         self.shaders.iter().map(move |s| {
-            let key = Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel");
+            let key = Arc::as_ptr(s) as usize
+                | match form {
+                    Form::Plain => 0,
+                    Form::Quad => usize::from(s.stage == "pixel"),
+                    Form::Memory => 2,
+                };
             (key, &s.compile_started.bits)
         })
     }
@@ -937,7 +958,7 @@ pub(crate) fn note_dropped(p: &Pending) {
         frame,
         lasting = p.lasting(),
         key = %p.key(),
-        quad = p.base.is_some(),
+        quad = p.form == Form::Quad,
         first_request_frame = ?p.first_request_frame(),
         warmed = p.warmed.load(Ordering::Relaxed),
         tier = p.preload_tier(),
@@ -1085,7 +1106,7 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
                 if !p.computes() {
                     super::created::note_drawn(&p.key);
                 }
-                if let Some(base) = &p.base {
+                if let Some(base) = p.base.as_ref().filter(|_| p.form == Form::Quad) {
                     // The next start makes the variant with its pipeline ([`listed`]).
                     super::created::note_quad(&base.key);
                 }
@@ -1102,12 +1123,18 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
         if !p.computes() {
             super::created::note_drawn(&p.key);
         }
-        if let Some(base) = &p.base {
+        if let Some(base) = p.base.as_ref().filter(|_| p.form == Form::Quad) {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         }
     }
     start(p, REQUESTED);
+    if p.form == Form::Memory && !p.lasting() && !quad_variant_waits() {
+        // The second form of a mesh pipeline (`crate::meshmemory`): its draws take the plain form
+        // (`draw::State::memory_pipeline`) while workers make this one, and nothing waits for it
+        // (`LARP_QUAD_VARIANT_WAIT=1` waits for variants of both kinds).
+        return p.made.get();
+    }
     wait_until_ready(p, frame);
     let result = p.made.get();
     #[cfg(feature = "replay")]
@@ -1121,7 +1148,7 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
             drop(seen);
             tracing::info!(
                 frame, key = %p.key(), geometry = p.is_async_geometry(), tier = p.preload_tier(),
-                warmed = p.warmed.load(Ordering::Relaxed), state = ?p.pending_state(), quad = p.base.is_some(),
+                warmed = p.warmed.load(Ordering::Relaxed), state = ?p.pending_state(), quad = p.form == Form::Quad,
                 "capture: requested pipeline still unavailable"
             );
         }
@@ -1785,6 +1812,11 @@ fn until_made(p: &Pending, left: Duration) {
     }
 }
 
+/// The key of the form of the pipeline with `key` whose values go through memory.
+fn memory_key(key: &str) -> String {
+    blake3::hash(format!("{key} values through memory").as_bytes()).to_hex()[..32].to_owned()
+}
+
 /// The key of the quad mask variant of the pipeline with `key`.
 fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
@@ -2019,6 +2051,13 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         q.mark_preload_drawn();
         queue(&q);
     }
+    if lazy && crate::meshmemory::on() && !p.computes() && p.graphics.is_some()
+        && prior_draws().contains(&memory_key(p.key()))
+    {
+        let m = shared(Pending::memory_of(&p));
+        m.mark_preload_drawn();
+        queue(&m);
+    }
     p
 }
 
@@ -2185,6 +2224,16 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
                     drawn_marked += 1;
                 }
                 variants += u64::from(queue(&q));
+            }
+            // The form whose values go through memory, where an earlier run drew with it: made with
+            // the others here, so that the world starts with it.
+            if crate::meshmemory::on() && p.graphics.is_some() {
+                let m_key = memory_key(p.key());
+                if drawn_keys.contains(&m_key) {
+                    let m = shared(Pending::memory_of(&p));
+                    m.mark_preload_drawn();
+                    queue(&m);
+                }
             }
         };
         if lazy {
@@ -3170,9 +3219,10 @@ impl Queue {
 
     fn begin(&mut self, worker: usize, p: &Pending) {
         for (key, started) in p.stage_keys() {
-            // The queue lock serializes first use. Only a quad pixel
-            // program has the low bit set in its stage key.
-            let mask = 1 << (key & 1);
+            // The queue lock serializes first use. Low bits distinguish the
+            // regular program (0), a quad pixel variant (1), and a values-through-memory
+            // pair (2).
+            let mask = 1 << (key & 3);
             let seen = started.load(Ordering::Relaxed);
             if seen & mask == 0 {
                 started.store(seen | mask, Ordering::Relaxed);
@@ -5634,6 +5684,38 @@ mod tests {
         queue.push(&normal, QUEUED);
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &normal));
         assert!(queue.compiling.is_empty());
+    }
+
+    #[test]
+    fn the_form_through_memory_has_a_key_and_stage_keys_of_its_own() {
+        let (mesh, pixel) = (test_shader("mesh", "mesh"), test_shader("pixel", "pixel"));
+        let base = Arc::new(Pending::new(vec![mesh.clone(), pixel.clone()], None));
+        let memory = Arc::new(Pending::memory_of(&base));
+        let quad = Arc::new(Pending::quad_of(&base));
+        // One key for each of the three, none the title's own.
+        assert_ne!(memory.key(), base.key());
+        assert_ne!(memory.key(), quad.key());
+        assert_eq!(memory.key(), memory_key(base.key()));
+        assert_eq!(memory.key().len(), 32);
+        assert_eq!(base.form, Form::Plain);
+        assert_eq!(quad.form, Form::Quad);
+        assert_eq!(memory.form, Form::Memory);
+        // Both of its programs are programs of its own, to the workers' lookahead.
+        let (m, p) = (Arc::as_ptr(&mesh) as usize, Arc::as_ptr(&pixel) as usize);
+        assert_eq!(memory.stage_keys().map(|(k, _)| k).collect::<Vec<_>>(), [m | 2, p | 2]);
+        assert_eq!(base.stage_keys().map(|(k, _)| k).collect::<Vec<_>>(), [m, p]);
+        let mut queue = Queue::new();
+        queue.push(&base, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &base));
+        assert_eq!(queue.compiling, [(0, m), (0, p)]);
+        queue.push(&memory, QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &memory));
+        assert_eq!(queue.compiling, [(0, m), (0, p), (1, m | 2), (1, p | 2)]);
+        // A second memory pipeline with the same shaders sees the bits already marked.
+        let again = Arc::new(Pending::memory_of(&base));
+        queue.push(&again, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_requested(1).unwrap(), &again));
+        assert_eq!(queue.compiling, [(0, m), (0, p)]);
     }
 
 

@@ -968,9 +968,14 @@ fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
                 "Check the VODKA core in Settings → Launcher → Folders."
             );
             ensure!(
-                !["vodka-continued-launcher.exe", "vodka-launcher.exe", "larp-launcher.exe"]
-                    .iter()
-                    .any(|own| name.eq_ignore_ascii_case(own)),
+                ![
+                    "moonshine-launcher.exe",
+                    "vodka-continued-launcher.exe",
+                    "vodka-launcher.exe",
+                    "larp-launcher.exe"
+                ]
+                .iter()
+                .any(|own| name.eq_ignore_ascii_case(own)),
                 LAUNCHER
             );
         }
@@ -1048,6 +1053,12 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
         validate_path("larpExe", path).is_ok()
             && (build == "dev" || crate::updater::installed_build_id(path).as_deref() == Some(build))
     };
+    let preferred_core = |dir: &Path| {
+        ["moonshine.exe", "vodka-continued.exe"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|candidate| replacement(candidate))
+    };
     let is_legacy_name = paths
         .larp_exe
         .file_name()
@@ -1055,21 +1066,17 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
         .is_some_and(|n| ["larp.exe", "vodka.exe"].iter().any(|old| n.eq_ignore_ascii_case(old)));
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
+        && let Some(sibling) = preferred_core(parent)
     {
-        let sibling = parent.join("vodka-continued.exe");
-        if replacement(&sibling) {
-            paths.larp_exe = sibling;
-            return true;
-        }
+        paths.larp_exe = sibling;
+        return true;
     }
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
+        && let Some(beside_core) = preferred_core(dir)
     {
-        let beside_vodka = dir.join("vodka-continued.exe");
-        if replacement(&beside_vodka) {
-            paths.larp_exe = beside_vodka;
-            return true;
-        }
+        paths.larp_exe = beside_core;
+        return true;
     }
     false
 }
@@ -1189,11 +1196,41 @@ mod tests {
         let alias = Path::new("custom-runner.exe");
         let game = Path::new(GAME_EXE);
         let launcher = Path::new("VODKA-Launcher.exe");
+        let moonshine_launcher = Path::new("moonshine-launcher.exe");
         assert!(check_runner_names(alias, Some(game)).is_err());
         assert!(check_runner_names(game, Some(alias)).is_err());
         assert!(check_runner_names(alias, Some(launcher)).is_err());
         assert!(check_runner_names(launcher, None).is_err());
+        assert!(check_runner_names(alias, Some(moonshine_launcher)).is_err());
+        assert!(check_runner_names(moonshine_launcher, None).is_err());
+        assert!(check_runner_names(alias, Some(Path::new("moonshine.exe"))).is_ok());
         assert!(check_runner_names(alias, Some(Path::new("vodka-continued.exe"))).is_ok());
+    }
+
+    #[test]
+    fn migrate_core_prefers_moonshine_exe_before_vodka_continued_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let moonshine = dir.path().join("moonshine.exe");
+        let legacy = dir.path().join("vodka-continued.exe");
+        fs::write(&legacy, b"MZ").unwrap();
+
+        // Fallback to vodka-continued.exe when moonshine.exe is absent.
+        let mut paths = Paths::default();
+        assert!(migrate_core_for_build(&mut paths, Some(dir.path()), "dev"));
+        assert_eq!(paths.larp_exe, legacy);
+
+        // Prefer moonshine.exe when both exist (both empty path and legacy rename).
+        fs::write(&moonshine, b"MZ").unwrap();
+        let mut empty = Paths::default();
+        assert!(migrate_core_for_build(&mut empty, Some(dir.path()), "dev"));
+        assert_eq!(empty.larp_exe, moonshine);
+
+        let mut old_name = Paths {
+            larp_exe: dir.path().join("larp.exe"),
+            ..Default::default()
+        };
+        assert!(migrate_core_for_build(&mut old_name, None, "dev"));
+        assert_eq!(old_name.larp_exe, moonshine);
     }
 
     #[test]

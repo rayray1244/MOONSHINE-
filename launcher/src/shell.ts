@@ -1031,7 +1031,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     }
     case 'open-native-logs':
       if (!await invoke<boolean>('open_native_logs').catch(() => false)) {
-        setNotice(t('Could not open the native log folder. Check {0}.', '%LOCALAPPDATA%\\VodkaContinued\\Native'), true)
+        setNotice(t('Could not open the native log folder. Check {0}.', '%LOCALAPPDATA%\\MOONSHINE\\Native'), true)
       }
       break
     case 'open-logs':

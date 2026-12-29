@@ -519,6 +519,7 @@ impl Renderer {
             return;
         }
         self.rr.frame(self);
+        self.programs.frame();
         self.pieces.frame();
         self.kept.frame();
         self.uploads.frame();
@@ -1270,7 +1271,7 @@ impl Recorder {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
                 Said::Texture { layouts, object, sub } => self.texture_barrier(layouts, object, sub),
-                Said::Memory => self.tracker.memory(),
+                Said::Memory => self.tracker.memory_shading(),
             }
         }
         super::layouts::clear_scratch(&mut said);
@@ -1282,8 +1283,10 @@ impl Recorder {
         const WRITTEN: u32 = 3;
         let [before, after] = layouts;
         // What a copy or shaders wrote, without a change of our layout to wait for it.
-        if matches!(before, WRITTEN | 8 | 10) {
-            self.tracker.memory();
+        if before == WRITTEN {
+            self.tracker.memory_shading();
+        } else if matches!(before, 8 | 10) {
+            self.tracker.memory_copy();
         }
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
@@ -1338,22 +1341,24 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
-            if !self.arguments(Pipe::Graphics, made, quad) {
-                r.counts.left_out.fetch_add(1, Relaxed);
-                self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
-                return;
-            }
             if matches!(work, Work::Indirect { .. }) && self.program.as_ref().is_some_and(|(_, p)| p.draws_far_windows()) {
                 r.counts.far_windows.fetch_add(1, Relaxed);
                 if self.tracker.unsaid() {
                     r.counts.far_windows_unsaid.fetch_add(1, Relaxed);
                     if far_windows_wait() {
-                        self.tracker.memory();
+                        self.tracker.memory_shading();
                     }
                 }
             }
+            if self.tracker.emit(commands(&self.open)) {
+                self.invalidate_views();
+            }
+            if !self.arguments(Pipe::Graphics, made, quad) {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
+                return;
+            }
             let list = commands(&self.open);
-            self.tracker.emit(list);
             let counted = if listing::on() { listing::count(list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1419,13 +1424,15 @@ impl Recorder {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
             }
+            if self.tracker.emit(commands(&self.open)) {
+                self.invalidate_views();
+            }
             if !self.arguments(pipe, made, 0) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
             let list = commands(&self.open);
-            self.tracker.emit(list);
             let began = slow::begins();
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
@@ -1911,6 +1918,9 @@ impl Recorder {
             }
         }
         let plan = &made.plan;
+        if let Some(param) = plan.words_root {
+            self.set(n, param, Kind::Shader, self.r.views.tables.va);
+        }
         if let Some(param) = plan.system
             && !self.sets[n].system
         {
@@ -1925,6 +1935,14 @@ impl Recorder {
             }
         }
         true
+    }
+
+    /// Forces subsequent draws/dispatches to re-bind root descriptors after a memory barrier so
+    /// `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs/SRVs start a fresh valid scope strictly after the barrier.
+    #[inline]
+    pub(super) fn invalidate_views(&mut self) {
+        self.sets[0].valid = 0;
+        self.sets[1].valid = 0;
     }
 
     #[inline]

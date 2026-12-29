@@ -60,6 +60,42 @@ fn play_command(
     if launch.gpu_crash_diagnostics {
         cmd.args(["--dred", "full"]);
     }
+    // Forward DualSense launch controls identically to the standard runtime so
+    // standalone Native play respects Native/SDL selection, triggers, haptics,
+    // and light bar settings.
+    for key in [
+        "LARP_DS_TRIGGERS",
+        "LARP_DS_HAPTICS",
+        "LARP_DS_TRIGGER_STRENGTH",
+        "LARP_DS_LIGHTBAR",
+    ] {
+        cmd.env_remove(key);
+    }
+    match launch.ds_input {
+        PlayStationInput::Auto => {}
+        PlayStationInput::Native => {
+            cmd.env("LARP_DUALSENSE", "native")
+                .env("LARP_DS_SDL", "0");
+        }
+        PlayStationInput::Sdl => {
+            cmd.env("LARP_DUALSENSE", "auto").env("LARP_DS_SDL", "1");
+        }
+    }
+    if !launch.ds_triggers {
+        cmd.env("LARP_DS_TRIGGERS", "0");
+    }
+    if !launch.ds_haptics {
+        cmd.env("LARP_DS_HAPTICS", "0");
+    }
+    if matches!(
+        launch.ds_trigger_strength.as_str(),
+        "strong" | "medium" | "weak" | "off"
+    ) {
+        cmd.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
+    }
+    if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
+        cmd.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
+    }
     let paths = &config.paths;
     let bindings =
         crate::bindings::resolve_path(&paths.bindings, &paths.game_dir, &paths.data_dir, base);
@@ -609,6 +645,57 @@ mod tests {
                 "full"
             ]
         );
+    }
+
+    #[test]
+    fn native_play_forwards_dualsense_env_vars() {
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.game_dir = dir.path().join("game");
+        config.paths.data_dir = dir.path().join("data");
+        std::fs::create_dir(&config.paths.game_dir).unwrap();
+        std::fs::create_dir(&config.paths.data_dir).unwrap();
+
+        let envs = |c: &Config| -> BTreeMap<String, Option<String>> {
+            play_command(Path::new("helper"), c, "id", dir.path(), None)
+                .unwrap()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        config.launch.ds_input = PlayStationInput::Native;
+        config.launch.ds_triggers = true;
+        config.launch.ds_haptics = true;
+        config.launch.ds_trigger_strength = "strong".into();
+        config.launch.ds_lightbar = "blue".into();
+        let native_env = envs(&config);
+        assert_eq!(native_env.get("LARP_DUALSENSE").and_then(|v| v.as_deref()), Some("native"));
+        assert_eq!(native_env.get("LARP_DS_SDL").and_then(|v| v.as_deref()), Some("0"));
+        assert_eq!(native_env.get("LARP_DS_TRIGGERS"), Some(&None));
+        assert_eq!(native_env.get("LARP_DS_HAPTICS"), Some(&None));
+        assert_eq!(native_env.get("LARP_DS_TRIGGER_STRENGTH").and_then(|v| v.as_deref()), Some("strong"));
+        assert_eq!(native_env.get("LARP_DS_LIGHTBAR").and_then(|v| v.as_deref()), Some("blue"));
+
+        config.launch.ds_input = PlayStationInput::Sdl;
+        config.launch.ds_triggers = false;
+        config.launch.ds_haptics = false;
+        config.launch.ds_trigger_strength = "off".into();
+        config.launch.ds_lightbar = "dynamic".into();
+        let sdl_env = envs(&config);
+        assert_eq!(sdl_env.get("LARP_DUALSENSE").and_then(|v| v.as_deref()), Some("auto"));
+        assert_eq!(sdl_env.get("LARP_DS_SDL").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(sdl_env.get("LARP_DS_TRIGGERS").and_then(|v| v.as_deref()), Some("0"));
+        assert_eq!(sdl_env.get("LARP_DS_HAPTICS").and_then(|v| v.as_deref()), Some("0"));
+        assert_eq!(sdl_env.get("LARP_DS_TRIGGER_STRENGTH").and_then(|v| v.as_deref()), Some("off"));
+        assert_eq!(sdl_env.get("LARP_DS_LIGHTBAR"), Some(&None));
     }
 
     #[test]

@@ -144,6 +144,12 @@ impl LookMotion {
 // Screen data is available independently of native mouse aim and menu hooks.
 static SCREENS: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// `true` when 1:1 mouse `NativeAim` is installed (kept separate from
+/// [`LOOK_HOOKED`] so controller-only / `NativeAim = 0` runs can hook
+/// `LOOK_PULL` for 1:1 gyro aiming without making `mnk` think native mouse
+/// capture is active).
+static NATIVE_AIM: AtomicBool = AtomicBool::new(false);
+static LOOK_HOOKED: AtomicBool = AtomicBool::new(false);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -160,6 +166,10 @@ static STICK_DELTA: AtomicPair = AtomicPair::new();
 /// (or within 1.5 ms) gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 static LATCH: std::sync::Mutex<(usize, u64, u32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
+/// Multi-camera tick latch for 1:1 DualSense gyro aiming (`LOOK_PULL`).
+static LAST_GYRO_LOOK_US: AtomicU64 = AtomicU64::new(0);
+static GYRO_LATCH: std::sync::Mutex<(usize, u64, u32, f32, f32)> =
+    std::sync::Mutex::new((0, 0, 0, 0.0, 0.0));
 /// Most recent title window seen by [`window_message`] (the hooked game `WndProc`)
 /// or a captured [`set_captured`] (`on == true`) call, so uncaptured `set_captured`
 /// calls during focus loss cannot record a foreign foreground window.
@@ -197,9 +207,9 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
-/// The look hook is in: the mouse aims 1:1.
+/// The 1:1 mouse look hook is in (`NativeAim` active).
 pub fn installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    BASE.load(Ordering::Acquire) != 0 && NATIVE_AIM.load(Ordering::Acquire)
 }
 
 /// Publishes the title's screens if its image (`blake3_hex`) is [`BUILD`]:
@@ -208,13 +218,18 @@ pub(crate) fn set_screens(blake3_hex: &str, base: usize) {
     SCREENS.store(if blake3_hex == BUILD { base } else { 0 }, Ordering::Release);
 }
 
-/// Installs what the mouse and the touchpad need of the title, if its image
-/// (`blake3_hex`) is [`BUILD`]: the look hook if mouse and keyboard is on
-/// (`bindings.ini`) and its `NativeAim` not off; with mouse and keyboard off,
-/// the map's hooks for the pad's touchpad. Call before the title runs.
+/// Installs what the mouse, gyro aiming, and the touchpad need of the title,
+/// if its image (`blake3_hex`) is [`BUILD`]: the look hook for 1:1 mouse
+/// aiming when mouse and keyboard is on (`bindings.ini`) and `NativeAim` is
+/// not off; for controller-only or `NativeAim = 0` runs, still hooks
+/// `LOOK_PULL` cleanly for 1:1 DualSense gyroscope aiming (gating mouse
+/// injection strictly on `NativeAim && captured()`) and installs the map's
+/// hooks for the pad's touchpad. Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
     set_screens(blake3_hex, base);
     let aim = crate::modules::gameinput::aim_settings();
+    let truekeys = blake3_hex == BUILD
+        && crate::runtime::image_path(base).is_some_and(|exe| exe.parent().is_some_and(truekeys_in));
     match &aim {
         None => {}
         Some(aim) if !aim.native => tracing::info!("mouse aiming: through the right stick (NativeAim = 0)"),
@@ -224,8 +239,16 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
         Some(aim) => unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) },
     }
+    if blake3_hex == BUILD && !LOOK_HOOKED.load(Ordering::Acquire) {
+        let gyro_on = crate::modules::gameinput::imu::gyro_aim_enabled();
+        if !truekeys || gyro_on {
+            // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+            unsafe { install_gyro_look(base) };
+        } else {
+            tracing::info!("gyro aiming: look hook deferred because TrueKeys is installed and gyro aiming is off");
+        }
+    }
     if aim.is_none() && blake3_hex == BUILD {
-        let truekeys = crate::runtime::image_path(base).is_some_and(|exe| exe.parent().is_some_and(truekeys_in));
         if truekeys {
             tracing::info!("map: the touchpad is off on the map because TrueKeys is installed");
         } else {
@@ -244,6 +267,40 @@ fn truekeys_in(game: &std::path::Path) -> bool {
         && loader("amd_fidelityfx_loader_xbox_original.dll")
             .zip(loader("amd_fidelityfx_loader_xbox.dll"))
             .is_some_and(|(original, active)| original != active)
+}
+
+/// Installs the `LOOK_PULL` hook strictly for 1:1 DualSense gyroscope aiming
+/// on controller-only or `NativeAim = 0` runs (leaves `NATIVE_AIM = false` so
+/// mouse aiming and raw-input capture stay completely unaffected).
+///
+/// # Safety
+/// `base` is the mapped title image of [`BUILD`], and no title thread runs.
+unsafe fn install_gyro_look(base: usize) {
+    let stub = match callhook::after_stub(look_returned) {
+        Ok(stub) => stub,
+        Err(e) => {
+            tracing::warn!("gyro aiming: look hook not installed, return stub failed: {e}");
+            return;
+        }
+    };
+    AFTER.store(stub, Ordering::Relaxed);
+    SCREENS.store(base, Ordering::Release);
+    BASE.store(base, Ordering::Release);
+    // SAFETY: caller guarantees mapped retail image before title threads start;
+    // `hook_entry` validates the 8-byte prologue first.
+    match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+        Ok(()) => {
+            LOOK_HOOKED.store(true, Ordering::Release);
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                "gyro aiming: 1:1 look hook ready (mouse injection gated off while NativeAim is inactive)"
+            );
+        }
+        Err(e) => {
+            BASE.store(0, Ordering::Release);
+            tracing::warn!("gyro aiming: look hook not installed, prologue mismatch: {e}");
+        }
+    }
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -267,9 +324,11 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     // Direct callers of install also supply a verified image.
     SCREENS.store(base, Ordering::Release);
     BASE.store(base, Ordering::Release);
+    NATIVE_AIM.store(true, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
+            LOOK_HOOKED.store(true, Ordering::Release);
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
@@ -284,6 +343,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            NATIVE_AIM.store(false, Ordering::Release);
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
@@ -306,11 +366,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
+    let native_aim = NATIVE_AIM.load(Ordering::Relaxed);
+    let gyro_enabled = crate::modules::gameinput::imu::gyro_aim_enabled();
+    if !native_aim && !gyro_enabled {
+        return;
+    }
     // Check if the game's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
-    // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
-    // into this block.
+    // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse or gyro
+    // deltas into this block.
     let block_locked = unsafe {
         let count = (block as *const u8).add(0x34c).cast::<u32>().read_unaligned();
         let s20 = (block as *const u8).add(0x20).cast::<f32>().read_unaligned();
@@ -340,31 +405,76 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     if block_locked {
         if locked {
-            discard_raw();
+            if native_aim {
+                discard_raw();
+            }
+            if gyro_enabled {
+                discard_gyro(!native_aim || !captured());
+            }
         }
         return;
     }
 
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
     // SAFETY: these are the two look scales in the live LookInputBlock.
     let zoom = |at: usize| {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
     let (sx, sy) = (zoom(0x30), zoom(0x34));
-    let inv_y = INVERT_Y.load(Ordering::Relaxed);
-    let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
-    let (dx, dy) = take_delta(block as usize, now_ms, scale);
-    if dx == 0 && dy == 0 {
+
+    let (mouse_dh, mouse_dp) = if native_aim {
+        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+        let inv_y = INVERT_Y.load(Ordering::Relaxed);
+        let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
+        let (dx, dy) = take_delta(block as usize, now_ms, scale);
+        if dx != 0 || dy != 0 {
+            // RAGE axes: mouse right turns clockwise (heading down), mouse
+            // up (dy < 0) raises the pitch.
+            (
+                -(dx as f32) * sens * sx,
+                if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy,
+            )
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    };
+
+    let (gyro_dh, gyro_dp) = if gyro_enabled {
+        let gsens = crate::modules::gameinput::imu::gyro_sensitivity_rad_scale();
+        let ginv_y = crate::modules::gameinput::imu::gyro_invert_y();
+        let gyro_allowed = !crate::modules::gameinput::f10_open()
+            && !radial_wheel_active()
+            && menu_or_paused().is_none();
+        let drive_framewarp = !native_aim || !captured();
+        let gyro_scale = [
+            1e-6 * gsens * sx,
+            if ginv_y { 1e-6 * gsens * sy } else { -1e-6 * gsens * sy },
+        ];
+        let (dyaw, dpitch) =
+            take_gyro_delta(block as usize, now_ms, gyro_allowed, gyro_scale, drive_framewarp);
+        if dyaw != 0.0 || dpitch != 0.0 {
+            crate::vehicle::note_mouse_motion();
+            (
+                dyaw * gsens * sx,
+                if ginv_y { -dpitch } else { dpitch } * gsens * sy,
+            )
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    };
+
+    let dh = mouse_dh + gyro_dh;
+    let dp = mouse_dp + gyro_dp;
+    if dh == 0.0 && dp == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
-            // RAGE axes: mouse right turns clockwise (heading down), mouse
-            // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -455,6 +565,51 @@ fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     larp_gpu::framewarp::mark_input_consumed(scale);
     *latch = (block, now, engine_ms, dx, dy);
     (dx, dy)
+}
+
+fn discard_gyro(drive_framewarp: bool) {
+    let mut latch = GYRO_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    *latch = (0, 0, 0, 0.0, 0.0);
+    crate::modules::gameinput::imu::clear_gyro_aim();
+    if drive_framewarp {
+        larp_gpu::framewarp::discard_mouse();
+    }
+}
+
+/// Drains physical player-space gyro deltas `(dyaw_rad, dpitch_rad)` for one
+/// `look_pull` call, sharing across blending cameras in the same engine tick
+/// and discarding stale motion after camera locks or cutscenes.
+fn take_gyro_delta(
+    block: usize,
+    engine_ms: u32,
+    allowed: bool,
+    scale: [f32; 2],
+    drive_framewarp: bool,
+) -> (f32, f32) {
+    let now = now_us();
+    let last = LAST_GYRO_LOOK_US.swap(now, Ordering::Relaxed);
+    if !allowed {
+        discard_gyro(drive_framewarp);
+        return (0.0, 0.0);
+    }
+    let mut latch = GYRO_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, last_ms, last_dyaw, last_dpitch) = *latch;
+    if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
+        return (last_dyaw, last_dpitch);
+    }
+    let (dyaw, dpitch) = crate::modules::gameinput::imu::take_gyro_aim();
+    if last != 0 && now.saturating_sub(last) >= MINIGAME_LOCK_US {
+        *latch = (0, 0, 0, 0.0, 0.0);
+        if drive_framewarp {
+            larp_gpu::framewarp::discard_mouse();
+        }
+        return (0.0, 0.0);
+    }
+    if drive_framewarp && (dyaw != 0.0 || dpitch != 0.0) {
+        larp_gpu::framewarp::mark_input_consumed(scale);
+    }
+    *latch = (block, now, engine_ms, dyaw, dpitch);
+    (dyaw, dpitch)
 }
 
 /// Temporarily yields 1:1 mouse camera look to the analog right stick
@@ -1383,6 +1538,193 @@ pub(crate) fn trigger_place() -> crate::vehicle::TriggerPlace {
             place
         }
     }
+}
+
+/// Classifies a weather base type index, optional cycle `ModKind` name hash,
+/// and game-clock hour (`0..=23`) into a [`WeatherMood`] for the DualSense
+/// `weather` lightbar tint.
+fn classify_weather_mood(
+    base_idx: Option<i32>,
+    kind_hash: Option<u32>,
+    hour: Option<i32>,
+) -> crate::modules::gameinput::imu::WeatherMood {
+    use crate::modules::gameinput::imu::WeatherMood;
+    // Storm & heavy-rain kind hashes (matching `apps/larp/src/rain.rs`).
+    if let Some(hash) = kind_hash {
+        match hash {
+            0x7D71_0BF6 // heavyrain
+            | 0xE7CB_5783 // heavyshower
+            | 0x7C1C_4A13 // thunderstorm
+            | 0x6515_D1FA // tropicalstorm
+            | 0x320D_0951 // hurricane
+            | 0x606D_FA69 // thunderlightning
+            => return WeatherMood::Storm,
+            0x54A6_9840 // rain
+            | 0xE726_79D5 // shower
+            | 0x031E_5073 // showers
+            | 0x995C_7F44 // drizzle
+            | 0xB677_829F // thunder
+            => return WeatherMood::Rain,
+            _ => {}
+        }
+    }
+    if let Some(idx) = base_idx {
+        match idx {
+            10 | 11 => return WeatherMood::Storm,
+            7 | 8 | 12 => return WeatherMood::Rain,
+            _ => {}
+        }
+    }
+    match hour {
+        Some(h) if !(5..=20).contains(&h) => WeatherMood::Night,
+        Some(5..=7 | 18..=20) => WeatherMood::Sunset,
+        _ => WeatherMood::SunnyDay,
+    }
+}
+
+/// Parses a `LARP_WEATHER` fallback label when live game weather memory is not mapped.
+fn parse_weather_env(raw: &str) -> crate::modules::gameinput::imu::WeatherMood {
+    use crate::modules::gameinput::imu::WeatherMood;
+    let s = raw.trim().to_ascii_lowercase();
+    if s.contains("storm") || s.contains("thunder") || s.contains("hurricane") || s.contains("heavy") {
+        WeatherMood::Storm
+    } else if s.contains("rain") || s.contains("drizzle") || s.contains("shower") {
+        WeatherMood::Rain
+    } else if s.contains("night") {
+        WeatherMood::Night
+    } else if s.contains("sunset") || s.contains("dusk") || s.contains("dawn") {
+        WeatherMood::Sunset
+    } else {
+        WeatherMood::SunnyDay
+    }
+}
+
+/// Checks that `[addr, addr + len)` is committed readable memory via `VirtualQuery`.
+fn memory_readable(addr: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PAGE_WRITECOPY, VirtualQuery,
+    };
+    if addr < 0x1_0000 || len == 0 || addr.checked_add(len).is_none() {
+        return false;
+    }
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: plain OS query on an arbitrary virtual address.
+    let got = unsafe { VirtualQuery(addr as *const std::ffi::c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if got < size_of::<MEMORY_BASIC_INFORMATION>() || info.State != MEM_COMMIT {
+        return false;
+    }
+    if info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return false;
+    }
+    let readable = PAGE_READONLY
+        | PAGE_READWRITE
+        | PAGE_WRITECOPY
+        | PAGE_EXECUTE_READ
+        | PAGE_EXECUTE_READWRITE
+        | PAGE_EXECUTE_WRITECOPY;
+    if info.Protect & readable == 0 {
+        return false;
+    }
+    let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    addr.saturating_add(len) <= region_end
+}
+
+/// Reads the live weather / time-of-day mood from build `b99f876b` weather
+/// globals (cached every 500 ms), falling back to `LARP_WEATHER` if unmapped.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn weather_mood() -> Option<crate::modules::gameinput::imu::WeatherMood> {
+    use crate::modules::gameinput::imu::WeatherMood;
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, WeatherMood)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    if let Some((at, mood)) = *last
+        && now.duration_since(at) < std::time::Duration::from_millis(500)
+    {
+        return Some(mood);
+    }
+    let mood = read_live_weather_mood(SCREENS.load(Ordering::Acquire)).unwrap_or_else(|| {
+        std::env::var("LARP_WEATHER")
+            .ok()
+            .map_or(WeatherMood::SunnyDay, |v| parse_weather_env(&v))
+    });
+    *last = Some((now, mood));
+    Some(mood)
+}
+
+fn read_live_weather_mood(base: usize) -> Option<crate::modules::gameinput::imu::WeatherMood> {
+    const WEATHER_TYPE_COUNT: usize = 0x0AB4_5E80;
+    const WEATHER_TYPES_PTR: usize = 0x0AB4_5EB8;
+    const PREV_TYPE_IDX: usize = 0x0AB4_6190;
+    const NEXT_TYPE_IDX: usize = 0x0AB4_6194;
+    const INTERP: usize = 0x0AB4_6198;
+    const TYPE_STRIDE: usize = 0x38;
+    const TYPE_KIND: usize = 0x30;
+    const FIRST_CYCLE_TYPE: i32 = 17;
+
+    if base == 0 {
+        return None;
+    }
+    let weather = larp_game::hooks::hooks(BUILD)?.weather?;
+    let g = &weather.globals;
+    let max_rva = [
+        WEATHER_TYPE_COUNT + 4,
+        WEATHER_TYPES_PTR + 8,
+        PREV_TYPE_IDX + 4,
+        NEXT_TYPE_IDX + 4,
+        INTERP + 4,
+        g.override_type_idx + 4,
+        g.force_type_idx + 4,
+        g.clock + 0x14,
+    ]
+    .into_iter()
+    .max()?;
+    if crate::runtime::image_size(base) < max_rva {
+        return None;
+    }
+    // SAFETY: `base` is the validated `b99f876b` image and `image_size >= max_rva`.
+    let (idx, hour) = unsafe {
+        let read_i32 = |rva: usize| ((base + rva) as *const i32).read_unaligned();
+        let read_f32 = |rva: usize| ((base + rva) as *const f32).read_unaligned();
+        let hour = read_i32(g.clock + 0x10);
+        let override_idx = read_i32(g.override_type_idx);
+        let force_idx = read_i32(g.force_type_idx);
+        let idx = if override_idx >= 0 {
+            override_idx
+        } else if force_idx >= 0 {
+            force_idx
+        } else {
+            let prev = read_i32(PREV_TYPE_IDX);
+            let next = read_i32(NEXT_TYPE_IDX);
+            let interp = read_f32(INTERP);
+            if next >= 0 && interp.is_finite() && interp >= 0.5 {
+                next
+            } else {
+                prev
+            }
+        };
+        (idx, (0..=23).contains(&hour).then_some(hour))
+    };
+    let mut kind_hash = None;
+    if idx >= FIRST_CYCLE_TYPE {
+        // SAFETY: `WEATHER_TYPE_COUNT` and `WEATHER_TYPES_PTR` lie inside `image_size`.
+        let (count, table) = unsafe {
+            (
+                ((base + WEATHER_TYPE_COUNT) as *const u32).read_unaligned(),
+                ((base + WEATHER_TYPES_PTR) as *const usize).read_unaligned(),
+            )
+        };
+        if (idx as u32) < count.min(512) {
+            if let Some(entry) = table.checked_add((idx as usize) * TYPE_STRIDE)
+                && memory_readable(entry, TYPE_STRIDE)
+            {
+                // SAFETY: verified committed readable memory for full `TYPE_STRIDE`.
+                kind_hash = Some(unsafe { ((entry + TYPE_KIND) as *const u32).read_unaligned() });
+            }
+        }
+    }
+    Some(classify_weather_mood((idx >= 0).then_some(idx), kind_hash, hour))
 }
 
 pub(crate) fn pad_screens_supported() -> bool {
@@ -2957,5 +3299,54 @@ mod tests {
         assert!(!lock.record(10_000, 42, true));
         assert!(!lock.record(56_000, 42, true));
         assert!(lock.record(106_000, 42, true));
+    }
+
+    #[test]
+    fn gyro_look_delta_gates_latches_and_clears_when_suppressed() {
+        use std::sync::atomic::Ordering;
+        use crate::modules::gameinput::imu;
+        // Reset state cleanly before testing.
+        super::discard_gyro(false);
+        super::LAST_GYRO_LOOK_US.store(super::now_us(), Ordering::Relaxed);
+
+        // Allowed tick drains physical radians and latches for a second blending camera.
+        imu::add_gyro_aim_urad(100_000, -50_000);
+        let (dy1, dp1) = super::take_gyro_delta(0x1000, 1000, true, [1e-6, -1e-6], false);
+        assert!((dy1 - 0.10).abs() < 1e-6 && (dp1 - (-0.05)).abs() < 1e-6);
+        let (dy2, dp2) = super::take_gyro_delta(0x2000, 1000, true, [1e-6, -1e-6], false);
+        assert_eq!((dy2, dp2), (dy1, dp1), "second blending camera shares latched delta");
+
+        // Disallowed tick (F10 open / radial wheel / menu paused) discards queued gyro deltas.
+        imu::add_gyro_aim_urad(250_000, 125_000);
+        assert_eq!(super::take_gyro_delta(0x1000, 1016, false, [1e-6, -1e-6], false), (0.0, 0.0));
+        assert_eq!(imu::take_gyro_aim(), (0.0, 0.0));
+
+        // Stale camera gap (>= MINIGAME_LOCK_US) discards queued gyro deltas so resume never jumps.
+        super::LAST_GYRO_LOOK_US.store(1, Ordering::Relaxed);
+        imu::add_gyro_aim_urad(500_000, 500_000);
+        if super::now_us() > super::MINIGAME_LOCK_US + 10 {
+            assert_eq!(super::take_gyro_delta(0x1000, 2000, true, [1e-6, -1e-6], false), (0.0, 0.0));
+            assert_eq!(imu::take_gyro_aim(), (0.0, 0.0));
+        }
+        super::discard_gyro(false);
+    }
+
+    #[test]
+    fn weather_mood_classification_covers_storm_rain_night_sunset_and_sunny() {
+        use crate::modules::gameinput::imu::WeatherMood;
+        assert_eq!(super::classify_weather_mood(Some(10), None, Some(12)), WeatherMood::Storm);
+        assert_eq!(super::classify_weather_mood(Some(18), Some(0x7C1C_4A13), Some(12)), WeatherMood::Storm);
+        assert_eq!(super::classify_weather_mood(Some(8), None, Some(12)), WeatherMood::Rain);
+        assert_eq!(super::classify_weather_mood(Some(18), Some(0x54A6_9840), Some(12)), WeatherMood::Rain);
+        assert_eq!(super::classify_weather_mood(Some(0), None, Some(23)), WeatherMood::Night);
+        assert_eq!(super::classify_weather_mood(Some(0), None, Some(2)), WeatherMood::Night);
+        assert_eq!(super::classify_weather_mood(Some(0), None, Some(19)), WeatherMood::Sunset);
+        assert_eq!(super::classify_weather_mood(Some(0), None, Some(6)), WeatherMood::Sunset);
+        assert_eq!(super::classify_weather_mood(Some(0), None, Some(13)), WeatherMood::SunnyDay);
+        assert_eq!(super::parse_weather_env("thunderstorm"), WeatherMood::Storm);
+        assert_eq!(super::parse_weather_env("rain"), WeatherMood::Rain);
+        assert_eq!(super::parse_weather_env("night"), WeatherMood::Night);
+        assert_eq!(super::parse_weather_env("sunset"), WeatherMood::Sunset);
+        assert_eq!(super::parse_weather_env("clear"), WeatherMood::SunnyDay);
     }
 }

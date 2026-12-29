@@ -92,3 +92,163 @@ test('each F10 DualSense option sits once in Controls, before the launch-time Co
   for (const key of keys) assert.equal(before.filter(k => k === key).length, 1, key)
   assert.equal(controls.at(-1)[0], 'Controller')
 })
+
+test('SDL mode dims speaker, mute, connection, LED brightness, and gyro rows while keeping haptics enabled', () => {
+  const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getFieldDimState')
+  const ctx = {
+    config: { launch: { dsInput: 'sdl', dsTriggers: true, resolution: 'default' } },
+    hardware: {},
+    isNvidiaGpu: () => true, isAmdGpu: () => false, settingValue: () => 'default',
+    nativeBlocked: () => '', hdrSliderFields, friendlyDescriptions: {}, nvidiaDriver: () => 580,
+    unlockerRelevant: () => false, frameGenProvider: () => 'none', neuralRenderingGpu: () => true,
+    t,
+  }
+  runInNewContext(launcherScript(fn.getText().replace(/^export /, '')), ctx)
+  for (const key of [
+    'controller_connection', 'controller_speaker', 'controller_speaker_volume',
+    'controller_mute_button', 'controller_speaker_phone', 'controller_cop_scanner',
+    'controller_led_brightness', 'controller_gyro_aim', 'controller_gyro_sensitivity',
+    'controller_gyro_invert_y', 'controller_gyro_ratchet', 'controller_gyro_steering',
+  ]) {
+    assert.equal(ctx.getFieldDimState(key).disabled, true, key)
+  }
+  assert.equal(ctx.getFieldDimState('dsHaptics').disabled, false)
+})
+
+test('DualSense haptics copy covers both USB and Bluetooth and PS5 Pro visual quality stays untouched', async () => {
+  const { launchFields } = await import('../src/controls.ts')
+  const { settingCopy } = await import('../src/pages/settings/copy.ts')
+  const dsHaptics = launchFields.find(f => f.key === 'dsHaptics')
+  assert.doesNotMatch(dsHaptics.label, /\(USB\)/i)
+  assert.match(dsHaptics.description, /USB or Bluetooth/i)
+  assert.doesNotMatch(settingCopy.dsHaptics.description, /Requires a USB connection/i)
+  assert.match(settingCopy.dsHaptics.description, /USB or Bluetooth/i)
+  assert.match(read('src/graphics-presets.ts'), /vrs_enabled:\s*'off'/)
+})
+
+test('Simple Mode ultrawide sets noLetterbox=true and DualSense PS5 Pro card + preset work cleanly', async () => {
+  const simpleFile = read('src/pages/settings/simple.ts')
+  const src = ts.createSourceFile('simple.ts', simpleFile, ts.ScriptTarget.Latest, true)
+  const code = src.statements
+    .filter(node => !ts.isImportDeclaration(node))
+    .map(node => node.getText().replace(/^export /, ''))
+    .join('\n')
+  const savedTitle = {}
+  const notices = []
+  const HTMLInputElement = class {}
+  const HTMLSelectElement = class {}
+  const ctx = {
+    HTMLInputElement,
+    HTMLSelectElement,
+    proSettings: false,
+    search: '',
+    changedOnly: false,
+    hardware: { vendorId: 0x10de, gpu: 'NVIDIA GeForce RTX 5080', vramBytes: 16 * 1024 ** 3, displayWidth: 3440, displayHeight: 1440 },
+    boot: { nativePlay: true },
+    definitions: new Map([
+      ['resolution', { choices: ['3440x1440', '2560x1440', '1920x1080'] }],
+      ['controller_light_bar_color', { choices: ['blue', 'red', 'amber', 'magenta', 'green', 'purple', 'white', 'battery', 'weather'] }],
+      ['controller_led_brightness', { choices: ['low', 'medium', 'high'] }],
+      ['controller_touchpad_split', { choices: ['off', 'on'] }],
+      ['controller_connection', { choices: ['auto', 'bluetooth', 'usb'] }],
+      ['controller_vibration_strength', { choices: ['off', '10'] }],
+      ['controller_trigger_strength', { choices: ['off', '10'] }],
+      ['controller_speaker', { choices: ['off', 'on', 'both'] }],
+      ['controller_speaker_volume', { choices: ['10'] }],
+      ['controller_speaker_phone', { choices: ['off', 'on'] }],
+      ['controller_cop_scanner', { choices: ['off', 'on'] }],
+      ['controller_light_bar', { choices: ['off', 'on'] }],
+      ['controller_light_bar_jason', { choices: ['blue'] }],
+      ['controller_light_bar_lucia', { choices: ['magenta'] }],
+      ['controller_wanted_stars', { choices: ['off', 'on'] }],
+      ['controller_touchpad', { choices: ['off', 'map and swipes'] }],
+    ]),
+    config: {
+      language: 'ru',
+      theme: { preset: 'obsidian', colors: {} },
+      paths: { gameDir: 'C:\\Game' },
+      launch: {
+        console: 'series-x', renderer: 'normal', resolution: 'default', ultrawide: false, noLetterbox: false,
+        asyncCompute: false, subrenderWorkers: 0, resizableBar: true, rainFix: true,
+        dsInput: 'auto', dsTriggers: false, dsTriggerStrength: 'off', dsHaptics: false, dsLightbar: 'off',
+      },
+    },
+    defaultUpscalerMode: () => 'quality',
+    icons: { shaders: '' },
+    nativeBlocked: () => '',
+    outputSize: () => '3440x1440',
+    resolutionChoices: () => ['3440x1440', '2560x1440', '1920x1080'],
+    resolutionGroups: () => [{ aspect: '21:9', sizes: ['3440x1440'] }],
+    setNotice: msg => notices.push(msg),
+    flushPendingWrites: async () => {},
+    activeConsoleProfile: () => 'series-x',
+    applyConsoleProfile() {},
+    LAUNCHER_LANGUAGES: [['ru', 'Русский'], ['en', 'English']],
+    MOONSHINE_THEMES: [{ id: 'obsidian', label: 'Dark', preset: { tokens: { bg: '#000', fg: '#fff' } } }],
+    applyThemeToDocument() {},
+    buildThemeForPreset: () => ({ preset: 'obsidian', colors: {} }),
+    detectActivePreset: () => 'obsidian',
+    saveConfig: async () => {},
+    saveTitleSetting: (k, v) => { savedTitle[k] = v },
+    compactGpuName: g => g,
+    displayChoice: () => 'quality',
+    formatBytes: () => '16 GiB',
+    formatChoiceLabel: s => s,
+    frameGenerationOptions: () => [{ value: '2x', disabled: false }],
+    isNvidiaGpu: () => true,
+    settingValue: k => savedTitle[k] ?? 'default',
+    currentFit: () => ({ verdict: 'ok' }),
+    fitRange: () => '',
+    drawSettingsTabContent() {},
+    updateChrome() {},
+    t, esc, tx: (...args) => esc(t(...args)),
+  }
+  runInNewContext(launcherScript(code), ctx)
+
+  // 1. Ultrawide Auto-Optimize must set noLetterbox = true on ultrawide monitors.
+  await ctx.applyAutoOptimizePc()
+  assert.equal(ctx.config.launch.ultrawide, true)
+  assert.equal(ctx.config.launch.noLetterbox, true)
+  assert.equal(ctx.config.launch.resolution, '3440x1440')
+
+  // Non-ultrawide Auto-Optimize sets noLetterbox = false.
+  ctx.hardware.displayWidth = 1920
+  ctx.hardware.displayHeight = 1080
+  await ctx.applyAutoOptimizePc()
+  assert.equal(ctx.config.launch.ultrawide, false)
+  assert.equal(ctx.config.launch.noLetterbox, false)
+
+  // Toggling ultrawide switch keeps noLetterbox aligned with ultrawide.
+  const toggle = Object.assign(new HTMLInputElement(), { dataset: { simpleToggle: 'ultrawide' }, checked: true })
+  await ctx.handleSimpleSettingsChange(toggle, {})
+  assert.equal(ctx.config.launch.ultrawide, true)
+  assert.equal(ctx.config.launch.noLetterbox, true)
+
+  // 2. Render Simple Mode in Russian and verify DualSense PS5 Pro card & localized preset label.
+  await setLanguage('ru', null)
+  const html = ctx.renderSimpleSettings()
+  assert.ok(html.includes('DualSense PS5 Pro'))
+  assert.ok(html.includes('PS5 Pro DualSense (Максимум)'))
+  assert.ok(html.includes('data-simple-toggle="ds_triggers"'))
+  assert.ok(html.includes('data-simple-toggle="ds_haptics"'))
+  assert.ok(html.includes('data-simple-set="controller_gyro_aim"'))
+  assert.ok(html.includes('data-simple-select="controller_light_bar_color"'))
+  assert.ok(html.includes('data-simple-select="controller_speaker"'))
+
+  // 3. Clicking 1-click PS5 Pro DualSense preset enables the complete native DualSense stack.
+  await ctx.applyDualSensePs5ProPreset()
+  assert.equal(ctx.config.launch.dsInput, 'native')
+  assert.equal(ctx.config.launch.dsTriggers, true)
+  assert.equal(ctx.config.launch.dsTriggerStrength, 'strong')
+  assert.equal(ctx.config.launch.dsHaptics, true)
+  assert.equal(ctx.config.launch.dsLightbar, 'dynamic')
+  assert.equal(savedTitle.controller_speaker, 'on')
+  assert.equal(savedTitle.controller_wanted_stars, 'on')
+  assert.equal(savedTitle.controller_light_bar_jason, 'blue')
+  assert.equal(savedTitle.controller_light_bar_lucia, 'magenta')
+  assert.equal(savedTitle.controller_touchpad, 'map and swipes')
+  assert.equal(savedTitle.controller_led_brightness, 'high')
+  assert.equal(savedTitle.controller_touchpad_split, 'on')
+  assert.ok(notices.length > 0)
+  await setLanguage('en', null)
+})

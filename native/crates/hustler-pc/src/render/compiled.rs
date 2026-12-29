@@ -36,9 +36,13 @@ pub(super) const HEAD: usize = 64;
 /// An entry: the blob's name (16), its place in the file and its length (8 each), its sum, and the sum of all that (8 each).
 pub(super) const ENTRY: usize = 48;
 /// Blobs that wait to be written, at the most. Whoever has one more waits.
-const WAITING: usize = 256;
+const WAITING: usize = 1024;
+/// Maximum blobs and bytes coalesced into one paired `code` + `list` write syscall burst.
+const BATCH_ITEMS: usize = 128;
+const BATCH_BYTES: usize = 2 << 20;
 /// Others may read the files, not write them.
 const SHARE_READ: u32 = 1;
+const SHARE_READ_WRITE: u32 = 1 | 2;
 
 pub(super) type Name = u128;
 
@@ -164,6 +168,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Compiled {
+    /// Read-only snapshot of pipeline names already on disk for `head`, without taking a write lock or truncating.
+    pub(super) fn read_names(folder: &Path, head: [u8; HEAD]) -> Option<HashSet<Name>> {
+        let open = |name: &str| OpenOptions::new().read(true).share_mode(SHARE_READ_WRITE).open(folder.join(name)).ok();
+        let (code, list) = (open(CODE)?, open(LIST)?);
+        for f in [&code, &list] {
+            let mut have = [0; HEAD];
+            if read_all(f, &mut have, 0).is_err() || have != head {
+                return None;
+            }
+        }
+        let code_len = code.metadata().ok()?.len();
+        let list_len = list.metadata().ok()?.len() as usize;
+        let mut entries = vec![0; list_len.saturating_sub(HEAD)];
+        read_all(&list, &mut entries, HEAD as u64).ok()?;
+        let mut known = HashSet::with_capacity(entries.len() / ENTRY);
+        for e in entries.as_chunks::<ENTRY>().0 {
+            let Some((name, _)) = read_entry(e).filter(|(_, p)| p.at >= HEAD as u64 && p.at.checked_add(p.len).is_some_and(|to| to <= code_len)) else { break };
+            known.insert(name);
+        }
+        Some(known)
+    }
+
     /// The files of a folder, for the card and driver `head` names ([`card`]). An error: somebody else writes them, or they cannot be.
     pub(crate) fn open(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -204,22 +230,56 @@ impl Compiled {
             let (code, known, coming, counts) = (code.clone(), known.clone(), coming.clone(), counts.clone());
             let folder = folder.to_owned();
             let write = move || {
+                let mut code_buf = Vec::new();
+                let mut list_buf = Vec::new();
+                let mut batch = Vec::with_capacity(BATCH_ITEMS);
+                let mut batches = 0u64;
                 let mut room = true;
-                for (n, (name, blob)) in waiting.into_iter().enumerate() {
-                    if n % 16 == 0 {
+                while let Ok(first) = waiting.recv() {
+                    code_buf.clear();
+                    list_buf.clear();
+                    batch.clear();
+                    let mut next_code = end;
+                    let mut item = Some(first);
+                    while let Some((name, blob)) = item.take() {
+                        let place = Place { at: next_code, len: blob.len() as u64, sum: sum(&blob) };
+                        next_code += place.len;
+                        code_buf.extend_from_slice(&blob);
+                        list_buf.extend_from_slice(&entry(name, place));
+                        batch.push((name, place));
+                        if batch.len() < BATCH_ITEMS && code_buf.len() < BATCH_BYTES {
+                            item = waiting.try_recv().ok();
+                        }
+                    }
+                    if batches.is_multiple_of(4) {
                         room = roomy(&folder);
                     }
-                    let place = Place { at: end, len: blob.len() as u64, sum: sum(&blob) };
-                    if room && write_all(&code, &blob, end).and_then(|()| write_all(&list, &entry(name, place), list_end)).is_ok() {
-                        (end, list_end) = (end + place.len, list_end + ENTRY as u64);
-                        lock(&known).insert(name, place);
-                        counts.written.fetch_add(1, Relaxed);
-                        counts.bytes.fetch_add(place.len, Relaxed);
+                    batches += 1;
+                    // Crash-consistent ordering: write all blobs to `code` BEFORE writing their entries to `list`.
+                    if room && write_all(&code, &code_buf, end).and_then(|()| write_all(&list, &list_buf, list_end)).is_ok() {
+                        end = next_code;
+                        list_end += list_buf.len() as u64;
+                        {
+                            let mut known = lock(&known);
+                            for &(name, place) in &batch {
+                                known.insert(name, place);
+                            }
+                        }
+                        counts.written.fetch_add(batch.len() as u64, Relaxed);
+                        counts.bytes.fetch_add(code_buf.len() as u64, Relaxed);
                     } else {
-                        // (No room, most likely. The next one goes to the same place.)
-                        counts.not_written.fetch_add(1, Relaxed);
+                        // (No room, most likely. The next batch goes to the same offset.)
+                        counts.not_written.fetch_add(batch.len() as u64, Relaxed);
                     }
-                    lock(&coming).remove(&name);
+                    {
+                        let mut coming = lock(&coming);
+                        for &(name, _) in &batch {
+                            coming.remove(&name);
+                        }
+                    }
+                    if code_buf.capacity() > 4 * BATCH_BYTES {
+                        code_buf = Vec::new();
+                    }
                 }
             };
             std::thread::Builder::new().name("pipelines kept".into()).spawn(write).map_err(|e| format!("a thread for pipelines: {e}"))?
@@ -396,5 +456,28 @@ pub(super) mod tests {
         assert_eq!(name(of(&base[..100]), &base[100..]), of(&base));
         // The published numbers of FNV-1a.
         assert_eq!((of(b""), of(b"a")), (0x6c62272e07bb014262b821756295c58d, 0xd228cb696f1a8caf78912b704e4a8964));
+    }
+
+    #[test]
+    fn batched_writes_persist_all_entries_and_read_names_matches() {
+        let at = folder("compiled-batch");
+        let head = [9; HEAD];
+        {
+            let kept = Compiled::open(&at, head).expect("open");
+            for i in 1..=300u128 {
+                kept.put(i, blob(i as u8, 256 + (i as usize % 512)));
+            }
+        }
+        let names = Compiled::read_names(&at, head).expect("read_names");
+        assert_eq!(names.len(), 300);
+        assert!((1..=300u128).all(|i| names.contains(&i)));
+        assert!(Compiled::read_names(&at, [8; HEAD]).is_none());
+        let kept = Compiled::open(&at, head).expect("reopen");
+        assert_eq!(kept.len(), 300);
+        for i in [1u128, 128, 129, 256, 300] {
+            assert_eq!(kept.get(i), Some(blob(i as u8, 256 + (i as usize % 512))));
+        }
+        drop(kept);
+        let _ = std::fs::remove_dir_all(&at);
     }
 }

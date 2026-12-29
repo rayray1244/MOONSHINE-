@@ -208,6 +208,24 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// Non-consuming check whether [`behind`] is expected to record texture or
+/// readback-object copies for `runs`, used by submission barrier-folding to
+/// share one trailing list instead of opening two.
+pub(crate) fn will_run(runs: &[&HostList]) -> bool {
+    if runs.iter().any(|run| run.has_readback_writes()) {
+        return true;
+    }
+    let mut writes: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+    for run in runs {
+        run.for_each_wrote(|resource, _| {
+            if !writes.contains(&resource) {
+                writes.push(resource);
+            }
+        });
+    }
+    buffers::will_copy(&writes)
+}
+
 /// Records into the tail of submission `number` of `runs` to copy each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -264,10 +282,12 @@ pub(crate) fn behind<'a>(
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
+    // Transition readback textures into COPY_SOURCE, overlap texture and
+    // buffer readback copies in flight, then restore texture layouts.
     crate::barriers::record_textures(list, &to);
     buffers::record(list, &kept);
-    crate::barriers::record_textures(list, &from);
     readbacks::record(list, &buffer_copies);
+    crate::barriers::record_textures(list, &from);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);

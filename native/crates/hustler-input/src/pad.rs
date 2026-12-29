@@ -2,7 +2,7 @@
 //! A gamepad's state as this crate keeps it, however it was made: an Xbox pad, a PlayStation pad, or keys and mouse. How several of them become the
 //! one pad the game sees, and which kind of device the player used last.
 
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use crate::keys::Keys;
 
@@ -148,6 +148,10 @@ pub(crate) enum LastInput {
 
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
 static LAST_INPUT: AtomicU8 = AtomicU8::new(0);
+/// The last physical gamepad used: `LastInput::Pad` (2) or `LastInput::PlayStationPad` (3).
+static LAST_PAD: AtomicU8 = AtomicU8::new(0);
+/// Whether any non-PlayStation (XInput) pad is currently connected.
+static OTHER_PAD_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 impl LastInput {
     const fn code(self) -> u8 {
@@ -170,9 +174,41 @@ impl LastInput {
 
 pub(crate) fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Relaxed);
+    if matches!(input, LastInput::Pad | LastInput::PlayStationPad) {
+        let prev = LAST_PAD.swap(input.code(), Relaxed);
+        if prev != input.code() {
+            sync_other_pad();
+        }
+    }
+}
+
+/// Records whether any non-PlayStation (XInput) pad is currently connected.
+pub(crate) fn set_other_pad_connected(connected: bool) {
+    if OTHER_PAD_CONNECTED.swap(connected, Relaxed) != connected {
+        sync_other_pad();
+    }
+}
+
+fn sync_other_pad() {
+    let other = other_pad_in_use();
+    larp_loader::ps5_rumble::set_other_pad_in_use(other);
+    crate::haptics::refresh_playing_state();
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
 pub(crate) fn last_input() -> Option<LastInput> {
     LastInput::from_code(LAST_INPUT.load(Relaxed))
+}
+
+/// Whether the player is using keyboard+mouse or another pad, so DualSense
+/// haptics and controller speaker should step aside quietly.
+pub(crate) fn playstation_aside() -> bool {
+    matches!(last_input(), Some(LastInput::KeyboardMouse | LastInput::Pad))
+}
+
+/// Whether another (non-PlayStation) pad is connected and was the last pad
+/// used, so the title should keep classic Xbox rumble active for it.
+pub(crate) fn other_pad_in_use() -> bool {
+    OTHER_PAD_CONNECTED.load(Relaxed)
+        && LastInput::from_code(LAST_PAD.load(Relaxed)) == Some(LastInput::Pad)
 }

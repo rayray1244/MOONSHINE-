@@ -21,6 +21,10 @@ use crate::system::window;
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
+/// Startup frames during which draws keep their full synchronous wait so one-time LUT/atlas init passes never drop.
+const STARTUP_FRAMES: u64 = 16;
+/// Default total synchronous pipeline wait budget per active gameplay frame once startup completes.
+pub(super) const FRAME_WAIT: Duration = Duration::from_millis(250);
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
@@ -92,6 +96,12 @@ pub(crate) struct Programs {
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
+    /// Total synchronous wait budget shared across all PSO misses in one active gameplay frame.
+    frame_budget: Option<Duration>,
+    /// Frames completed since startup; caps apply once `>= STARTUP_FRAMES`.
+    frame: AtomicU64,
+    /// Microseconds already waited synchronously during the current frame.
+    frame_waited_us: AtomicU64,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
     pub(crate) counts: Counts,
@@ -136,7 +146,31 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, owner: Arc::new(()), by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs {
+            pipelines,
+            describe,
+            owner: Arc::new(()),
+            by_object: RwLock::default(),
+            wait,
+            frame_budget: Some(FRAME_WAIT),
+            frame: AtomicU64::new(0),
+            frame_waited_us: AtomicU64::new(0),
+            drawn: None,
+            counts: Counts::default(),
+            failed: Mutex::default(),
+        }
+    }
+
+    /// Caps total synchronous PSO wait across all misses in one active gameplay frame (`None`: uncapped).
+    pub(crate) fn with_frame_budget(mut self, frame_budget: Option<Duration>) -> Self {
+        self.frame_budget = frame_budget;
+        self
+    }
+
+    /// Advances the frame counter and replenishes the per-frame synchronous PSO wait budget.
+    pub(crate) fn frame(&self) {
+        self.frame.fetch_add(1, Relaxed);
+        self.frame_waited_us.store(0, Relaxed);
     }
 
     /// Writes down from now on what is drawn with.
@@ -234,12 +268,17 @@ impl Programs {
         let _ = self.pipelines.get(&p.of, quad);
         let began = Instant::now();
         let there = self.comes(made);
-        self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Programs, began.elapsed());
+        let waited = began.elapsed();
+        let waited_us = waited.as_micros() as u64;
+        self.counts.waited_us.fetch_add(waited_us, Relaxed);
+        if self.frame.load(Relaxed) >= STARTUP_FRAMES {
+            self.frame_waited_us.fetch_add(waited_us, Relaxed);
+        }
+        slow::spent(On::Programs, waited);
         if let Some(asked) = made.asked_soon() {
             self.counts.soon_late.fetch_add(1, Relaxed);
-            if began.elapsed() >= LONG {
-                let (before, waited) = (began.saturating_duration_since(asked), began.elapsed());
+            if waited >= LONG {
+                let (before, waited) = (began.saturating_duration_since(asked), waited);
                 let [before, waited] = [before, waited].map(|t| t.as_secs_f64() * 1000.0);
                 tracing::info!("PC renderer: {}: created during play {before:.0} ms before its first draw, which waited {waited:.0} ms more", p.names());
             }
@@ -250,11 +289,23 @@ impl Programs {
         there.then_some(made)
     }
 
+    /// Maximum synchronous wait allowed for this draw right now.
+    fn wait_limit(&self) -> Duration {
+        if collect::all_is_named() {
+            return Duration::ZERO;
+        }
+        let Some(budget) = self.frame_budget.filter(|_| self.frame.load(Relaxed) >= STARTUP_FRAMES) else {
+            return self.wait;
+        };
+        let spent = Duration::from_micros(self.frame_waited_us.load(Relaxed));
+        self.wait.min(budget.saturating_sub(spent))
+    }
+
     /// Whether it is there within the time a draw waits. The engine takes a frame of half a minute for the end of all things, and the first one of the world
     /// may well wait that long for its pipelines, one after the other: meanwhile it is told that somebody works.
     fn comes(&self, made: &Made) -> bool {
         const SAYS_SO: Duration = Duration::from_secs(1);
-        let mut left = if collect::all_is_named() { Duration::ZERO } else { self.wait };
+        let mut left = self.wait_limit();
         while !left.is_zero() {
             window::goes_on();
             let (began, time) = (Instant::now(), left.min(SAYS_SO));
@@ -366,5 +417,29 @@ mod tests {
             }
         });
         assert_eq!(Arc::strong_count(&first), 1);
+    }
+
+    #[test]
+    fn frame_wait_budget_caps_active_gameplay_stalls_and_resets_each_frame() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let pack = Arc::new(crate::render::pack::tests::pack("programs-budget", &[]));
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let programs = Programs::new(pipelines, Box::new(|_, _| None), Duration::from_secs(5))
+            .with_frame_budget(Some(Duration::from_millis(40)));
+        // During startup frames, the full per-draw wait is preserved.
+        assert_eq!(programs.wait_limit(), Duration::from_secs(5));
+        for _ in 0..STARTUP_FRAMES {
+            programs.frame();
+        }
+        // Once active gameplay begins, waits are capped by the shared per-frame budget.
+        assert_eq!(programs.wait_limit(), Duration::from_millis(40));
+        programs.frame_waited_us.fetch_add(25_000, Relaxed);
+        assert_eq!(programs.wait_limit(), Duration::from_millis(15));
+        programs.frame_waited_us.fetch_add(20_000, Relaxed);
+        assert_eq!(programs.wait_limit(), Duration::ZERO);
+        // Advancing to the next frame replenishes the budget cleanly.
+        programs.frame();
+        assert_eq!(programs.wait_limit(), Duration::from_millis(40));
     }
 }

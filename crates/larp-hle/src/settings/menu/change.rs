@@ -159,7 +159,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
         return tracing_tab::edit(s, line, action, now);
     }
     if let Item::Control(id) = item {
-        if controls::fixed(id).is_some() {
+        if id == Id::DualSenseStatus || controls::fixed(id).is_some() {
             return false;
         }
         if let Err(why) = controls::active() {

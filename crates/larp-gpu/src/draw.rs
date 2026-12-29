@@ -989,6 +989,10 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// With `LARP_HEAP_AT_ROOT=words`: the card address of the scratch chunk each of `list_views`
+    /// shows, by that view's GPU handle, for the root parameter a shader reads its lists'
+    /// words at a root address (`t<SLOT_WORDS>`). Cleared with `list_views`.
+    list_addrs: crate::host::FastMap<u64, u64>,
     /// Per-list cache of single-slot SRV/UAV views created by [`State::view_entry`]
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
@@ -3847,6 +3851,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
         self.list_views.clear();
+        self.list_addrs.clear();
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
@@ -7333,6 +7338,7 @@ impl State {
             lent,
             singles,
             list_views,
+            list_addrs,
             byte_views,
             own_cache_list,
             own_table_cache,
@@ -7455,6 +7461,7 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        list_addrs.reuse();
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
@@ -7613,6 +7620,7 @@ impl State {
             lent: _,
             singles: _,
             list_views: _,
+            list_addrs: _,
             byte_views: _,
             own_cache_list: _,
             own_table_cache: _,
@@ -7989,6 +7997,19 @@ impl State {
                 quad_count(if hidden { QuadN::Skipped } else { QuadN::Whole }, 1);
                 (p, hidden)
             }
+        }
+    }
+
+    /// The host pipeline a draw with `p` runs with: where its mesh program hands on much, the form
+    /// whose values go through memory (`crate::meshmemory`), once that is made; `p` itself otherwise
+    /// (also a quad mask variant: those have no such form).
+    fn memory_pipeline<'p>(&self, p: &'p HostPipeline) -> &'p HostPipeline {
+        if !p.memory || !crate::meshmemory::drawn() {
+            return p;
+        }
+        match crate::pipeline::memory_pipeline(self.pipeline as This) {
+            Some(v) if crate::meshmemory::address().is_some() => v,
+            _ => p,
         }
     }
 
@@ -8721,6 +8742,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let (p, hidden) = self.quad_pipeline(p);
+        let p = if hidden { p } else { self.memory_pipeline(p) };
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
@@ -9701,6 +9723,25 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == larp_shader::emit::SLOT_WORDS {
+                        // Ours (`LARP_HEAP_AT_ROOT=words`): the same chunk at its address, for the
+                        // entries the program names. Without it the draw goes: a root view the
+                        // program declares is never left unset.
+                        let Some(gpu) = list_view.and_then(|handle| self.list_addrs.get(&handle.ptr).copied()) else {
+                            once!("draw: dropped, a program reads its lists' words at a root address and the chunk has none");
+                            return false;
+                        };
+                        // SAFETY: an open list, which holds the chunk.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                        continue;
+                    }
+                    if srv && slot == larp_shader::emit::SLOT_RING {
+                        // Ours: the records of the mesh stage's vertices.
+                        let Some(gpu) = crate::meshmemory::address() else { return false };
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -9847,6 +9888,13 @@ impl State {
                 );
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == larp_shader::emit::SLOT_RING {
+                    // Ours: where the mesh stage writes its vertices' records.
+                    let Some(gpu) = crate::meshmemory::address() else { return false };
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -14983,7 +15031,14 @@ impl State {
                     let shown = HostViewKey::Raw { heap: heap_key, resource, offset: 0, len: width, write_shadow: false };
                     self.made_view(shown, view);
                 }
-                self.keep_list_view(heap_key, chunk, view, made)
+                self.keep_list_view(heap_key, chunk, view, made)?;
+                // `LARP_HEAP_AT_ROOT=words`: the view's GPU address, for the root parameter that
+                // reads the same chunk at a root address (`t<SLOT_WORDS>`).
+                if larp_shader::emit::heap_at_root() {
+                    // SAFETY: a live buffer.
+                    self.list_addrs.insert(host.gpu_handle(view).ptr, unsafe { buffer.GetGPUVirtualAddress() });
+                }
+                Some(())
             },
         );
         self.place_slab = slab;
@@ -21394,16 +21449,25 @@ mod tests {
         assert_eq!(s.last_list_view, (heap_key, 0xBEEF, 42));
         assert!(!s.has_list_view(heap_key + 1, 0xBEEF));
 
-        // `tables_done()` clears slab, list_views, own_table_cache, and SlotTable prior/made.
+        // `tables_done()` clears slab, list_views, list_addrs, own_table_cache, and SlotTable prior/made.
         s.table_slots[0][0].built.prior = true;
+        s.list_addrs.insert(0x1234, 0x5678_0000);
         s.own_table_cache.insert((0xBEEF, 0, 1), OwnPlacement { place: (0xBEEF, 64, 8), ..Default::default() });
         s.place_slab.note_direct(9, 0xBEEF);
+        // Segment handoff keeps list_views and list_addrs alive for the host list.
+        s.begin_segment_state(std::ptr::null_mut());
+        assert_eq!(s.list_addrs.get(&0x1234).copied(), Some(0x5678_0000));
         s.tables_done();
         assert!(!s.table_slots[0][0].built.prior);
         assert!(s.list_views.is_empty());
+        assert!(s.list_addrs.is_empty());
         assert!(s.own_table_cache.is_empty());
         assert_eq!(s.last_list_view, (0, 0, 0));
         assert_eq!(s.place_slab.active_for(9), (0, 0, 0));
+        // Full list reset (`clear` / `reuse`) clears `list_addrs` as well.
+        s.list_addrs.insert(0x4321, 0x9999_0000);
+        s.clear();
+        assert!(s.list_addrs.is_empty());
     }
 }
 

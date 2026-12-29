@@ -64,6 +64,7 @@ static QUAD_MASK_BINDINGS: LazyLock<Bindings> = LazyLock::new(|| Bindings {
     root_srvs: Vec::new(),
     root_uavs: Vec::new(),
     system: false,
+    words_root: false,
     cbvs: Vec::new(),
     raw_srvs: Vec::new(),
     structures: Vec::new(),
@@ -150,11 +151,12 @@ fn sooner(a: (u32, Instant), b: (u32, Instant)) -> std::cmp::Ordering {
 
 /// How many states stay on a PC with so many bytes of memory. What is there already nobody waits for: made during play one takes 2 ms, but now and then
 /// 90, when Windows is putting its file of them in order ([`super::finished`]).
+/// On >= 16 GB RAM (Windows reports ~15.1 GiB), keep 16,384 states so driving across districts never evicts active PSOs.
 pub(crate) fn kept_with(memory: u64) -> usize {
     match memory >> 30 {
-        0..20 => KEPT,
-        20..44 => 2 * KEPT,
-        _ => 4 * KEPT,
+        0..14 => KEPT,
+        14..44 => 4 * KEPT,
+        _ => 8 * KEPT,
     }
 }
 
@@ -168,8 +170,8 @@ pub(crate) fn kept_here() -> usize {
     };
     kept_with(memory)
 }
-/// So many turns a state stays at least after a draw wanted it.
-pub(crate) const STAYS: u32 = 60;
+/// So many turns (seconds) a state stays at least after a draw wanted it.
+pub(crate) const STAYS: u32 = 600;
 
 impl Made {
     /// The pipeline state, once it is made. It stays for [`STAYS`] turns after a draw wanted it ([`Pipelines::want`]).
@@ -323,7 +325,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -572,9 +574,10 @@ impl Pipelines {
     pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<Missing, String> {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
-        let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.programs.code(&s.pack).map_err(|why| format!("{}: {why}", recipe.programs))?;
-        Ok(recipe.missing(recipe.name_with(&first, pixel.as_deref()), compiled, s.finished.get()))
+        let Some(name) = pipeline_id(&s.pack, of, quad)? else {
+            return Ok(Missing::Nothing);
+        };
+        Ok(missing_of(name, compiled, s.finished.get()))
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -1070,6 +1073,45 @@ impl std::ops::Deref for Taken {
             Self::MaskAlone => QUAD_MASK_SHADER,
         }
     }
+}
+
+fn missing_of(name: Name, compiled: &Compiled, finished: Option<&Finished>) -> Missing {
+    match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
+        (true, true) => Missing::Nothing,
+        (true, false) => Missing::Rest,
+        (false, _) => Missing::Whole,
+    }
+}
+
+/// Pure-CPU cache identifier for `(of, quad)` matching [`Recipe::name_with`] bit-for-bit without
+/// touching the D3D12 device or root-signature cache lock. Returns `Ok(None)` when the pipeline
+/// uses a non-lasting sampler and is therefore not persisted on disk.
+pub(super) fn pipeline_id(pack: &Pack, of: &Pipeline, quad: bool) -> Result<Option<Name>, String> {
+    let quad = quad && of.compute.is_none();
+    let programs = Programs::of(pack, of, quad)?;
+    let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
+    let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
+    match &programs.pixel {
+        Pixel::None => {}
+        Pixel::Of(p) => stages.push((p.stage, &p.bindings)),
+        Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
+    }
+    let lasting = stages.iter().all(|(_, b)| sampler_places::lasting(&b.static_samplers));
+    let rootsig::Signature { bytes, .. } = rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
+    let (first, pixel) = programs.code(pack).map_err(|why| format!("{programs}: {why}"))?;
+    if !lasting {
+        return Ok(None);
+    }
+    let base = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+    let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) {
+        Rectangles::GeometryStage
+    } else {
+        Rectangles::No
+    };
+    let name = compiled::name(base, mark(&first));
+    let name = pixel.as_deref().map_or(name, |p| compiled::name(name, mark(p)));
+    let between = if rectangles == Rectangles::GeometryStage { rectangles::stage(&first).ok() } else { None };
+    Ok(Some(between.map_or(name, |stage| compiled::name(name, mark(stage)))))
 }
 
 /// What a pipeline state is made of.
@@ -1633,6 +1675,16 @@ pub(crate) mod tests {
         assert_eq!((a.rectangles, c.rectangles), (Rectangles::No, Rectangles::GeometryStage));
         assert_eq!(pipelines.progress(), (0, 4));
         assert_eq!(pipelines.stats(), Stats { waiting: 4, signatures: 2, plans: 2, ..Stats::default() });
+        // Pure-CPU `pipeline_id` matches `Recipe::name_with` bit-for-bit across vertex, quad, and rectangle pipelines.
+        for (of, quad) in [
+            (described(V_TRIANGLE, None, depth_alone()), false),
+            (described(V_TRIANGLE, None, depth_alone()), true),
+            (described(V_CORNERS, None, Graphics { topology: TOPOLOGY_RECTANGLES, ..depth_alone() }), false),
+        ] {
+            let recipe = pipelines.shared.recipe(&of, quad).unwrap().1;
+            let (first, pixel) = recipe.programs.code(&pipelines.shared.pack).unwrap();
+            assert_eq!(pipeline_id(&pipelines.shared.pack, &of, quad).unwrap(), Some(recipe.name_with(&first, pixel.as_deref())));
+        }
     }
 
     #[test]
@@ -1689,7 +1741,7 @@ pub(crate) mod tests {
     #[test]
     fn a_pc_with_more_memory_keeps_more_of_them() {
         // Windows says a little less than there is.
-        assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, 4 * KEPT, 4 * KEPT, 8 * KEPT]);
         assert!(kept_here() >= KEPT);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();
@@ -1706,7 +1758,7 @@ pub(crate) mod tests {
     /// Without a card: only who makes it, and how.
     #[test]
     fn a_draw_that_waits_hurries_the_thread_that_makes_it() {
-        let plan = || Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+        let plan = || Arc::new(Plan { slot_entries: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 });
         let made = || Arc::new(Made::new(plan(), None, Rectangles::No, None, NAMELESS));
         // SAFETY: this thread's own.
         let mine = || unsafe { GetThreadPriority(GetCurrentThread()) };
@@ -1765,7 +1817,7 @@ pub(crate) mod tests {
         let mut took = [Vec::new(), Vec::new()];
         for n in 0..20 {
             let hurried = n % 2 == 1;
-            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, words_root: None, stages: Vec::new(), dwords: 0 });
             let made = Arc::new(Made::new(plan, None, Rectangles::No, None, NAMELESS));
             made.asked.store(AHEAD, Ordering::Release);
             let (begun, is_begun) = std::sync::mpsc::channel();

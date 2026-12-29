@@ -12,17 +12,24 @@
 //! Its thread begins to ask when Windows reports a change of outputs or when a stream breaks off, and there is neither if none was ever begun, or if
 //! another program had the right output for itself and gives it back. So somebody here tells the engine then ([`watch`]).
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eRender,
+    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IDeviceTopology, IMMDevice,
+    IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eCommunications, eConsole,
+    eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
-use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+};
+use windows::Win32::System::Memory::{
+    FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+};
+use windows::Win32::System::Variant::{VT_CLSID, VT_LPWSTR, VT_UI4};
 use windows::core::{GUID, HSTRING, Interface};
 
 use crate::{guard, lock, program};
@@ -69,8 +76,25 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
     // SAFETY: the output is the engine's as long as it is in here.
     let named = unsafe { IMMDevice::from_raw_borrowed(&output) };
     guard((), || rich_again(named));
+    // Never let Windows dump 4-channel game audio into a PlayStation controller's
+    // speaker/haptics endpoint unless headphones are plugged in or `LARP_DS_GAME_AUDIO=1`.
+    let diverted = named.and_then(|device| {
+        guard(None, || keep_off_controller(device, worn, program::stereo_switch(), &begin))
+    });
+    if let Some((answer, now)) = diverted {
+        if yes(answer) {
+            FAILED.store(0, Relaxed);
+        }
+        became(this, now);
+        return answer;
+    }
     let mut answer = begin(output, worn);
     if yes(answer) {
+        guard((), || {
+            if let Some(device) = named {
+                remember(device, worn);
+            }
+        });
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
         became(this, Now::Plays);
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
@@ -198,18 +222,310 @@ fn lets_others(output: &IMMDevice) -> bool {
 
 /// The output for which the switch for plain stereo is on, if that was done here: another one may have the rich formats.
 static STEREO: Mutex<Option<Option<String>>> = Mutex::new(None);
+/// Whether stereo was forced specifically because the game is playing on a PlayStation controller.
+static CONTROLLER_STEREO: AtomicBool = AtomicBool::new(false);
+/// The last non-controller audio endpoint `(id, worn)` the game successfully played on.
+static LAST: Mutex<Option<(String, u32)>> = Mutex::new(None);
 
 fn rich_again(named: Option<&IMMDevice>) {
+    let switch = program::stereo_switch();
+    if CONTROLLER_STEREO.swap(false, AcqRel) && !switch.is_null() {
+        // SAFETY: the engine's switch, which we turned on for a controller.
+        unsafe { switch.write_volatile(0) };
+    }
     let mut stereo = lock(&STEREO);
     if stereo.as_ref().is_some_and(|only| named.is_none_or(|named| id_of(named) != *only)) {
         *stereo = None;
-        // SAFETY: the engine's switch, which was off before it was set here.
-        unsafe { program::stereo_switch().write_volatile(0) };
+        if !switch.is_null() {
+            // SAFETY: the engine's switch, which was off before it was set here.
+            unsafe { switch.write_volatile(0) };
+        }
     }
 }
 
 fn stereo_for(output: &Output) {
     *lock(&STEREO) = Some(output.id.clone());
+}
+
+// ---- PlayStation controller audio protection (`keep_off_controller`) ---------------------------------------
+
+/// DualSense, DualSense Edge, DualShock 4 (both revisions), and Sony's wireless adapter.
+const CONTROLLER_PIDS: [&str; 5] = ["pid_0ce6", "pid_0df2", "pid_05c4", "pid_09cc", "pid_0ba0"];
+const DUALSENSE_PIDS: [&str; 2] = ["pid_0ce6", "pid_0df2"];
+
+fn is_controller_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.contains("vid_054c") && CONTROLLER_PIDS.iter().any(|pid| path.contains(pid))
+}
+
+fn is_controller_name(name: &str) -> bool {
+    name.contains("DualSense") || (name.contains("Wireless Controller") && !name.contains("Xbox"))
+}
+
+fn is_controller_endpoint(path: Option<&str>, name: &str) -> bool {
+    match path {
+        Some(path) if path.to_ascii_lowercase().contains("vid_") => is_controller_path(path),
+        _ => is_controller_name(name),
+    }
+}
+
+fn is_dualsense_endpoint(path: Option<&str>, name: &str) -> bool {
+    match path.map(str::to_ascii_lowercase) {
+        Some(path) if path.contains("vid_") => {
+            path.contains("vid_054c") && DUALSENSE_PIDS.iter().any(|pid| path.contains(pid))
+        }
+        _ => is_controller_name(name),
+    }
+}
+
+fn behind(device: &IMMDevice) -> Option<String> {
+    // SAFETY: COM topology query on an active render endpoint; returned PWSTR freed.
+    unsafe {
+        device
+            .Activate::<IDeviceTopology>(CLSCTX_ALL, None)
+            .and_then(|topology| topology.GetConnector(0))
+            .and_then(|connector| connector.GetDeviceIdConnectedTo())
+            .ok()
+            .map(|id| {
+                let text = id.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(id.0.cast()));
+                text
+            })
+    }
+}
+
+fn is_controller(device: &IMMDevice, name: &str) -> bool {
+    is_controller_endpoint(behind(device).as_deref(), name)
+}
+
+fn is_dualsense(device: &IMMDevice, name: &str) -> bool {
+    is_dualsense_endpoint(behind(device).as_deref(), name)
+}
+
+const CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
+    pid: 2,
+};
+
+fn container_of(device: &IMMDevice) -> Option<u128> {
+    const THE_PC: u128 = 0xffff_ffff_ffff_ffff;
+    // SAFETY: COM property store query; PROPVARIANT cleared after reading.
+    let id = unsafe {
+        let mut value = device.OpenPropertyStore(STGM_READ).ok()?.GetValue(&CONTAINER_ID).ok()?;
+        let inner = &value.Anonymous.Anonymous;
+        let id = (inner.vt == VT_CLSID && !inner.Anonymous.puuid.is_null())
+            .then(|| (*inner.Anonymous.puuid).to_u128());
+        let _ = PropVariantClear(&mut value);
+        id
+    }?;
+    (id != 0 && id != THE_PC).then_some(id)
+}
+
+/// Process-local shared memory published by `hustler-input/src/endpoint.rs`:
+/// `seq` (even when consistent), `lo`/`hi` (`Container` u128), `jack` (`0=unknown, 1=unplugged, 2=plugged`).
+#[repr(C)]
+struct JackShm {
+    seq: AtomicU64,
+    lo: AtomicU64,
+    hi: AtomicU64,
+    jack: AtomicU64,
+}
+
+const _: () = assert!(size_of::<JackShm>() == 32);
+
+fn read_jack_from_shm(shm: &JackShm, container: u128) -> Option<bool> {
+    for _ in 0..8 {
+        let s1 = shm.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let raw = u128::from(shm.lo.load(Relaxed)) | (u128::from(shm.hi.load(Relaxed)) << 64);
+        let state = shm.jack.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if shm.seq.load(Acquire) == s1 {
+            if raw != container {
+                return None;
+            }
+            return match state {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn read_jack(container: u128) -> Option<bool> {
+    let name = HSTRING::from(format!("Local\\hustler_ds_jack_{}", std::process::id()));
+    // SAFETY: read-only open of process-local pagefile mapping created by `hustler-input`.
+    unsafe {
+        let Ok(map) = OpenFileMappingW(FILE_MAP_READ.0, false, &name) else {
+            return None;
+        };
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, size_of::<JackShm>());
+        let result = if view.Value.is_null() {
+            None
+        } else {
+            let res = read_jack_from_shm(&*view.Value.cast::<JackShm>(), container);
+            let _ = UnmapViewOfFile(view);
+            res
+        };
+        let _ = CloseHandle(map);
+        result
+    }
+}
+
+fn headphones_within(container: u128, timeout: Duration) -> Option<bool> {
+    let start = Instant::now();
+    loop {
+        if let Some(plugged) = read_jack(container) {
+            return Some(plugged);
+        }
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn env_game_audio_allowed(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+fn game_audio_allowed(device: &IMMDevice, name: &str) -> bool {
+    env_game_audio_allowed(std::env::var("LARP_DS_GAME_AUDIO").ok().as_deref())
+        || (is_dualsense(device, name)
+            && container_of(device).is_some_and(|container| {
+                headphones_within(container, Duration::from_millis(300)) == Some(true)
+            }))
+}
+
+fn remember(device: &IMMDevice, worn: u32) {
+    let (output, _) = look_at(device);
+    if !output.controller
+        && let Some(id) = output.id
+    {
+        *lock(&LAST) = Some((id, worn));
+    }
+}
+
+/// Opens a PlayStation controller endpoint in stereo ONLY so channels 3 and 4
+/// (the DualSense haptic actuators) are never written with surround game audio.
+///
+/// # Safety
+/// `switch` is null or the engine's stereo switch.
+unsafe fn open_controller(switch: *mut u8, call: impl FnOnce() -> u32) -> u32 {
+    if switch.is_null() {
+        return 0;
+    }
+    // SAFETY: caller's contract.
+    if unsafe { switch.read_volatile() } != 0 {
+        return call();
+    }
+    // SAFETY: caller's contract.
+    let answer = unsafe { in_stereo(switch, call) };
+    if yes(answer) {
+        CONTROLLER_STEREO.store(true, Release);
+    }
+    answer
+}
+
+/// If Windows named a PlayStation controller as the default render output,
+/// diverts the game's audio onto a non-controller output (last used, another
+/// Windows default role, or best active physical output). When `LARP_DS_GAME_AUDIO=1`,
+/// headphones are plugged into the DualSense 3.5 mm jack, or no other output works,
+/// opens the controller in stereo only so haptic actuator channels 3/4 stay clean.
+fn keep_off_controller(
+    named: &IMMDevice,
+    worn: u32,
+    switch: *mut u8,
+    begin: &dyn Fn(*mut c_void, u32) -> u32,
+) -> Option<(u32, Now)> {
+    let (ctrl, _) = look_at(named);
+    if !ctrl.controller {
+        return None;
+    }
+    let from = ctrl.name().to_owned();
+    let allowed = game_audio_allowed(named, &from);
+    if !allowed {
+        let mut tries: Vec<(IMMDevice, Option<u32>)> = Vec::new();
+        if let Some((id, last_worn)) = lock(&LAST).clone()
+            && let Some(dev) = by_id(&id)
+        {
+            tries.push((dev, Some(last_worn)));
+        }
+        // SAFETY: COM is initialized on the engine's audio thread.
+        unsafe {
+            if let Ok(enumr) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                for role in [eConsole, eMultimedia, eCommunications] {
+                    if let Ok(dev) = enumr.GetDefaultAudioEndpoint(eRender, role) {
+                        tries.push((dev, None));
+                    }
+                }
+            }
+        }
+        if let Ok(devices) = outputs() {
+            let infos: Vec<Output> = devices.iter().map(|d| look_at(d).0).collect();
+            for at in in_order(&infos, ctrl.id.as_deref()) {
+                if !infos[at].controller {
+                    tries.push((devices[at].clone(), None));
+                }
+            }
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (dev, saved_worn) in tries {
+            // SAFETY: COM state query on active endpoint.
+            if !unsafe { dev.GetState() }.is_ok_and(|s| s == DEVICE_STATE_ACTIVE) {
+                continue;
+            }
+            let (out, _) = look_at(&dev);
+            if out.controller
+                || out
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| seen.iter().any(|s| s.eq_ignore_ascii_case(id)))
+            {
+                continue;
+            }
+            if let Some(id) = out.id.clone() {
+                seen.push(id);
+            }
+            let dev_worn = saved_worn.unwrap_or_else(|| out.worn(worn));
+            let mut answer = begin(dev.as_raw(), dev_worn);
+            if !yes(answer) {
+                // SAFETY: the engine's stereo switch.
+                answer = unsafe { in_stereo(switch, || begin(dev.as_raw(), dev_worn)) };
+                if yes(answer) {
+                    stereo_for(&out);
+                }
+            }
+            if yes(answer) {
+                if let Some(id) = out.id.clone() {
+                    *lock(&LAST) = Some((id, dev_worn));
+                }
+                tracing::info!(
+                    from,
+                    to = out.name(),
+                    "sound: diverted game audio off PlayStation controller (plug headphones into the controller or set LARP_DS_GAME_AUDIO=1 to play on it)"
+                );
+                return Some((answer, Now::Plays));
+            }
+        }
+        tracing::warn!(
+            endpoint = from,
+            "sound: no other audio output worked; opening PlayStation controller in stereo only"
+        );
+    } else {
+        tracing::info!(
+            endpoint = from,
+            "sound: playing game audio on PlayStation controller in stereo (headphones plugged in or LARP_DS_GAME_AUDIO=1)"
+        );
+    }
+    // SAFETY: engine's stereo switch; controller endpoints are strictly stereo-only.
+    let answer = unsafe { open_controller(switch, || begin(named.as_raw(), worn)) };
+    Some((answer, if yes(answer) { Now::Plays } else { Now::Silent }))
 }
 
 /// What an output says of itself.
@@ -221,6 +537,8 @@ struct Output {
     form: Option<u32>,
     /// How many formats of spatial sound it has.
     formats: u32,
+    /// Whether this endpoint belongs to a PlayStation controller (DualSense/DS4).
+    controller: bool,
 }
 
 impl Output {
@@ -248,11 +566,11 @@ impl Output {
     }
 }
 
-/// The outputs that may do instead of `failed`, the likeliest first.
+/// The outputs that may do instead of `failed`, the likeliest first (controllers last).
 fn in_order(outputs: &[Output], failed: Option<&str>) -> Vec<usize> {
     let same = |id: &Option<String>| id.as_deref().zip(failed).is_some_and(|(id, failed)| id.eq_ignore_ascii_case(failed));
     let mut order: Vec<usize> = (0..outputs.len()).filter(|&at| outputs[at].formats > 0 && !same(&outputs[at].id)).collect();
-    order.sort_by_key(|&at| (outputs[at].rank(), std::cmp::Reverse(outputs[at].formats)));
+    order.sort_by_key(|&at| (outputs[at].controller, outputs[at].rank(), std::cmp::Reverse(outputs[at].formats)));
     order
 }
 
@@ -307,15 +625,26 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
     for at in in_order(&outputs, failed.as_deref()) {
         let (output, raw) = (&outputs[at], devices[at].as_raw());
         let worn = output.worn(worn);
-        let mut answer = begin(raw, worn);
-        if !yes(answer) {
-            // SAFETY: the engine's switch.
-            answer = unsafe { in_stereo(switch, || begin(raw, worn)) };
-            if yes(answer) {
-                stereo_for(output);
+        let answer = if output.controller {
+            // SAFETY: controller endpoints are strictly stereo-only so channels 3/4 stay clean.
+            unsafe { open_controller(switch, || begin(raw, worn)) }
+        } else {
+            let mut answer = begin(raw, worn);
+            if !yes(answer) {
+                // SAFETY: the engine's switch.
+                answer = unsafe { in_stereo(switch, || begin(raw, worn)) };
+                if yes(answer) {
+                    stereo_for(output);
+                }
             }
-        }
+            answer
+        };
         if yes(answer) {
+            if !output.controller
+                && let Some(id) = output.id.clone()
+            {
+                *lock(&LAST) = Some((id, worn));
+            }
             tracing::info!("sound: plays on {} instead (form {:?}, worn on the head: {})", output.name(), output.form, yes(worn));
             // (Only what is in the way of the right one can go.)
             let right = failed.filter(|_| named.is_some_and(|named| !lets_others(named)));
@@ -376,6 +705,7 @@ fn look_at(device: &IMMDevice) -> (Output, Option<windows::core::Error>) {
                 }
             });
         }
+        output.controller = is_controller(device, output.name.as_deref().unwrap_or_default());
         let formats = device
             .Activate::<ISpatialAudioClient>(CLSCTX_ALL, None)
             .and_then(|client| client.GetSupportedAudioObjectFormatEnumerator())
@@ -395,7 +725,66 @@ mod tests {
     use super::*;
 
     fn output(id: &str, form: Option<u32>, formats: u32) -> Output {
-        Output { id: Some(id.into()), name: None, form, formats }
+        Output { id: Some(id.into()), name: None, form, formats, controller: false }
+    }
+
+    #[test]
+    fn controller_endpoints_sort_last_and_are_detected_by_usb_id() {
+        let outputs = [
+            Output { id: Some("ds".into()), name: Some("Speakers (DualSense Wireless Controller)".into()), form: Some(3), formats: 9, controller: true },
+            output("speakers", Some(1), 2),
+            output("virtual", None, 1),
+        ];
+        assert_eq!(in_order(&outputs, None), [1, 2, 0]);
+
+        let usb = |ids: &str| format!(r"{{2}}.\\?\usb#{ids}&mi_00#7&1&0&0000#\global");
+        assert!(is_controller_endpoint(Some(&usb("VID_054C&PID_0CE6")), "Speakers"));
+        assert!(is_controller_endpoint(Some(&usb("vid_054c&pid_0df2")), "Lautsprecher"));
+        assert!(is_dualsense_endpoint(Some(&usb("vid_054c&pid_0ce6")), "Speakers"));
+        assert!(!is_dualsense_endpoint(Some(&usb("vid_054c&pid_09cc")), "Wireless Controller"));
+        assert!(!is_controller_endpoint(Some(&usb("vid_054c&pid_0d58")), "WH-1000XM4"));
+        assert!(!is_controller_endpoint(Some(&usb("vid_045e&pid_0b12")), "Headset (Xbox Wireless Controller)"));
+        assert!(env_game_audio_allowed(Some("1")));
+        assert!(!env_game_audio_allowed(Some("0")));
+        assert!(!env_game_audio_allowed(None));
+    }
+
+    #[test]
+    fn jack_shm_reader_decodes_seqlock_and_matches_container() {
+        let id = 0x1234_5678_9abc_def0_0fed_cba9_8765_4321u128;
+        let shm = JackShm {
+            seq: AtomicU64::new(2),
+            lo: AtomicU64::new(id as u64),
+            hi: AtomicU64::new((id >> 64) as u64),
+            jack: AtomicU64::new(2),
+        };
+        assert_eq!(read_jack_from_shm(&shm, id), Some(true));
+        assert_eq!(read_jack_from_shm(&shm, id ^ 1), None);
+        shm.jack.store(1, Relaxed);
+        assert_eq!(read_jack_from_shm(&shm, id), Some(false));
+        shm.jack.store(0, Relaxed);
+        assert_eq!(read_jack_from_shm(&shm, id), None);
+        // Odd sequence number indicates writer in progress -> safely returns None.
+        shm.seq.store(3, Relaxed);
+        shm.jack.store(2, Relaxed);
+        assert_eq!(read_jack_from_shm(&shm, id), None);
+    }
+
+    #[test]
+    fn open_controller_forces_stereo_only_and_clears_on_failure() {
+        let mut switch = 0u8;
+        let ptr = &raw mut switch;
+        CONTROLLER_STEREO.store(false, Release);
+        // SAFETY: test-owned switch byte.
+        unsafe {
+            assert_eq!(open_controller(ptr, || 0), 0);
+            assert_eq!(switch, 0);
+            assert!(!CONTROLLER_STEREO.load(Acquire));
+            assert_eq!(open_controller(ptr, || u32::from(ptr.read()) | 0x100), 0x101);
+            assert_eq!(switch, 1);
+            assert!(CONTROLLER_STEREO.load(Acquire));
+            CONTROLLER_STEREO.store(false, Release);
+        }
     }
 
     #[test]

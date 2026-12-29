@@ -7,7 +7,7 @@
 //! Normal's controller action rows. The menu keeps its original inputs.
 use super::menu::{Is, Item, Leaf};
 use crate::settings::controller;
-use hustler_input::{mnk, remap};
+use hustler_input::{imu, mnk, remap};
 
 struct Action {
     label: &'static str,
@@ -112,6 +112,58 @@ pub(super) fn leaf(split: bool) -> Leaf {
     Leaf { name: "Controller", items }
 }
 
+fn compact_status(tel: imu::PadTelemetry) -> String {
+    if !tel.connected || tel.model == imu::PadModel::None {
+        return "Not connected".into();
+    }
+    let tag = match tel.model {
+        imu::PadModel::DualSense => "",
+        imu::PadModel::DualSenseEdge => "Edge ",
+        imu::PadModel::DualShock4 => "DS4 ",
+        imu::PadModel::None => "",
+    };
+    let link = match tel.transport {
+        imu::PadTransport::Usb => "USB",
+        imu::PadTransport::Bluetooth => "BT",
+    };
+    match tel.battery_pct {
+        Some(pct) => match tel.charging {
+            imu::ChargeState::Charging => format!("{tag}{link} · {pct}% Chg"),
+            imu::ChargeState::Full => format!("{tag}{link} · {pct}% Full"),
+            imu::ChargeState::Discharging | imu::ChargeState::Unknown => format!("{tag}{link} · {pct}%"),
+        },
+        None => format!("{tag}{link}"),
+    }
+}
+
+pub(super) fn dualsense_leaf() -> Leaf {
+    let tel = imu::telemetry();
+    let full = tel.status_line();
+    let mut items = Vec::with_capacity(controller::DUALSENSE_COUNT + 1);
+    items.push(Item {
+        key: "dualsense_status",
+        label: "Controller status",
+        about: format!("Live status: {full}. Updates automatically on USB/Bluetooth connect, disconnect, and battery changes."),
+        when: None,
+        is: Is::Fixed { value: compact_status(tel), by: "DualSense HID" },
+    });
+    for row in controller::dualsense_rows() {
+        let usual = format!("default ({})", row.spec.usual);
+        let of: Vec<String> = std::iter::once(usual)
+            .chain(row.spec.choices.iter().map(|&(text, _)| text.to_owned()))
+            .collect();
+        let at = row.pick.map_or(0, |i| i + 1);
+        items.push(Item {
+            key: row.spec.key,
+            label: row.spec.label,
+            about: row.spec.about.into(),
+            when: None,
+            is: Is::One { of, at },
+        });
+    }
+    Leaf { name: "DualSense", items }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +193,27 @@ mod tests {
         layout[3][14] = 16;
         assert_eq!(display(&layout, None, 14, false), "Varies by seat");
         assert_eq!(display(&layout, Some(3), 14, false), "Unbound");
+    }
+
+    #[test]
+    fn dualsense_leaf_lists_live_status_and_all_26_settings_with_distinct_keys() {
+        let leaf = dualsense_leaf();
+        assert_eq!(leaf.name, "DualSense");
+        assert_eq!(leaf.items.len(), controller::DUALSENSE_COUNT + 1);
+        assert_eq!(leaf.items[0].key, "dualsense_status");
+        for (i, item) in leaf.items.iter().enumerate() {
+            assert!(!leaf.items[..i].iter().any(|o| o.key == item.key), "duplicate key {}", item.key);
+        }
+        assert_eq!(
+            compact_status(imu::PadTelemetry {
+                connected: true,
+                model: imu::PadModel::DualSenseEdge,
+                transport: imu::PadTransport::Bluetooth,
+                battery_pct: Some(80),
+                charging: imu::ChargeState::Charging,
+            }),
+            "Edge BT · 80% Chg"
+        );
+        assert_eq!(compact_status(imu::PadTelemetry::default()), "Not connected");
     }
 }

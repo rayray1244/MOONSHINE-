@@ -17,13 +17,54 @@
 //! and it is right for every case. It costs this card 1 us, and no less with fewer stages. What does count is that a texture's barrier says
 //! exactly what is done in the layout it is written in ([`Layout::uses`]): "anything by anybody" on both sides took 2.6 us instead of a half
 //! (measured in `barriers_cost.rs`), and there are some hundred in a frame.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::decode::Part;
 use super::fast::Map;
 use super::textures::Tex;
+
+/// `LARP_PC_SCOPED_BARRIERS=0` reverts to legacy `SYNC_ALL / ACCESS_COMMON` global & home barriers.
+pub(crate) fn scoped_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_SCOPED_BARRIERS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// What kinds of GPU writes must be made visible before subsequent work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Scope(u8);
+
+impl Scope {
+    pub(crate) const NONE: Scope = Scope(0);
+    /// Shader UAV writes and ClearUnorderedAccessView (draws, dispatches, clears).
+    pub(crate) const SHADING: Scope = Scope(1 << 0);
+    /// Copy commands and query resolves (`CopyBufferRegion`, `CopyTextureRegion`, `CopyResource`, `ResolveQueryData`).
+    pub(crate) const COPY: Scope = Scope(1 << 1);
+    /// Raytracing acceleration structure builds / copies.
+    pub(crate) const RAYTRACING: Scope = Scope(1 << 2);
+    /// Both shading and copy writes.
+    pub(crate) const SHADING_AND_COPY: Scope = Scope(Self::SHADING.0 | Self::COPY.0);
+    /// Shading, copy, and raytracing writes/reads.
+    pub(crate) const RTAS: Scope = Scope(Self::SHADING.0 | Self::COPY.0 | Self::RAYTRACING.0);
+    /// Explicit full-pipe fallback.
+    pub(crate) const ALL: Scope = Scope(1 << 3);
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(crate) fn merge(&mut self, other: Scope) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    fn has(self, flag: Scope) -> bool {
+        self.0 & flag.0 != 0
+    }
+}
 
 /// A layout a texture of ours can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,12 +91,21 @@ impl Layout {
     }
 
     /// Who does something with a texture in this layout, and what.
-    fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    fn uses(self, scoped: bool, compute_queue: bool) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+        let shading = if compute_queue { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
         match self {
-            // (Read by anybody, and copied from and into.)
+            // Read by shaders, or copied from/into. Scoped access avoids full-pipe SYNC_ALL / ACCESS_COMMON stalls.
+            Layout::Home if scoped => (
+                D3D12_BARRIER_SYNC(shading.0 | D3D12_BARRIER_SYNC_COPY.0),
+                D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                        | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+                ),
+            ),
             Layout::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
             Layout::Written => (
-                D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
+                D3D12_BARRIER_SYNC(shading.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             ),
             Layout::Target => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET),
@@ -66,6 +116,62 @@ impl Layout {
             ),
         }
     }
+}
+
+fn global_barrier(scope: Scope, compute_queue: bool, scoped: bool) -> D3D12_GLOBAL_BARRIER {
+    if !scoped || scope.has(Scope::ALL) {
+        return D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+    }
+    let shading = if compute_queue { D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 } else { D3D12_BARRIER_SYNC_ALL_SHADING.0 };
+    let mut sync_before = 0i32;
+    let mut access_before = 0i32;
+    if scope.has(Scope::SHADING) {
+        sync_before |= shading | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 | D3D12_BARRIER_SYNC_RAYTRACING.0;
+        access_before |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    }
+    if scope.has(Scope::COPY) {
+        sync_before |= D3D12_BARRIER_SYNC_COPY.0;
+        access_before |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
+    }
+    if scope.has(Scope::RAYTRACING) {
+        sync_before |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+        access_before |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+    }
+    let mut sync_after = shading | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_RAYTRACING.0 | D3D12_BARRIER_SYNC_COPY.0;
+    let mut access_after = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0;
+    if !compute_queue {
+        sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
+        access_after |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+    }
+    if scope.has(Scope::RAYTRACING) {
+        sync_after |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+        access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+    }
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(sync_before),
+        SyncAfter: D3D12_BARRIER_SYNC(sync_after),
+        AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+        AccessAfter: D3D12_BARRIER_ACCESS(access_after),
+    }
+}
+
+#[inline]
+fn is_compute_list(list: &ID3D12GraphicsCommandList7) -> bool {
+    // SAFETY: plain COM getter on a live command list.
+    unsafe { list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE }
 }
 
 /// A part of a texture: levels, slices and planes.
@@ -234,8 +340,9 @@ impl Disjoint<'_> {
 }
 
 /// One texture barrier.
-fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
-    let ((before, wrote), (after, does)) = (from.uses(), to.uses());
+fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>, compute_queue: bool) -> D3D12_TEXTURE_BARRIER {
+    let scoped = scoped_barriers();
+    let ((before, wrote), (after, does)) = (from.uses(scoped, compute_queue), to.uses(scoped, compute_queue));
     D3D12_TEXTURE_BARRIER {
         SyncBefore: before,
         SyncAfter: after,
@@ -258,27 +365,24 @@ pub(crate) fn to_write(list: &ID3D12GraphicsCommandList7, tex: &Tex, begins: boo
 /// Private compute outputs return to COMMON, the renderer's shader-readable layout.
 pub(super) fn writable<const N: usize>(list: &ID3D12GraphicsCommandList7, resources: &[&ID3D12Resource; N], begins: bool) {
     let (from, to) = if begins { (Layout::Home, Layout::Written) } else { (Layout::Written, Layout::Home) };
-    put(list, false, &resources.map(|r| barrier(windows::core::Interface::as_raw(r) as usize, from, to, None)));
+    let compute = is_compute_list(list);
+    put(list, Scope::NONE, &resources.map(|r| barrier(windows::core::Interface::as_raw(r) as usize, from, to, None, compute)), compute);
 }
 
-/// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
-fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
-    if !memory && textures.is_empty() {
+/// One call's barriers: scoped writes so far are made visible (`memory`), and these layouts change.
+fn put(list: &ID3D12GraphicsCommandList7, memory: Scope, textures: &[D3D12_TEXTURE_BARRIER], compute_queue: bool) -> bool {
+    let has_memory = !memory.is_empty();
+    if !has_memory && textures.is_empty() {
         return false;
     }
-    let all = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-    };
+    let all = global_barrier(memory, compute_queue, scoped_barriers());
     let group = |kind, n, anonymous| D3D12_BARRIER_GROUP { Type: kind, NumBarriers: n, Anonymous: anonymous };
     let global = group(D3D12_BARRIER_TYPE_GLOBAL, 1, D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all });
     let texture = group(D3D12_BARRIER_TYPE_TEXTURE, textures.len() as u32, D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() });
     let groups = [global, texture];
     // SAFETY: the arrays live for the call, the textures in the tracker's states.
     unsafe {
-        match (memory, !textures.is_empty()) {
+        match (has_memory, !textures.is_empty()) {
             (true, true) => list.Barrier(&groups),
             (true, false) => list.Barrier(&groups[..1]),
             (false, true) => list.Barrier(&groups[1..]),
@@ -320,10 +424,10 @@ impl Change {
     }
 
     /// The barriers of the twins for its part.
-    fn of_twins(&self, from: Layout, to: Layout) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
+    fn of_twins(&self, from: Layout, to: Layout, compute_queue: bool) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
         let (twins, of, parts) = (self.twins, self.range, self.parts());
         (parts.planes[0]..parts.planes[0] + parts.planes[1])
-            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r })))
+            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r }), compute_queue))
     }
 
     /// Whether the two have a subresource in common (of the same texture).
@@ -361,8 +465,8 @@ pub(crate) struct Tracker {
     /// The bound targets are in their layouts.
     settled: bool,
     pending: Pending,
-    /// What was written before must be seen by what comes.
-    memory: bool,
+    /// What kinds of writes before must be seen by what comes.
+    memory: Scope,
     /// Programs ran in the list behind the last barrier of memory.
     ran: bool,
     /// Borrowed resource pointers only live through the current batch.
@@ -375,7 +479,7 @@ impl Tracker {
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
     /// A single turn visits each subresource at most once.
     /// Read the engine requests separately from the current layouts being changed.
-    fn turn(pending: &mut Disjoint<'_>, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(&[Layout], usize) -> Layout) {
+    fn turn(pending: &mut Disjoint<'_>, memory: &mut Scope, state: &mut State, range: Range, to: impl Fn(&[Layout], usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
         let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
@@ -388,7 +492,9 @@ impl Tracker {
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
-                *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
+                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                    memory.merge(Scope::SHADING);
+                }
                 range.each(mips, slices).for_each(|i| state.now[i] = target);
             }
             return;
@@ -396,7 +502,9 @@ impl Tracker {
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(&state.want, i));
             if from != to {
-                *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
+                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) }) {
+                    memory.merge(Scope::SHADING);
+                }
                 state.now[i] = to;
             }
         }
@@ -427,9 +535,24 @@ impl Tracker {
         }
     }
 
-    /// What was written before is seen by what comes.
+    /// What was written before (shading or copy) is seen by what comes.
     pub(crate) fn memory(&mut self) {
-        self.memory = true;
+        self.memory.merge(Scope::SHADING_AND_COPY);
+    }
+
+    /// Shader UAV / ClearUAV writes before are seen by subsequent shaders, indirect draws, and copies.
+    pub(crate) fn memory_shading(&mut self) {
+        self.memory.merge(Scope::SHADING);
+    }
+
+    /// Copy / ResolveQueryData writes before are seen by subsequent commands.
+    pub(crate) fn memory_copy(&mut self) {
+        self.memory.merge(Scope::COPY);
+    }
+
+    /// Shading, copy, and raytracing writes before are seen by subsequent RTAS builds/copies or shaders.
+    pub(crate) fn memory_rtas(&mut self) {
+        self.memory.merge(Scope::RTAS);
     }
 
     /// A dispatch is recorded.
@@ -439,7 +562,7 @@ impl Tracker {
 
     /// Dispatches of this list wrote something the next draw does not wait for, as far as anybody said.
     pub(crate) fn unsaid(&self) -> bool {
-        self.ran && !self.memory
+        self.ran && self.memory.is_empty()
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
@@ -512,7 +635,7 @@ impl Tracker {
 
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
-        (self.memory, self.ran) = (true, false);
+        (self.memory, self.ran) = (Scope::SHADING_AND_COPY, false);
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
@@ -526,12 +649,13 @@ impl Tracker {
         }
     }
 
-    /// A list ends: everything goes home. Its [`Self::written`].
+    /// A list ends: everything goes home with scoped sync/access (avoiding full-pipe SYNC_ALL / ACCESS_COMMON). Its [`Self::written`].
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
         let written = self.written();
         self.bound.clear();
         self.settled = false;
-        self.memory = true;
+        // Preserve any pending COPY/RTAS scope from the last command while ensuring shader UAV writes flush cleanly.
+        self.memory.merge(Scope::SHADING);
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
@@ -545,7 +669,7 @@ impl Tracker {
         clear_scratch(&mut self.pending.changes);
         clear_scratch(&mut self.pending.before);
         self.pending.batch = 0;
-        self.memory = false;
+        self.memory = Scope::NONE;
     }
 
     /// The textures that left home in this segment.
@@ -565,25 +689,31 @@ impl Tracker {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
-    /// Puts the barriers that wait into the list.
+    /// Puts the barriers that wait into the list. Returns `true` when a global memory barrier was emitted.
     #[inline]
-    pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
-        self.ran &= !self.memory;
+    pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) -> bool {
+        let flushed_memory = !self.memory.is_empty();
+        if flushed_memory {
+            self.ran = false;
+        }
         if self.pending.changes.is_empty() {
-            if self.memory {
-                self.counts.emitted += u64::from(put(list, true, &[]));
+            if flushed_memory {
+                let compute = is_compute_list(list);
+                self.counts.emitted += u64::from(put(list, self.memory, &[], compute));
                 self.forget();
             }
-            return;
+            return flushed_memory;
         }
-        self.emit_textures(list);
+        self.emit_textures(list)
     }
 
-    fn emit_textures(&mut self, list: &ID3D12GraphicsCommandList7) {
+    fn emit_textures(&mut self, list: &ID3D12GraphicsCommandList7) -> bool {
+        let compute = is_compute_list(list);
         let changes = &self.pending.changes;
         let starts = &mut self.pending.before;
         starts.push(self.pending.batch);
         let (before, after) = (&mut self.before, &mut self.after);
+        let mut emitted_memory = false;
         for (n, &from) in starts.iter().enumerate() {
             let of = &changes[from..starts.get(n + 1).copied().unwrap_or(changes.len())];
             // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
@@ -591,31 +721,37 @@ impl Tracker {
             before.reserve(of.len());
             for c in of {
                 if !c.hands_over() {
-                    before.push(barrier(c.resource, c.from, c.to, c.range));
+                    before.push(barrier(c.resource, c.from, c.to, c.range, compute));
                     continue;
                 }
                 match (c.from, c.to) {
                     (Layout::Written, to) => {
-                        before.extend(c.of_twins(Layout::Written, Layout::Home));
+                        before.extend(c.of_twins(Layout::Written, Layout::Home, compute));
                         if to != Layout::Home {
-                            after.push(barrier(c.resource, Layout::Home, to, c.range));
+                            after.push(barrier(c.resource, Layout::Home, to, c.range, compute));
                         }
                     }
                     (from, _) => {
                         if from != Layout::Home {
-                            before.push(barrier(c.resource, from, Layout::Home, c.range));
+                            before.push(barrier(c.resource, from, Layout::Home, c.range, compute));
                         }
-                        after.extend(c.of_twins(Layout::Home, Layout::Written));
+                        after.extend(c.of_twins(Layout::Home, Layout::Written, compute));
                     }
                 }
             }
             let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
-            self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, before));
+            let mut mem = if n == 0 { self.memory } else { Scope::NONE };
+            if hands != 0 {
+                mem.merge(Scope::SHADING_AND_COPY);
+            }
+            emitted_memory |= !mem.is_empty();
+            self.counts.emitted += u64::from(put(list, mem, before, compute));
             before.clear();
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
-                self.counts.emitted += u64::from(put(list, true, after));
+                emitted_memory = true;
+                self.counts.emitted += u64::from(put(list, Scope::COPY, after, compute));
                 after.clear();
             }
         }
@@ -623,6 +759,7 @@ impl Tracker {
         clear_scratch(before);
         clear_scratch(after);
         self.forget();
+        emitted_memory
     }
 }
 
@@ -738,7 +875,7 @@ mod tests {
         assert!(t.pending.batch > 0 && !t.pending.before.is_empty());
         t.forget();
         assert_eq!(sizes, (t.pending.changes.capacity(), t.pending.before.capacity()));
-        assert!(t.pending.changes.is_empty() && t.pending.before.is_empty() && t.pending.batch == 0 && !t.memory);
+        assert!(t.pending.changes.is_empty() && t.pending.before.is_empty() && t.pending.batch == 0 && t.memory.is_empty());
         t.pending.changes.resize(65537 / std::mem::size_of::<Change>() + 1, c);
         t.forget();
         assert_eq!(t.pending.changes.capacity(), 0);
@@ -847,7 +984,7 @@ mod tests {
         assert_eq!(t.counts.entered, 1);
         t.segment();
         t.enter();
-        assert!(t.pending.changes.is_empty() && t.memory);
+        assert!(t.pending.changes.is_empty() && !t.memory.is_empty());
         // Without a list only the wish is noted.
         t.state(&colour, level(3), true, false);
         assert!(t.pending.changes.is_empty());
@@ -1121,6 +1258,82 @@ mod tests {
         let row = read_back();
         for y in [0, 63] {
             assert_eq!((row(0, y), row(1, y), row(2, y), row(3, y)), (depth(3), depth(254), vec![7; 64], vec![0x85; 64]), "row {y}");
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn scoped_global_and_home_barriers_avoid_sync_all_and_validate_on_direct_and_compute() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        // Verify scoped home uses exact shader/copy masks (never SYNC_ALL / ACCESS_COMMON).
+        let (home_sync, home_access) = Layout::Home.uses(true, false);
+        assert_ne!(home_sync, D3D12_BARRIER_SYNC_ALL);
+        assert_ne!(home_access, D3D12_BARRIER_ACCESS_COMMON);
+        assert_eq!(home_sync.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, D3D12_BARRIER_SYNC_ALL_SHADING.0);
+        assert_eq!(home_sync.0 & D3D12_BARRIER_SYNC_COPY.0, D3D12_BARRIER_SYNC_COPY.0);
+        assert_eq!(Layout::Home.uses(false, false), (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON));
+
+        // Direct queue includes IA index/vertex access; compute queue omits them cleanly.
+        let direct = global_barrier(Scope::SHADING, false, true);
+        assert_ne!(direct.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+        assert_ne!(direct.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+        assert_ne!(direct.SyncAfter.0 & D3D12_BARRIER_SYNC_INDEX_INPUT.0, 0);
+        assert_ne!(direct.AccessAfter.0 & D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0, 0);
+        assert_ne!(direct.AccessAfter.0 & D3D12_BARRIER_ACCESS_INDEX_BUFFER.0, 0);
+
+        let compute = global_barrier(Scope::SHADING, true, true);
+        assert_eq!(compute.SyncAfter.0 & D3D12_BARRIER_SYNC_INDEX_INPUT.0, 0);
+        assert_eq!(compute.AccessAfter.0 & (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0), 0);
+
+        // Escape hatch reverts to SYNC_ALL / ACCESS_COMMON.
+        let legacy = global_barrier(Scope::SHADING, false, false);
+        assert_eq!((legacy.SyncBefore, legacy.SyncAfter, legacy.AccessBefore, legacy.AccessAfter), (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_COMMON,
+        ));
+
+        // Execute every scope on BOTH Direct and Compute queues under the live D3D12 Debug Layer.
+        let Some(gpu) = Gpu::get() else { return };
+        gpu.run(|l| {
+            let mut t = Tracker::default();
+            t.enter();
+            assert!(t.emit(l));
+            assert!(!t.emit(l));
+            t.memory_shading();
+            assert!(t.emit(l));
+            t.memory_copy();
+            assert!(t.emit(l));
+            t.memory_rtas();
+            assert!(t.emit(l));
+            t.leave();
+            assert!(t.emit(l));
+        });
+        // SAFETY: dedicated compute queue & list for debug-layer validation of compute-queue scopes.
+        unsafe {
+            let device = &gpu.device;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).expect("compute queue");
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("allocator");
+            let l: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).expect("compute list");
+            let mut t = Tracker::default();
+            t.enter();
+            assert!(t.emit(&l));
+            t.memory_shading();
+            assert!(t.emit(&l));
+            t.memory_copy();
+            assert!(t.emit(&l));
+            t.memory_rtas();
+            assert!(t.emit(&l));
+            t.leave();
+            assert!(t.emit(&l));
+            l.Close().expect("closed");
+            queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&l).expect("list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, Default::default()).expect("wait");
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));

@@ -219,6 +219,64 @@ pub fn mesh_report_slot() -> u32 {
     heap_view_slot() + 2
 }
 
+/// The buffer of the values a mesh program hands to its pixel program through memory
+/// ([`super::translate_through_memory`]): the root UAV `u<SLOT_RING>` in [`ROOT_CBV_SPACE`] of the
+/// mesh program, the root SRV `t<SLOT_RING>` there of the pixel program.
+///
+/// NVIDIA's cards keep all a mesh group hands on, at its declared size, in a small memory of the
+/// shader unit for as long as the group runs: at 40 values a vertex and 128 vertices that is 20 KB,
+/// one or two groups a unit, and every wait for memory stalls it. Measured on an RTX 5070 in a
+/// program of its own (groups of 128 vertices, 36 to 52 values a vertex, 8 to 24 reads a vertex
+/// behind branches): 2.7 to 5.9 times the groups a second with the values in memory. So the program
+/// writes a record of each vertex there, its values at the rows and columns its signature gives
+/// them, and hands on the position, the clip distances and where the record lies (`super::lower`'s
+/// `record_row`); the pixel program reads the records of the triangle's corners and weighs them
+/// itself.
+///
+/// Dword 0 counts the bytes ever taken; a record lies past [`RING_START`] at the count's low bits.
+/// The buffer is reused from its start when the count passes [`RING_BYTES`]: far more than the card
+/// can have between a mesh group and the last pixel of its triangles.
+pub const SLOT_RING: u8 = 247;
+// (a slot the host takes for another of its views gets that view's address: the pixel programs read
+// a ray-tracing structure for their values while this was 251)
+const _: () = {
+    use super::sites::{RTAS_VIEWS, SLOT_RTAS};
+    assert!(SLOT_RING < SLOT_RTAS || SLOT_RING >= SLOT_RTAS + RTAS_VIEWS);
+    assert!(
+        SLOT_RING != SLOT_TABLES
+            && SLOT_RING != SLOT_SHIFTS
+            && SLOT_RING != SLOT_MEMORY
+            && SLOT_RING != SLOT_STRIDES
+            && SLOT_RING != SLOT_FAULTS
+    );
+};
+/// The root SRV `t<SLOT_WORDS>` in [`ROOT_CBV_SPACE`] of a shader that reads its lists of words at
+/// a root address where it names the entry (`LARP_HEAP_AT_ROOT=words`, [`super::heap_at_root`]):
+/// the bytes of `t<`[`SLOT_TABLES`]`>`, from the same first byte (`super::bitcode::heap_root` says
+/// why). Listed beside it, never alone.
+pub const SLOT_WORDS: u8 = 245;
+const _: () = {
+    use super::sites::SLOT_RTAS;
+    assert!(SLOT_WORDS < SLOT_RING && SLOT_WORDS < SLOT_RTAS && SLOT_WORDS < SLOT_TABLES);
+};
+/// The bytes of records before the buffer starts over: a power of two.
+pub const RING_BYTES: u32 = 1 << 27;
+/// Where the records begin: past dword 0, and past every row of a signature (a record's address
+/// names its row 0, which is not stored when no value has it).
+pub const RING_START: u32 = 1024;
+/// The buffer's size: one wave's records more than [`RING_BYTES`], as the last taken may begin
+/// right before it.
+pub const RING_SIZE: u64 = RING_START as u64 + RING_BYTES as u64 + (256 << 10);
+/// The calls that write the records, under the names they have until the module is finished, and
+/// their own. The clean-up and the passes of a mesh program (`bitcode::opt`) leave alone what may
+/// read memory the program writes; nothing a mesh program of the title reads lies in this buffer, so
+/// the calls go by as what they stand for, mesh outputs.
+pub(crate) const RING_CALLS: [(&str, &str); 3] = [
+    ("dx.op.storeVertexOutputRecord.i32", "dx.op.rawBufferStore.i32"),
+    ("dx.op.storeVertexOutputRoom.i32", "dx.op.atomicBinOp.i32"),
+    ("dx.op.storeVertexOutputDone", "dx.op.barrier"),
+];
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -299,8 +357,11 @@ pub(crate) mod flags {
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const UAVS_64: u64 = 1 << 15;
+    pub const UAVS_AT_EVERY_STAGE: u64 = 1 << 16;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -412,6 +473,9 @@ pub(crate) struct Shader {
     pub quad_mask: bool,
     /// Every UAV globally coherent (`lower::coherent_views_enabled`).
     pub coherent_views: bool,
+    /// The stage's lists of words are read at a root address ([`SLOT_WORDS`]) where the program
+    /// names the entry (`LARP_HEAP_AT_ROOT=words`): declared when finished.
+    pub words_at_root: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -509,6 +573,7 @@ impl Shader {
             ordered_views: false,
             quad_mask: false,
             coherent_views: false,
+            words_at_root: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -572,6 +637,46 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, true)
+    }
+
+    /// Emits `dx.op.rawBufferLoad.i32`. Pass `proven_in_bounds = true` only when
+    /// `byte_offset <= 0x7fff_ffc0` is statically proved, omitting the clamp of [`Self::op`].
+    pub fn raw_buffer_load_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) -> V {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let ret = self.m.named_struct("dx.types.ResRet.i32", vec![self.t.i32; 5]);
+        self.op_inner(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, byte_offset, iu, m, a],
+            !proven_in_bounds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn op_inner(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+        clamp_offset: bool,
+    ) -> V {
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -585,32 +690,36 @@ impl Shader {
         // is bounded as before.
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
-        let args = match opcode {
-            // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
-            // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
-            // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
-                let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
-                let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    if args.len() <= bounded_stack.len() {
-                        bounded_stack[..args.len()].copy_from_slice(args);
-                        bounded_stack[at] = v;
-                        &bounded_stack[..args.len()]
+        let args = if clamp_offset {
+            match opcode {
+                // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
+                // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
+                // the first coordinate.
+                139 | 140 | 68 | 69 | 79 | 78 => {
+                    let at = if opcode == 78 { 2 } else { 1 };
+                    let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                    let i32t = self.t.i32;
+                    if args.len() > at && self.m.type_of(args[at]) == i32t {
+                        let last = self.m.i32(most);
+                        let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                        if args.len() <= bounded_stack.len() {
+                            bounded_stack[..args.len()].copy_from_slice(args);
+                            bounded_stack[at] = v;
+                            &bounded_stack[..args.len()]
+                        } else {
+                            let mut all = args.to_vec();
+                            all[at] = v;
+                            bounded_heap = all;
+                            &bounded_heap[..]
+                        }
                     } else {
-                        let mut all = args.to_vec();
-                        all[at] = v;
-                        bounded_heap = all;
-                        &bounded_heap[..]
+                        args
                     }
-                } else {
-                    args
                 }
+                _ => args,
             }
-            _ => args,
+        } else {
+            args
         };
         let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
             f
@@ -1014,6 +1123,64 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// A native DXIL half, declaring support in the container metadata.
+    pub fn half(&mut self) -> Ty {
+        self.flags |= flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT;
+        self.m.half()
+    }
+
+    /// Maximum mesh output storage (bytes) eligible for adaptive `LARP_MESH_LS32=auto`
+    /// ([`super::MeshLs32::Auto`]): compact depth/shadow/lightweight geometry meshes
+    /// (`<= 8 KiB`) fold cleanly to 1 warp (`[32, 1, 1]`) for higher SM occupancy,
+    /// whereas heavy high-attribute G-Buffer / foliage meshes (`> 8 KiB`) remain at
+    /// `[128, 1, 1]` so output-buffer-capped SMs keep 4 active warps per workgroup.
+    const MESH_LS32_AUTO_MAX_OUTPUT_BYTES: u64 = 8192;
+
+    /// Attempts to fold a proven-safe 1D mesh shader (`threads = 32 * passes`, `passes in 2..=4`)
+    /// to single-warp `[32, 1, 1]` execution on 32-lane hosts (`LARP_MESH_LS32`).
+    pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
+        if !super::host_uses_wave32() {
+            return false;
+        }
+        let mode = super::mesh_ls32();
+        if mode == super::MeshLs32::Off {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        if mode == super::MeshLs32::Auto {
+            let out_bytes = container::mesh_output_bytes(
+                &self.outputs,
+                &self.prims,
+                mesh.max_vertices,
+                mesh.max_primitives,
+            );
+            if out_bytes > Self::MESH_LS32_AUTO_MAX_OUTPUT_BYTES {
+                return false;
+            }
+        }
+        let passes = threads / 32;
+        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
+    }
+
     fn should_place_shared(&self) -> bool {
         self.threads.is_some()
             && self.mesh.is_none()
@@ -1075,6 +1242,10 @@ impl Shader {
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (
+                    flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT,
+                    used.native_low_precision,
+                ),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1087,10 +1258,36 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            if used.native_low_precision {
+                self.flags |= flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT;
+            }
             if self.can_recover_early_depth(&used) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
+        // Values that were to come through memory ([`SLOT_RING`]), none of them read once the dead
+        // code is gone: nothing to make the program so for (`Lower::run` refuses it).
+        if self.pixel
+            && let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == SLOT_RING)
+            && !self.m.still_made(h)
+        {
+            return Vec::new();
+        }
+        // The stage's lists of words read at a root address where the program names the entry
+        // (`LARP_HEAP_AT_ROOT=words`), last: the passes before this know the reads of one buffer by
+        // its one handle.
+        if self.words_at_root && super::bitcode::heap_root::words_wanted(&self.m) {
+            let root = self.root_srv_handle(SLOT_WORDS);
+            // (its two instructions, made last: every read of the entry block comes behind them)
+            self.m.last_to_front(self.entry, 2);
+            super::bitcode::heap_root::words_at_root(&mut self.m, root);
+        }
+        // Rename private ring output calls before `try_fold_mesh_wave32` so the Wave32 LS=32
+        // safety guard sees the real UAV store/atomic/barrier + wave ops and leaves ring meshes at
+        // their native workgroup size.
+        self.m.rename_calls(&RING_CALLS);
+        // `LARP_MESH_LS32`: after optimisation passes, before metadata/PSV0 emission.
+        self.try_fold_mesh_wave32();
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1562,6 +1759,9 @@ impl Shader {
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
+        if self.flags & flags::UAVS_AT_EVERY_STAGE != 0 {
+            features |= 0x4;
+        }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
         }
@@ -1576,6 +1776,9 @@ impl Shader {
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
@@ -1956,6 +2159,148 @@ mod tests {
         // Depth / depth-GE / depth-LE / coverage / stencil-ref exports reject EARLY_DEPTH.
         for kind in [14u8, 17, 18, 19, 20] {
             assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mesh_ls32_tests {
+    use super::*;
+    use super::super::bitcode::Term;
+
+    #[test]
+    fn mesh_ls32_adaptive_folding_and_safety_guards() {
+        use super::super::{MeshLs32, TEST_MESH_LS32, lower::TEST_HOST_WAVE32};
+
+        struct ResetWave(Option<bool>);
+        impl Drop for ResetWave {
+            fn drop(&mut self) {
+                TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        struct ResetMode(Option<MeshLs32>);
+        impl Drop for ResetMode {
+            fn drop(&mut self) {
+                TEST_MESH_LS32.set(self.0);
+            }
+        }
+        let _wave_guard = ResetWave(TEST_HOST_WAVE32.get());
+        let _mode_guard = ResetMode(TEST_MESH_LS32.get());
+        TEST_HOST_WAVE32.set(Some(true));
+
+        let make_mesh = |out_rows: u32, with_lds: bool, with_barrier: bool, with_quad: bool, with_uav_store: bool| {
+            let mut s = Shader::new(false);
+            s.threads = Some([128, 1, 1]);
+            s.mesh = Some(Mesh {
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+            });
+            for row in 0..out_rows {
+                s.outputs.push(SigElement {
+                    name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                    index: if row == 0 { 0 } else { row - 1 },
+                    kind: if row == 0 { 3 } else { 0 },
+                    comp: 9,
+                    interp: 0,
+                    row: Some(row),
+                    col: 0,
+                    cols: 4,
+                    usage: 0xF,
+                    half: false,
+                });
+            }
+            if with_lds {
+                s.lds_dwords = 16;
+                let _ = s.lds();
+            }
+            let b = s.entry;
+            let void = s.t.void;
+            let i32t = s.t.i32;
+            let c128 = s.m.i32(128);
+            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c128, c128]);
+            let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            if with_barrier {
+                let m9 = s.m.i32(9);
+                s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
+            }
+            if with_quad {
+                let lane0 = s.m.i32(0);
+                let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
+            }
+            if with_uav_store {
+                let uav = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let undef = s.m.undef(i32t);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, tid, undef, undef, undef, mask, align]);
+            }
+            let z = s.m.i32(0);
+            let f0 = s.m.f32(0);
+            for row in 0..out_rows {
+                let id = s.m.i32(row);
+                for col in 0..4u8 {
+                    let c = s.m.i8(col);
+                    s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[id, z, c, f0, tid]);
+                }
+            }
+            s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
+            s.m.terminate(b, Term::Ret);
+            s
+        };
+
+        TEST_MESH_LS32.set(Some(MeshLs32::Off));
+        let mut s_off = make_mesh(1, false, false, false, false);
+        assert!(!s_off.try_fold_mesh_wave32());
+        assert_eq!(s_off.threads, Some([128, 1, 1]));
+
+        TEST_MESH_LS32.set(Some(MeshLs32::Auto));
+        let mut s_auto = make_mesh(1, false, false, false, false);
+        assert!(s_auto.try_fold_mesh_wave32(), "compact safe mesh must fold under Auto");
+        assert_eq!(s_auto.threads, Some([32, 1, 1]));
+        let (counts_b0, counts_all, flat_calls, reached) = s_auto.m.mesh_fold_summary();
+        assert_eq!((counts_b0, counts_all), (1, 1));
+        assert_eq!(flat_calls, 1);
+        assert!(reached >= 4);
+        let mut dxil = s_auto.finish();
+        assert!(!dxil.is_empty());
+        #[cfg(windows)]
+        if let Some(path) = super::super::validator::Validator::default_path() {
+            let mut v = super::super::validator::Validator::load(Some(&path)).expect("load dxil.dll");
+            v.validate(&mut dxil).expect("folded mesh shader must pass dxil.dll validation");
+        }
+
+        TEST_MESH_LS32.set(Some(MeshLs32::Auto));
+        let mut s_heavy_auto = make_mesh(9, false, false, false, false);
+        assert!(!s_heavy_auto.try_fold_mesh_wave32(), "heavy mesh >8KiB must stay [128,1,1] under Auto");
+        assert_eq!(s_heavy_auto.threads, Some([128, 1, 1]));
+
+        TEST_MESH_LS32.set(Some(MeshLs32::All));
+        let mut s_heavy_all = make_mesh(9, false, false, false, false);
+        assert!(s_heavy_all.try_fold_mesh_wave32(), "heavy safe mesh folds under All");
+        assert_eq!(s_heavy_all.threads, Some([32, 1, 1]));
+
+        let mut bad_rayquery = make_mesh(1, false, false, false, false);
+        {
+            let b = bad_rayquery.entry;
+            let i32t = bad_rayquery.t.i32;
+            let zero = bad_rayquery.m.i32(0);
+            let _ = bad_rayquery.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[zero]);
+        }
+        let mut bad_wave64 = make_mesh(1, false, false, false, false);
+        bad_wave64.wave_size = Some(64);
+
+        for (label, mut bad) in [
+            ("lds", make_mesh(1, true, false, false, false)),
+            ("barrier", make_mesh(1, false, true, false, false)),
+            ("quad", make_mesh(1, false, false, true, false)),
+            ("uav_store", make_mesh(1, false, false, false, true)),
+            ("allocateRayQuery", bad_rayquery),
+            ("wave_size_64", bad_wave64),
+        ] {
+            assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold to LS=32");
+            assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
         }
     }
 }

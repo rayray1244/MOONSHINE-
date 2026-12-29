@@ -99,6 +99,8 @@ impl<T> Published<T> {
 struct CompileState {
     bits: AtomicU8,
     translation: Published<Translated>,
+    /// A mesh or pixel program's form whose values go through memory ([`Shader::memory_translated`]).
+    memory: OnceLock<Option<Translated>>,
 }
 
 impl<T> Default for Published<T> {
@@ -118,8 +120,9 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
-    /// Worker first-use bits (regular and quad, updated under QUEUE) and
-    /// the independently published regular translation.
+    /// Worker first-use bits (regular, quad pixel, and values-through-memory
+    /// pair, updated under QUEUE), the independently published regular
+    /// translation, and the values-through-memory translation cell.
     compile_started: CompileState,
     translated: OnceLock<Option<Translated>>,
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
@@ -560,7 +563,7 @@ pub(crate) mod inline_cs {
         let (views, loads) = candidates(s, n, &p, &r)?;
         let mut native = n.clone();
         let first = register_inputs(&mut native, &mut p, &mut r, views.len(), loads)?;
-        let mut out = emit::emit(c, &native, &p, &st, &io, &r).ok()?;
+        let mut out = emit::with_heap_at_root_disabled(|| emit::emit(c, &native, &p, &st, &io, &r)).ok()?;
         if !out.packed_shifts
             || out.half_accesses != 0
             || !out.root_indexed_views.is_empty()
@@ -597,7 +600,12 @@ pub(crate) mod inline_cs {
         }
         let list = out.root_srvs.iter().position(|&v| v == SLOT_TABLES)?;
         out.root_srvs.remove(list);
-        if out.root_srvs.iter().copied().ne(s.root_srvs.iter().copied().filter(|&v| v != SLOT_TABLES))
+        if out.root_srvs.contains(&emit::SLOT_WORDS)
+            || out
+                .root_srvs
+                .iter()
+                .copied()
+                .ne(s.root_srvs.iter().copied().filter(|&v| v != SLOT_TABLES && v != emit::SLOT_WORDS))
             || out.root_dwords() > emit::stage_root_cap(HwStage::Cs)
         {
             return None;
@@ -661,7 +669,7 @@ pub(crate) mod inline_cs {
         }
         let mut s = base.clone();
         s.dxil = code.to_vec();
-        s.root_srvs.retain(|&slot| slot != SLOT_TABLES);
+        s.root_srvs.retain(|&slot| slot != SLOT_TABLES && slot != emit::SLOT_WORDS);
         s.promoted_table_srvs.clear();
         s.promoted_table_uavs.clear();
         s.promoted_bundle = 0;
@@ -1796,7 +1804,7 @@ impl Shader {
                 // second thread waits here while the first one probes.
                 crate::descriptor::host::probe_view_limit();
                 let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
-                let mut done = translate(&self.container, false, unpromoted, spill_cell);
+                let mut done = translate(&self.container, Form::Plain, unpromoted, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -1924,7 +1932,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, false, spill_cell);
+            let done = translate(&self.container, Form::Plain, false, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -1979,7 +1987,8 @@ impl Shader {
                 self.stage,
                 self.hash
             );
-            let done = translate(&self.container, quad, true, spill_cell);
+            let form = if quad { Form::Quad } else { Form::Plain };
+            let done = translate(&self.container, form, true, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -2024,7 +2033,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false, None);
+                let done = translate(&self.container, Form::Quad, false, None);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -2052,6 +2061,80 @@ impl Shader {
             },
         )
     }
+
+    /// A mesh or pixel program as half of a pair whose values go through memory (`crate::meshmemory`),
+    /// made on first use. None for one that cannot be such a half, with the reason in the log for who
+    /// looks for it, and for one whose code is a replacement's. Its DXIL stays held (the shed after
+    /// warmup, [`shed_dxil`], leaves these forms alone).
+    pub(crate) fn memory_translated(&self) -> Option<&Translated> {
+        timed(&self.compile_started.memory, || {
+            if !matches!(self.stage, "mesh" | "pixel") || self.translated()?.replaced {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (values through memory)", "{}", self.hash);
+            let done = translate(&self.container, Form::Memory, false, None);
+            drop(zone);
+            done.inspect_err(|e| {
+                tracing::debug!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "values through memory: not this program"
+                );
+            })
+            .ok()
+            .map(|mut t| {
+                t.store_dxil();
+                t
+            })
+        })
+    }
+
+    /// Whether the mesh program `self`, drawn with `pixel`, is worth a form of its pipeline whose
+    /// values go through memory: by what it hands on (`crate::meshmemory::worth`), and neither
+    /// replaced. (Before either is translated so.)
+    pub(crate) fn worth_memory(&self, pixel: &Shader) -> bool {
+        self.stage == "mesh"
+            && crate::meshmemory::on()
+            && crate::meshmemory::worth(larp_shader::emit::values_handed_on(&self.container))
+            && [self, pixel].iter().all(|s| s.translated().is_some_and(|t| !t.replaced))
+    }
+
+    /// The translation for `form` (`Plain` and `Quad` as [`Shader::translated`] and
+    /// [`Shader::quad_translated`] give them).
+    pub(crate) fn translated_as(&self, form: Form) -> Option<&Translated> {
+        match form {
+            Form::Plain => self.translated(),
+            Form::Quad => self.quad_translated(),
+            Form::Memory => self.memory_translated(),
+        }
+    }
+
+    /// Host DXIL of the translation for `form`, as [`Shader::dxil_bytes`] gives it for the plain and
+    /// the quad mask ones (`fallback` matters to the plain one alone).
+    pub(crate) fn dxil_bytes_as(&self, form: Form, fallback: bool) -> Option<Arc<[u8]>> {
+        match form {
+            Form::Plain => self.dxil_bytes(false, fallback),
+            Form::Quad => self.dxil_bytes(true, fallback),
+            Form::Memory => self
+                .memory_translated()?
+                .dxil
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+}
+
+/// Which of its translations a program runs as in a host pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// The program's own.
+    Plain,
+    /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
+    Quad,
+    /// Half of a pair whose values go through memory ([`Shader::memory_translated`]).
+    Memory,
 }
 
 /// Only a read of the persisted variant can justify dropping the held bytes.
@@ -2263,11 +2346,12 @@ fn untranslated(
     Some(native_half(host, programs))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
+/// The translation of `container` for `form`: the program's own, its quad mask variant
+/// (`larp_shader::emit::translate_quad_masked`), or as half of a pair whose values go through
+/// memory (`larp_shader::emit::translate_through_memory`).
 fn translate(
     container: &[u8],
-    quad_masked: bool,
+    form: Form,
     unpromoted: bool,
     builder_spilled: Option<&OnceLock<bool>>,
 ) -> Result<Translated, String> {
@@ -2282,14 +2366,12 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked && unpromoted {
-        crate::shader_cache::host_shader_quad_unpromoted(container)?
-    } else if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else if unpromoted {
-        crate::shader_cache::host_shader_unpromoted(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match (form, unpromoted) {
+        (Form::Quad, true) => crate::shader_cache::host_shader_quad_unpromoted(container)?,
+        (Form::Quad, false) => crate::shader_cache::host_shader_quad_masked(container)?,
+        (Form::Memory, _) => crate::shader_cache::host_shader_through_memory(container)?,
+        (Form::Plain, true) => crate::shader_cache::host_shader_unpromoted(container)?,
+        (Form::Plain, false) => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }
@@ -2402,6 +2484,9 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
+    /// Its form whose values go through memory ([`memory_pipeline`]): queued when a draw first asks
+    /// for it, or at the menu where an earlier run drew with it.
+    memory: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
 }
@@ -2479,6 +2564,17 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// The form of a title pipeline's host pipeline whose mesh program hands its values to the pixel
+/// program through memory (`crate::meshmemory`). Queued on first use; `None` while it is being made,
+/// or if it cannot be made: the caller draws with the plain one.
+pub(crate) fn memory_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    make::ready(p.memory.get_or_init(|| make::shared(make::Pending::memory_of(&p.host))))
 }
 
 /// Host pipelines queued and not made yet.
@@ -2666,11 +2762,13 @@ fn hand_out(
         make::created(host)
     };
     let quad = OnceLock::new();
+    let memory = OnceLock::new();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host,
         quad,
+        memory,
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),

@@ -27,7 +27,7 @@ use anyhow::Result;
 use std::path::Path;
 /// See [`checks::recorded_crash`].
 pub(crate) fn recorded_crash() -> Option<(String, u64)> {
-    checks::recorded_crash("vodka-continued.exe")
+    checks::recorded_crash(&["moonshine.exe", "vodka-continued.exe"])
 }
 
 /// Windows logged CPU or RAM hardware errors (WHEA-Logger) in the last day.

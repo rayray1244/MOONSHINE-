@@ -204,7 +204,23 @@ impl Target {
             Target::Controller(ControllerOption::VibrationStrength) => Some("10"),
             Target::Controller(ControllerOption::HapticsBoost) => Some("off"),
             Target::Controller(ControllerOption::Touchpad) => Some("map and swipes"),
-            Target::Controller(ControllerOption::TouchInvert | ControllerOption::MuteButton | ControllerOption::WantedStars | ControllerOption::SwipeHoldUp | ControllerOption::SwipeHoldDown | ControllerOption::SwipeHoldLeft | ControllerOption::SwipeHoldRight | ControllerOption::AlwaysOnStiffness) => Some("off"),
+            Target::Controller(
+                ControllerOption::TouchInvert
+                | ControllerOption::TouchpadSplit
+                | ControllerOption::MuteButton
+                | ControllerOption::WantedStars
+                | ControllerOption::SwipeHoldUp
+                | ControllerOption::SwipeHoldDown
+                | ControllerOption::SwipeHoldLeft
+                | ControllerOption::SwipeHoldRight
+                | ControllerOption::AlwaysOnStiffness
+                | ControllerOption::GyroAim
+                | ControllerOption::GyroInvertY
+                | ControllerOption::GyroRatchet
+                | ControllerOption::GyroSteering,
+            ) => Some("off"),
+            Target::Controller(ControllerOption::GyroSensitivity) => Some("1.0x"),
+            Target::Controller(ControllerOption::LedBrightness) => Some("high"),
             Target::Controller(ControllerOption::TouchSpeed) => Some("5"),
             Target::Controller(ControllerOption::SpeakerVolume | ControllerOption::TriggerStrength) => Some("10"),
             Target::Controller(ControllerOption::LightBarColor) => Some("controller's own"),
@@ -377,6 +393,24 @@ pub enum ControllerOption {
     /// A light, steady resistance on both triggers while the title sets none
     /// on them: 1 to 10, off unless chosen.
     AlwaysOnStiffness,
+    /// Gyroscope camera aiming mode: 0 off, 1 while aiming (L2 >= 0.20),
+    /// 2 always on.
+    GyroAim,
+    /// Gyroscope camera turn speed multiplier: 0.25x to 4.0x (default 1.0x).
+    GyroSensitivity,
+    /// Whether vertical gyroscope pitch is inverted: 0 off, 1 on.
+    GyroInvertY,
+    /// Input that pauses gyroscope aiming while held so the player can recenter
+    /// their hands: 0 off, 1 touchpad touch, 2 DualSense Edge left Fn, 3 right Fn.
+    GyroRatchet,
+    /// Tilt-to-steer in cars, boats and aircraft while playing: 0 off, 1 on.
+    GyroSteering,
+    /// Brightness of the light bar and DualSense player indicator LEDs:
+    /// 0 low, 1 medium, 2 high (default).
+    LedBrightness,
+    /// Split touchpad click: left half sends View (map), right half sends Menu
+    /// (pause). 0 off (default), 1 on.
+    TouchpadSplit,
     /// What each button presses on foot, and in a seat whose set has nothing chosen:
     /// 1 to 16, in the order of [`ControllerOption::RemapCross`] and on. Itself unless chosen.
     RemapCross,
@@ -796,6 +830,18 @@ const ANY_BUTTON: &[Choice] = &[
 const LIGHT_BAR_COLORS: &[Choice] = &[
     c("blue", 1.0), c("red", 2.0), c("amber", 3.0), c("magenta", 4.0), c("green", 5.0), c("purple", 6.0),
     c("white", 7.0),
+];
+
+/// Light bar color choices including dynamic battery and weather modes.
+const LIGHT_BAR_COLOR_MODES: &[Choice] = &[
+    c("blue", 1.0), c("red", 2.0), c("amber", 3.0), c("magenta", 4.0), c("green", 5.0), c("purple", 6.0),
+    c("white", 7.0), c("battery", 8.0), c("weather", 9.0),
+];
+
+/// Gyroscope sensitivity multipliers, from 0.25x to 4.0x.
+const GYRO_SENSITIVITIES: &[Choice] = &[
+    c("0.25x", 0.25), c("0.5x", 0.5), c("0.75x", 0.75), c("1.0x", 1.0), c("1.25x", 1.25), c("1.5x", 1.5),
+    c("1.75x", 1.75), c("2.0x", 2.0), c("2.5x", 2.5), c("3.0x", 3.0), c("3.5x", 3.5), c("4.0x", 4.0),
 ];
 
 /// The pad buttons a back button can press.
@@ -1849,9 +1895,19 @@ pub const SETTINGS: &[Setting] = &[
         key: "controller_light_bar_color",
         page: Page::Controller,
         label: "Light bar color",
-        about: "Not on PS5. The light bar's color while the police are not chasing you. Also works with a PS4 controller.",
+        about: "Light bar color or dynamic battery / weather tint outside police chases. Also works with a PS4 controller.",
         target: Target::Controller(ControllerOption::LightBarColor),
-        choices: LIGHT_BAR_COLORS,
+        choices: LIGHT_BAR_COLOR_MODES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_led_brightness",
+        page: Page::Controller,
+        label: "LED brightness",
+        about: "DualSense: brightness of the light bar and player indicator lights.",
+        target: Target::Controller(ControllerOption::LedBrightness),
+        choices: &[c("low", 0.0), c("medium", 1.0), c("high", 2.0)],
         when: When::Now,
         env: None,
     },
@@ -2032,12 +2088,77 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "controller_gyro_aim",
+        page: Page::Controller,
+        label: "Gyro aiming",
+        about: "DualSense: 1:1 gravity-projected gyroscope camera aiming while aiming (L2) or always on.",
+        target: Target::Controller(ControllerOption::GyroAim),
+        choices: &[c("off", 0.0), c("while aiming", 1.0), c("always on", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_gyro_sensitivity",
+        page: Page::Controller,
+        label: "Gyro sensitivity",
+        about: "DualSense: gyroscope camera turn speed multiplier, from 0.25x to 4.0x.",
+        target: Target::Controller(ControllerOption::GyroSensitivity),
+        choices: GYRO_SENSITIVITIES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_gyro_invert_y",
+        page: Page::Controller,
+        label: "Invert gyro Y axis",
+        about: "DualSense: tilting the controller up looks down.",
+        target: Target::Controller(ControllerOption::GyroInvertY),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_gyro_ratchet",
+        page: Page::Controller,
+        label: "Gyro pause / ratchet",
+        about: "DualSense: pauses gyro aiming while held so you can recenter your hands.",
+        target: Target::Controller(ControllerOption::GyroRatchet),
+        choices: &[
+            c("off", 0.0),
+            c("touchpad touch", 1.0),
+            c("edge left fn", 2.0),
+            c("edge right fn", 3.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_gyro_steering",
+        page: Page::Controller,
+        label: "Gyro steering",
+        about: "DualSense: tilt the controller to steer cars, boats and aircraft during gameplay.",
+        target: Target::Controller(ControllerOption::GyroSteering),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "controller_touchpad",
         page: Page::Controller,
         label: "Touchpad",
         about: "Not on PS5. One finger moves around the map, two zoom it. Swipes are D-pad presses outside the map. Also works with a PS4 controller.",
         target: Target::Controller(ControllerOption::Touchpad),
         choices: &[c("off", 0.0), c("map", 1.0), c("swipes", 3.0), c("map and swipes", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad_split",
+        page: Page::Controller,
+        label: "Touchpad split click",
+        about: "Click left half for Map (View) and right half for Pause (Menu). Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::TouchpadSplit),
+        choices: SWITCH,
         when: When::Now,
         env: None,
     },

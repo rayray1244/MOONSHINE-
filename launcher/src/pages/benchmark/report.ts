@@ -113,7 +113,7 @@ export async function renderReport(
   ctx.fill(square, 'evenodd')
   ctx.restore()
   const headX = MARGIN + mark + 14
-  text('Vodka Continued', headX, 66, `700 30px ${theme.display}`, theme.fg)
+  text('MOONSHINE', headX, 66, `700 30px ${theme.display}`, theme.fg)
   text(`${locale.title} · ${locale.track}`, headX, 96, `600 20px ${theme.display}`, theme.muted)
 
   // Run cards on the left.
@@ -136,7 +136,7 @@ export async function renderReport(
     text(`P95  ${locale.number(p95)} ms`, x + 220, y + 72, `600 18px ${theme.sans}`, theme.fg)
     text(`P99  ${locale.number(p99)} ms`, x + 365, y + 72, `600 18px ${theme.sans}`, theme.fg)
     text(locale.vram(run), x + 510, y + 72, `600 18px ${theme.sans}`, theme.fg)
-    const meta = [`Vodka Continued ${run.vodka}`, `VIrage ${run.virage}`, ...(run.adapter ? [run.adapter] : [])]
+    const meta = [`MOONSHINE ${run.vodka}`, `VIrage ${run.virage}`, ...(run.adapter ? [run.adapter] : [])]
     // Shrink the type until the settings and versions fit the card: nothing is cut.
     let size = 16
     let settings: string[] = []

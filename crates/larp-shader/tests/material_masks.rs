@@ -16,10 +16,10 @@ fn material_masks_square_the_specular_before_the_decode() {
     }
     let text = std::fs::read_to_string(dir.join("f0c91b4d2578f5bf.compute.hlsl")).unwrap();
     for line in [
-        "float3 specSq  = gbSpec.xyz * gbSpec.xyz;",
-        "float3 baseAlb = specSq * (2.0f - specSq);",
+        "float16_t3 specSq  = float16_t3(gbSpec.xyz) * float16_t3(gbSpec.xyz);",
+        "float16_t3 baseAlb = specSq * (float16_t(2.0) - specSq);",
     ] {
         assert_eq!(text.matches(line).count(), 1, "{line}");
     }
-    assert!(!text.contains("(2.0f - gbSpec"), "the decode subtracts the unsquared texel");
+    assert!(!text.contains("2.0) - gbSpec") && !text.contains("2.0f - gbSpec"), "the decode subtracts the unsquared texel");
 }

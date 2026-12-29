@@ -165,6 +165,21 @@ uint cbv_u(Cbv c, uint off)
     return b.Load((min(c.base + off, MAX_BYTE) >> 2u) << 2u);
 }
 float cbv_f(Cbv c, uint off) { return asfloat(cbv_u(c, off)); }
+float2 cbv_f2(Cbv c, uint off)
+{
+    ByteAddressBuffer b = ResourceDescriptorHeap[c.slot];
+    return asfloat(b.Load2((min(c.base + off, MAX_BYTE) >> 2u) << 2u));
+}
+float3 cbv_f3(Cbv c, uint off)
+{
+    ByteAddressBuffer b = ResourceDescriptorHeap[c.slot];
+    return asfloat(b.Load3((min(c.base + off, MAX_BYTE) >> 2u) << 2u));
+}
+float4 cbv_f4(Cbv c, uint off)
+{
+    ByteAddressBuffer b = ResourceDescriptorHeap[c.slot];
+    return asfloat(b.Load4((min(c.base + off, MAX_BYTE) >> 2u) << 2u));
+}
 
 // A buffer view read by scalar loads: a constant view where the word is placed (bit 31), else a raw view
 // read at the console's byte offset plus the view's shift (t253).
@@ -184,6 +199,24 @@ uint raw_u(Raw r, uint off)
     return b.Load((min(a < r.shift ? off : a, MAX_BYTE) >> 2u) << 2u);
 }
 float raw_f(Raw r, uint off) { return asfloat(raw_u(r, off)); }
+float2 raw_f2(Raw r, uint off)
+{
+    uint a = off + r.shift;
+    ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
+    return asfloat(b.Load2((min(a < r.shift ? off : a, MAX_BYTE) >> 2u) << 2u));
+}
+float3 raw_f3(Raw r, uint off)
+{
+    uint a = off + r.shift;
+    ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
+    return asfloat(b.Load3((min(a < r.shift ? off : a, MAX_BYTE) >> 2u) << 2u));
+}
+float4 raw_f4(Raw r, uint off)
+{
+    uint a = off + r.shift;
+    ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
+    return asfloat(b.Load4((min(a < r.shift ? off : a, MAX_BYTE) >> 2u) << 2u));
+}
 
 uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
 
@@ -207,23 +240,7 @@ float cos_c(float x) { P float f = x - round(x); f = x == 0.0f ? x : f; P float 
 // v_cvt_f16_f32 (round to nearest even), the bits.
 uint f16_bits(float f)
 {
-    uint x = asuint(f);
-    uint s = (x >> 16u) & 0x8000u;
-    uint a = x & 0x7fffffffu;
-    if (a > 0x7f800000u) return s | 0x7e00u | ((a >> 13u) & 0x3ffu);
-    if (a >= 0x477ff000u) return s | 0x7c00u;
-    if (a < 0x38800000u) {
-        uint e = a >> 23u;
-        uint sh = min(126u - e, 31u);
-        uint m = e == 0u ? 0u : ((a & 0x7fffffu) | 0x800000u);
-        uint r = m >> sh;
-        uint rem = m & ((1u << sh) - 1u);
-        uint half_ = 1u << (sh - 1u);
-        r += (rem > half_ || (rem == half_ && (r & 1u) != 0u)) ? 1u : 0u;
-        return s | r;
-    }
-    uint b = a - 0x38000000u;
-    return s | ((b + 0xfffu + ((b >> 13u) & 1u)) >> 13u);
+    return uint(asuint16(float16_t(f)));
 }
 
 // The console's unsigned division sequence (0x2d54-0x2db0: v_rcp_iflag_f32 of the divisor, two corrections).
@@ -296,7 +313,17 @@ static uint sB_200;
 static uint sB_220;
 static uint sB_240;
 static uint sB_260;
-void views_init()
+void views_init_early()
+{
+    cB_2c0 = cbv(tbl_b(0x2c0u));
+    sB_100 = min(tbl_b(0x100u), NULL_SLOT);
+    sB_160 = min(tbl_b(0x160u), NULL_SLOT);
+    sB_1c0 = min(tbl_b(0x1c0u), NULL_SLOT);
+    sB_240 = min(tbl_b(0x240u), NULL_SLOT);
+    sB_260 = min(tbl_b(0x260u), NULL_SLOT);
+}
+
+void views_init_rest()
 {
     rA_0 = raw(tbl_a(0x0u));
     rA_20 = raw(tbl_a(0x20u));
@@ -315,7 +342,6 @@ void views_init()
     cA_9e0 = cbv(tbl_a(0x9e0u));
     cB_280 = cbv(tbl_b(0x280u));
     cB_2a0 = cbv(tbl_b(0x2a0u));
-    cB_2c0 = cbv(tbl_b(0x2c0u));
     cB_2e0 = cbv(tbl_b(0x2e0u));
     sA_c0 = min(tbl_a(0xc0u), NULL_SLOT);
     sA_2c0 = min(tbl_a(0x2c0u), NULL_SLOT);
@@ -341,18 +367,13 @@ void views_init()
     sB_a0 = min(tbl_b(0xa0u), NULL_SLOT);
     sB_c0 = min(tbl_b(0xc0u), NULL_SLOT);
     sB_e0 = min(tbl_b(0xe0u), NULL_SLOT);
-    sB_100 = min(tbl_b(0x100u), NULL_SLOT);
     sB_120 = min(tbl_b(0x120u), NULL_SLOT);
     sB_140 = min(tbl_b(0x140u), NULL_SLOT);
-    sB_160 = min(tbl_b(0x160u), NULL_SLOT);
     sB_180 = min(tbl_b(0x180u), NULL_SLOT);
     sB_1a0 = min(tbl_b(0x1a0u), NULL_SLOT);
-    sB_1c0 = min(tbl_b(0x1c0u), NULL_SLOT);
     sB_1e0 = min(tbl_b(0x1e0u), NULL_SLOT);
     sB_200 = min(tbl_b(0x200u), NULL_SLOT);
     sB_220 = min(tbl_b(0x220u), NULL_SLOT);
-    sB_240 = min(tbl_b(0x240u), NULL_SLOT);
-    sB_260 = min(tbl_b(0x260u), NULL_SLOT);
 }
 
 // ---- group memory ----
@@ -365,7 +386,6 @@ void views_init()
 groupshared uint g_lds[2];
 static const uint MAX_WAVES = 16u;                                // 64 threads, waves of 4 lanes or more
 groupshared uint g_meet[2][MAX_WAVES][8];
-groupshared uint g_count;
 static uint wave_id;          // the host wave's index in the group
 static uint wave_n;           // host waves in the group
 static uint meet_set;         // the set of g_meet the next meeting uses
@@ -375,7 +395,9 @@ uint meet_get(uint w, uint k) { return g_meet[meet_set][w][k]; }
 
 bool group_any(bool b)
 {
-    meet_put(0u, WaveActiveAnyTrue(b) ? 1u : 0u);
+    bool wa = WaveActiveAnyTrue(b);
+    if (wave_n == 1u) return wa;
+    meet_put(0u, wa ? 1u : 0u);
     GroupMemoryBarrierWithGroupSync();
     uint r = 0u;
     for (uint k = 0u; k < wave_n; k++) r |= meet_get(k, 0u);
@@ -384,7 +406,9 @@ bool group_any(bool b)
 }
 uint group_count(bool act)
 {
-    meet_put(0u, WaveActiveCountBits(act));
+    uint wc = WaveActiveCountBits(act);
+    if (wave_n == 1u) return wc;
+    meet_put(0u, wc);
     GroupMemoryBarrierWithGroupSync();
     uint r = 0u;
     for (uint k = 0u; k < wave_n; k++) r += meet_get(k, 0u);
@@ -394,8 +418,10 @@ uint group_count(bool act)
 // The least of lo and the greatest of hi over the lanes in act.
 uint2 group_min_max(bool act, uint lo, uint hi)
 {
-    meet_put(0u, WaveActiveMin(act ? lo : 0xffffffffu));
-    meet_put(1u, WaveActiveMax(act ? hi : 0u));
+    uint2 wm = uint2(WaveActiveMin(act ? lo : 0xffffffffu), WaveActiveMax(act ? hi : 0u));
+    if (wave_n == 1u) return wm;
+    meet_put(0u, wm.x);
+    meet_put(1u, wm.y);
     GroupMemoryBarrierWithGroupSync();
     uint2 r = uint2(0xffffffffu, 0u);
     for (uint k = 0u; k < wave_n; k++) r = uint2(min(r.x, meet_get(k, 0u)), max(r.y, meet_get(k, 1u)));
@@ -406,13 +432,21 @@ uint2 group_min_max(bool act, uint lo, uint hi)
 struct Sums { float3 s, t; float n; };
 Sums group_sums(bool act, float3 s, float3 t)
 {
-    meet_put(0u, asuint(WaveActiveSum(act ? s.x : 0.0f)));
-    meet_put(1u, asuint(WaveActiveSum(act ? s.y : 0.0f)));
-    meet_put(2u, asuint(WaveActiveSum(act ? s.z : 0.0f)));
-    meet_put(3u, asuint(WaveActiveSum(act ? t.x : 0.0f)));
-    meet_put(4u, asuint(WaveActiveSum(act ? t.y : 0.0f)));
-    meet_put(5u, asuint(WaveActiveSum(act ? t.z : 0.0f)));
-    meet_put(6u, WaveActiveCountBits(act));
+    float3 ws = float3(WaveActiveSum(act ? s.x : 0.0f), WaveActiveSum(act ? s.y : 0.0f), WaveActiveSum(act ? s.z : 0.0f));
+    float3 wt = float3(WaveActiveSum(act ? t.x : 0.0f), WaveActiveSum(act ? t.y : 0.0f), WaveActiveSum(act ? t.z : 0.0f));
+    uint wn = WaveActiveCountBits(act);
+    if (wave_n == 1u) {
+        Sums r;
+        r.s = ws; r.t = wt; r.n = float(wn);
+        return r;
+    }
+    meet_put(0u, asuint(ws.x));
+    meet_put(1u, asuint(ws.y));
+    meet_put(2u, asuint(ws.z));
+    meet_put(3u, asuint(wt.x));
+    meet_put(4u, asuint(wt.y));
+    meet_put(5u, asuint(wt.z));
+    meet_put(6u, wn);
     GroupMemoryBarrierWithGroupSync();
     P float3 rs = float3(asfloat(meet_get(0u, 0u)), asfloat(meet_get(0u, 1u)), asfloat(meet_get(0u, 2u)));
     P float3 rt = float3(asfloat(meet_get(0u, 3u)), asfloat(meet_get(0u, 4u)), asfloat(meet_get(0u, 5u)));
@@ -481,7 +515,7 @@ struct Setup
     bool fog, f3c, fc8, f1c4, f88, casc3, f3c3, f778;
 };
 
-Setup setup(uint lx, uint ly, uint3 gid)
+Setup setup(uint px, uint py, float u, float v, float4 g160, float4 g100, float m18, bool front)
 {
     Setup k;
     Cbv b2c0 = cB_2c0;
@@ -490,19 +524,10 @@ Setup setup(uint lx, uint ly, uint3 gid)
     Raw a1e0 = rA_1e0;
     Cbv a980 = cA_980;
 
-    k.px = (gid.x << 3u) + lx;                                    // 0x2c
-    k.py = (gid.y << 3u) + ly;                                    // 0x3c
-    P float fx0 = float(k.px) + 0.5f;                             // 0x84, 0xa0
-    P float fy0 = float(k.py) + 0.5f;
-    k.u = fx0 * cbv_f(b2c0, 0x18u);                               // 0xac v_mul_f32
-    k.v = fy0 * cbv_f(b2c0, 0x1cu);                               // 0xb0
-    Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
-    Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-    float4 g160 = t160.GatherRed(samp_a, float2(k.u, k.v));      // 0xc0
-    float4 g100 = t100.GatherRed(samp_a, float2(k.u, k.v));      // 0xc8
-    P float m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);   // 0x194, 0x1b0
-    P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);   // 0x19c, 0x1b4
-    bool front = m18 > m19;                                       // 0x1b8: B+0x160 lies in front of B+0x100
+    k.px = px;
+    k.py = py;
+    k.u = u;
+    k.v = v;
     float4 g = front ? g160 : g100;                               // 0x1d8-0x1f0
 
 #ifdef TV_TILED_LOCAL_LIGHTS
@@ -540,7 +565,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     }
 
     // 0x338-0x560: the distances, the ray, the dither.
-    float4 b28 = float4(raw_f(b40, 0x28u), raw_f(b40, 0x2cu), raw_f(b40, 0x30u), raw_f(b40, 0x34u));
+    float4 b28 = raw_f4(b40, 0x28u);
     Texture2D<float4> te0 = ResourceDescriptorHeap[sB_e0];
     Texture2D<float4> t60 = ResourceDescriptorHeap[sB_60];
     Texture2DArray<float4> noise = ResourceDescriptorHeap[sA_780];
@@ -595,7 +620,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     Raw a220 = rA_220;
     Raw b0 = rB_0;
     float b44 = raw_f(b40, 0x44u), b48 = raw_f(b40, 0x48u);
-    float3 c0 = float3(cbv_f(b2a0, 0xc0u), cbv_f(b2a0, 0xc4u), cbv_f(b2a0, 0xc8u));
+    float3 c0 = cbv_f3(b2a0, 0xc0u);
     P float p0z = k.posz - c0.z;                                  // 0x830
     P float p0x = k.posx - c0.x;                                  // 0x834
     P float p0y = k.posy - c0.y;                                  // 0x838
@@ -624,16 +649,16 @@ Setup setup(uint lx, uint ly, uint3 gid)
     v2 = mad(nx, nx, v2);                                         // 0x9d0
     v2 = mad(nzz, nzz, v2);                                       // 0x9dc
     P float vl = rsqrt(v2);                                       // 0x9e8
-    float4 a0a = float4(cbv_f(b2a0, 0xa0u), cbv_f(b2a0, 0xa4u), cbv_f(b2a0, 0xa8u), 0.0f);
-    k.sun_dir = float3(raw_f(a180, 0xecu), raw_f(a180, 0xf0u), raw_f(a180, 0xf4u));
-    float4 sb0 = float4(raw_f(b0, 0x12cu), raw_f(b0, 0x130u), raw_f(b0, 0x134u), 0.0f);
+    float4 a0a = float4(cbv_f3(b2a0, 0xa0u), 0.0f);
+    k.sun_dir = raw_f3(a180, 0xecu);
+    float4 sb0 = float4(raw_f3(b0, 0x12cu), 0.0f);
     float s55 = cbv_f(b2c0, 0xe8u);
     P float vy = lmul(vl, ny);                                    // 0xa50
     P float fogt = lmul(asfloat(0xb903126fu), c0.z);              // 0x9ec
     fogt = log2(fogt);                                            // 0xa0c
     uint s53 = cbv_u(a980, 0x73cu);
-    float3 c730 = float3(cbv_f(a980, 0x730u), cbv_f(a980, 0x734u), cbv_f(a980, 0x738u));
-    float3 c740 = float3(cbv_f(a980, 0x740u), cbv_f(a980, 0x744u), cbv_f(a980, 0x748u));
+    float3 c730 = cbv_f3(a980, 0x730u);
+    float3 c740 = cbv_f3(a980, 0x740u);
     P float gph = clamp(k.sun_dir.z, asfloat(0x38d1b717u), 1.0f);  // 0xa3c
     float a220_54 = raw_f(a220, 0x54u);
     P float d37 = lmul(a0a.y, k.posy);                            // 0xa34
@@ -671,10 +696,10 @@ Setup setup(uint lx, uint ly, uint3 gid)
             uint base = uint(idx49) * 64u;                        // buffer_load idxen: the translation's stride 64
             uint w = raw_u(a20, base + 24u);                      // 0xb44
             if (w != 0u) {
-                float3 pp = float3(raw_f(a20, base), raw_f(a20, base + 4u), raw_f(a20, base + 8u));
-                float3 ss = float3(raw_f(a20, base + 12u), raw_f(a20, base + 16u), raw_f(a20, base + 20u));
-                float4 rr = float4(raw_f(a20, base + 28u), raw_f(a20, base + 32u), raw_f(a20, base + 36u), raw_f(a20, base + 40u));
-                float3 qq = float3(raw_f(a20, base + 44u), raw_f(a20, base + 48u), raw_f(a20, base + 52u));
+                float3 pp = raw_f3(a20, base);
+                float3 ss = raw_f3(a20, base + 12u);
+                float4 rr = raw_f4(a20, base + 28u);
+                float3 qq = raw_f3(a20, base + 44u);
                 bool bit1 = ((w >> 1u) & 1u) == 1u;
                 sa = pp; ea = ss;
                 sb = bit1 ? rr.yzw : pp;
@@ -690,8 +715,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
             ea = float3(lmul(c740.x, ea.x), lmul(c740.y, ea.y), lmul(c740.z, ea.z));
         }
         if (f16) {
-            float4 c700 = float4(cbv_f(a980, 0x700u), cbv_f(a980, 0x704u), cbv_f(a980, 0x708u), cbv_f(a980, 0x70cu));
-            float3 c710 = float3(cbv_f(a980, 0x710u), cbv_f(a980, 0x714u), cbv_f(a980, 0x718u));
+            float4 c700 = cbv_f4(a980, 0x700u);
+            float3 c710 = cbv_f3(a980, 0x710u);
             sa = float3(mad(c700.w, c700.x - sa.x, sa.x), mad(c700.w, c700.y - sa.y, sa.y), mad(c700.w, c700.z - sa.z, sa.z));
             ea = float3(mad(c700.w, c710.x - ea.x, ea.x), mad(c700.w, c710.y - ea.y, ea.y), mad(c700.w, c710.z - ea.z, ea.z));
         }
@@ -701,8 +726,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
             eb = float3(lmul(c740.x, eb.x), lmul(c740.y, eb.y), lmul(c740.z, eb.z));
         }
         if (f16) {
-            float4 c700 = float4(cbv_f(a980, 0x700u), cbv_f(a980, 0x704u), cbv_f(a980, 0x708u), cbv_f(a980, 0x70cu));
-            float3 c710 = float3(cbv_f(a980, 0x710u), cbv_f(a980, 0x714u), cbv_f(a980, 0x718u));
+            float4 c700 = cbv_f4(a980, 0x700u);
+            float3 c710 = cbv_f3(a980, 0x710u);
             sb = float3(mad(c700.w, c700.x - sb.x, sb.x), mad(c700.w, c700.y - sb.y, sb.y), mad(c700.w, c700.z - sb.z, sb.z));
             eb = float3(mad(c700.w, c710.x - eb.x, eb.x), mad(c700.w, c710.y - eb.y, eb.y), mad(c700.w, c710.z - eb.z, eb.z));
         }
@@ -783,8 +808,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
             sb = float3(lmul(c740.x, sb.x), lmul(c740.y, sb.y), lmul(c740.z, sb.z));
         }
         if (f16) {
-            float4 c700 = float4(cbv_f(a980, 0x700u), cbv_f(a980, 0x704u), cbv_f(a980, 0x708u), cbv_f(a980, 0x70cu));
-            float3 c710 = float3(cbv_f(a980, 0x710u), cbv_f(a980, 0x714u), cbv_f(a980, 0x718u));
+            float4 c700 = cbv_f4(a980, 0x700u);
+            float3 c710 = cbv_f3(a980, 0x710u);
             sa = float3(mad(c700.w, c700.x - sa.x, sa.x), mad(c700.w, c700.y - sa.y, sa.y), mad(c700.w, c700.z - sa.z, sa.z));
             sb = float3(mad(c700.w, c710.x - sb.x, sb.x), mad(c700.w, c710.y - sb.y, sb.y), mad(c700.w, c710.z - sb.z, sb.z));
         }
@@ -797,8 +822,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
         P float dzz = ea.z - sa.z;                                // 0x1060
         P float ry3 = rcp_c(ea.y);                                // 0x1064
         P float fz = sat(lmul(sa.z, rz3));                        // 0x1068
-        float4 c190 = float4(cbv_f(a9a0, 0x190u), cbv_f(a9a0, 0x194u), cbv_f(a9a0, 0x198u), cbv_f(a9a0, 0x19cu));
-        float2 c180 = float2(cbv_f(b2c0, 0x180u), cbv_f(b2c0, 0x184u));
+        float4 c190 = cbv_f4(a9a0, 0x190u);
+        float2 c180 = cbv_f2(b2c0, 0x180u);
         P float fy3 = sat(lmul(sa.y, ry3));                       // 0x1094
         P float tx = sat(mad(k.p0.x, c190.x, c190.z));            // 0x10a0
         P float ty = sat(mad(k.p0.y, c190.y, c190.w));            // 0x10a8
@@ -814,12 +839,12 @@ Setup setup(uint lx, uint ly, uint3 gid)
         eb = float3(mad(wt, dxx, sb.x), mad(wt, dyy, sb.y), mad(wt, dzz, sb.z));   // 0x1120-0x1130
     }
     k.sa = sa; k.ea = ea; k.sb = sb; k.eb = eb; k.sck = sck;
-    float3 c750 = float3(cbv_f(a980, 0x750u), cbv_f(a980, 0x754u), cbv_f(a980, 0x758u));
+    float3 c750 = cbv_f3(a980, 0x750u);
     k.g750 = c750.x;
 
     // 0x1138-0x1248: the current's offset, per lane.
-    float4 a344 = float4(raw_f(a1e0, 0x344u), raw_f(a1e0, 0x348u), raw_f(a1e0, 0x34cu), raw_f(a1e0, 0x350u));
-    float4 cab8 = float4(cbv_f(a980, 0xab8u), cbv_f(a980, 0xabcu), cbv_f(a980, 0xac0u), cbv_f(a980, 0xac4u));
+    float4 a344 = raw_f4(a1e0, 0x344u);
+    float4 cab8 = cbv_f4(a980, 0xab8u);
     k.s48 = cab8.x; k.s49 = cab8.y;
     P float iw = rcp_c(a344.z - a344.x);                          // 0x1164, 0x1174
     P float wy = lmul(k.p0.y - a344.y, iw);                       // 0x1170, 0x1178
@@ -850,7 +875,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     // 0x124c-0x1668: the phases, the hash of the cell for the caustics' offsets.
     float s29 = raw_f(a1e0, 0x608u);
     float s28 = cbv_f(a980, 0x72cu);
-    float4 c760 = float4(cbv_f(a980, 0x760u), cbv_f(a980, 0x764u), cbv_f(a980, 0x768u), cbv_f(a980, 0x76cu));
+    float4 c760 = cbv_f4(a980, 0x760u);
     float s34 = cbv_f(a980, 0xa08u);
     k.c760y = c760.y; k.c760z = c760.z; k.c760w = c760.w;
     float g1 = c750.y, g2 = c750.z;
@@ -999,8 +1024,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
             uint iz = (raw_u(a1e0, 0x5f0u) << 14u) & 0xc000u;     // 0x16d8-0x16f8
             Buffer<float4> t2e0 = ResourceDescriptorHeap[sA_2e0];
             uint wq = asuint(t2e0.Load(int(ix | iz | iy)).x);   // 0x172c
-            float4 cd0 = float4(cbv_f(b2e0, 0xd0u), cbv_f(b2e0, 0xd4u), cbv_f(b2e0, 0xd8u), 0.0f);
-            float4 ce0 = float4(cbv_f(b2e0, 0xe0u), cbv_f(b2e0, 0xe4u), cbv_f(b2e0, 0xe8u), 0.0f);
+            float4 cd0 = float4(cbv_f3(b2e0, 0xd0u), 0.0f);
+            float4 ce0 = float4(cbv_f3(b2e0, 0xe0u), 0.0f);
             P float qa = float(wq & 0xffu) + 0.5f;                // 0x1740, 0x174c
             P float qb = float((wq >> 8u) & 0xffu) + 0.5f;        // 0x1744, 0x1748
             qa = mad(asfloat(0x3c000000u), qa, -1.0f);            // 0x175c
@@ -1040,8 +1065,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
         dx_ = lmul(dx_, rz_);                                     // 0x186c
         dy_ = lmul(dy_, rz_);                                     // 0x1870
         dz_ = lmul(dz_, rz_);                                     // 0x1874
-        float4 e6e0 = float4(raw_f(a1e0, 0x6e0u), raw_f(a1e0, 0x6e4u), raw_f(a1e0, 0x6e8u), 0.0f);
-        float4 e6ec = float4(raw_f(a1e0, 0x6ecu), raw_f(a1e0, 0x6f0u), raw_f(a1e0, 0x6f4u), 0.0f);
+        float4 e6e0 = float4(raw_f3(a1e0, 0x6e0u), 0.0f);
+        float4 e6ec = float4(raw_f3(a1e0, 0x6ecu), 0.0f);
         Texture2D<float4> t8c0 = ResourceDescriptorHeap[sA_8c0];
         const float K1 = asfloat(0x3fa0902eu), K2 = asfloat(0x3f8f5c29u), K3 = asfloat(0x3fb3d4aeu), K4 = asfloat(0x3fc96915u);
         const float K5 = asfloat(0x3fe1946au), K6 = asfloat(0x3ffca639u), K7 = asfloat(0x400d7bceu);
@@ -1160,17 +1185,17 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.sun_r = lmul(s55, sunr);                                    // 0x1d78
     k.sun_g = lmul(s55, sung);                                    // 0x1d7c
     k.sun_b = lmul(s55, sunb);                                    // 0x1e30
-    float4 c4 = float4(cbv_f(b2c0, 0xc4u), cbv_f(b2c0, 0xc8u), cbv_f(b2c0, 0xccu), cbv_f(b2c0, 0xd0u));
+    float4 c4 = cbv_f4(b2c0, 0xc4u);
     float s3c = cbv_f(b280, 0x3cu);
     k.amb = cbv_f(b2c0, 0x8cu);
     uint s26 = cbv_u(b280, 0x1c4u), s27 = cbv_u(b280, 0x1c8u);
     uint s24b = cbv_u(b280, 0x88u);
     float s25b = cbv_f(b280, 0x8cu);
     float s29b = cbv_f(b280, 0x158u);
-    k.a20 = float4(cbv_f(b280, 0x20u), cbv_f(b280, 0x24u), cbv_f(b280, 0x28u), cbv_f(b280, 0x2cu));
-    k.a230 = float4(cbv_f(b280, 0x230u), cbv_f(b280, 0x234u), cbv_f(b280, 0x238u), cbv_f(b280, 0x23cu));
-    k.b170 = float3(cbv_f(b2c0, 0x170u), cbv_f(b2c0, 0x174u), cbv_f(b2c0, 0x178u));
-    float2 c1d0 = float2(cbv_f(a980, 0x1d0u), cbv_f(a980, 0x1d4u));
+    k.a20 = cbv_f4(b280, 0x20u);
+    k.a230 = cbv_f4(b280, 0x230u);
+    k.b170 = cbv_f3(b2c0, 0x170u);
+    float2 c1d0 = cbv_f2(a980, 0x1d0u);
     k.s59 = cbv_f(a980, 0x75cu);
     k.s60 = cbv_f(a980, 0x778u);
     k.s73 = cbv_f(a980, 0x794u);
@@ -1291,7 +1316,7 @@ void light_one(uint L)
                 do {                                              // 0x3340-0x3398: n planes, at most 255
                     uint off = base + ((((kk << 5u) | 16u) + 0x90u));
                     kk++;
-                    float4 pl = float4(raw_f(a200, off), raw_f(a200, off + 4u), raw_f(a200, off + 8u), raw_f(a200, off + 12u));
+                    float4 pl = raw_f4(a200, off);
                     P float o = lmul(-dy, pl.y);
                     o = mad(-dx, pl.x, o);
                     o = mad(-dz, pl.z, o);
@@ -1319,7 +1344,7 @@ void light_one(uint L)
         Raw a180 = rA_180;
         uint sb = si * 0x88u;
         uint w0 = raw_u(a0, sb);
-        float3 dc = float3(raw_f(a180, 0xdcu), raw_f(a180, 0xe0u), raw_f(a180, 0xe4u));
+        float3 dc = raw_f3(a180, 0xdcu);
         float m10 = raw_f(a0, sb + 16u), m14 = raw_f(a0, sb + 20u), m18 = raw_f(a0, sb + 24u), m1c = raw_f(a0, sb + 28u);
         float m20 = raw_f(a0, sb + 32u), m24 = raw_f(a0, sb + 36u), m28 = raw_f(a0, sb + 40u), m2c = raw_f(a0, sb + 44u);
         float m30 = raw_f(a0, sb + 48u), m34 = raw_f(a0, sb + 52u), m38 = raw_f(a0, sb + 56u), m3c = raw_f(a0, sb + 60u);
@@ -1887,7 +1912,7 @@ void light_one(uint L)
     P float kp = lmul(asfloat(0x3b808081u), float((w54u >> 9u) & 0xffu));
     P float3 pw = float3(mad(kp, pxm, 1.0f), mad(kp, pym, 1.0f), mad(kp, pzm, 1.0f));
     uint ci = (raw_u(a200, b16) & 0x1ffu) << 4u;                  // 0x46d4, 0x46d8
-    float4 c4 = float4(raw_f(a240, ci), raw_f(a240, ci + 4u), raw_f(a240, ci + 8u), raw_f(a240, ci + 12u));
+    float4 c4 = raw_f4(a240, ci);
     P float3 col = float3(lmul(c4.x, c4.w), lmul(c4.y, c4.w), lmul(c4.z, c4.w));   // 0x46e8-0x46f8
     if (gobo != 0u) {
         uint tint = w40 & 0xffffffu;                              // 0x4710
@@ -2066,7 +2091,7 @@ void run_copy(bool inc, uint lx, uint ly)
     Cbv b280 = cB_280;
     Raw a180 = rA_180;
     Raw a1e0 = rA_1e0;
-    float3 cam = float3(cbv_f(b2a0, 0xc0u), cbv_f(b2a0, 0xc4u), cbv_f(b2a0, 0xc8u));
+    float3 cam = cbv_f3(b2a0, 0xc0u);
 
     P float3 T = 1.0f;
     P float3 S = 0.0f;
@@ -2176,7 +2201,7 @@ void run_copy(bool inc, uint lx, uint ly)
             if (K.f3c) {
                 P float tx = trunc(lmul(asfloat(0x3d000000u), px));
                 P float ty = trunc(lmul(asfloat(0x3d000000u), py));
-                float4 cd0 = float4(cbv_f(b2a0, 0xd0u), cbv_f(b2a0, 0xd4u), cbv_f(b2a0, 0xd8u), cbv_f(b2a0, 0xdcu));
+                float4 cd0 = cbv_f4(b2a0, 0xd0u);
                 uint cdc = asuint(cd0.w);
                 P float lox = float(int(cdc << 16u) >> 16);       // 0x2294
                 P float loy = float(int(cdc) >> 16);              // 0x22a4
@@ -2188,8 +2213,8 @@ void run_copy(bool inc, uint lx, uint ly)
                 sx = mad(asfloat(0x42000000u), tx, sx);
                 ty = ty - loy;
                 P float sz = pz - cd0.z;                          // 0x22dc
-                float4 m210 = float4(cbv_f(b280, 0x210u), cbv_f(b280, 0x214u), cbv_f(b280, 0x218u), cbv_f(b280, 0x21cu));
-                float4 m220 = float4(cbv_f(b280, 0x220u), cbv_f(b280, 0x224u), cbv_f(b280, 0x228u), cbv_f(b280, 0x22cu));
+                float4 m210 = cbv_f4(b280, 0x210u);
+                float4 m220 = cbv_f4(b280, 0x220u);
                 P float cu = lmul(m210.x, sx);
                 sy = mad(asfloat(0x42000000u), ty, sy);
                 P float cv = lmul(m220.x, sx);
@@ -2222,8 +2247,8 @@ void run_copy(bool inc, uint lx, uint ly)
                 float a244 = raw_f(a180, 0x244u), a248 = raw_f(a180, 0x248u);
                 cl = sat(cl + a248);                              // 0x243c
                 P float d108 = a244 - cl;
-                float4 m00 = float4(cbv_f(b280, 0x0u), cbv_f(b280, 0x4u), cbv_f(b280, 0x8u), 0.0f);
-                float4 m10 = float4(cbv_f(b280, 0x10u), cbv_f(b280, 0x14u), cbv_f(b280, 0x18u), 0.0f);
+                float4 m00 = float4(cbv_f3(b280, 0x0u), 0.0f);
+                float4 m10 = float4(cbv_f3(b280, 0x10u), 0.0f);
                 P float qx3 = lmul(m00.x, sx);
                 P float qy3 = lmul(m00.y, sx);
                 P float qz3 = lmul(m00.z, sx);
@@ -2239,8 +2264,8 @@ void run_copy(bool inc, uint lx, uint ly)
                 P float cx[4], cy[4], cz[4], cr[4];
                 [unroll] for (uint c = 0u; c < 4u; c++) {
                     uint o = c << 4u;
-                    float3 scl = float3(cbv_f(b280, 0x90u + o), cbv_f(b280, 0x94u + o), cbv_f(b280, 0x98u + o));
-                    float3 off = float3(cbv_f(b280, 0xd0u + o), cbv_f(b280, 0xd4u + o), cbv_f(b280, 0xd8u + o));
+                    float3 scl = cbv_f3(b280, 0x90u + o);
+                    float3 off = cbv_f3(b280, 0xd0u + o);
                     cx[c] = mad(scl.x, qx3, off.x);
                     cy[c] = mad(scl.y, qy3, off.y);
                     cz[c] = mad(scl.z, qz3, off.z);
@@ -2434,7 +2459,7 @@ void run_copy(bool inc, uint lx, uint ly)
                 P float er = lmul(e, ext.x);
                 eb = exp2(eb);
                 er = exp2(er);
-                float4 a7cc = float4(raw_f(a180, 0x7ccu), raw_f(a180, 0x7d0u), raw_f(a180, 0x7d4u), 0.0f);
+                float4 a7cc = float4(raw_f3(a180, 0x7ccu), 0.0f);
                 float a120_8 = raw_f(a120, 0x8u);
                 eg = exp2(eg);
                 P float tu = mad(a7cc.z, K.posx, a7cc.x);         // 0x2be8
@@ -2628,15 +2653,13 @@ void run_copy(bool inc, uint lx, uint ly)
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
     uint lx = idx & 7u, ly = (idx >> 3u) & 7u;                    // console thread
-    if (idx == 0u) g_count = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    // Each host wave's own dword of the meetings: its number in the order the waves take one.
-    uint first = 0u;
-    if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
-    wave_id = WaveReadLaneFirst(first);
-    wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
+    // 1D [numthreads(64, 1, 1)] assigns contiguous SV_GroupIndex ranges per wave:
+    // eliminates startup LDS atomic + barrier on every tile.
+    uint lane_n = WaveGetLaneCount();
+    wave_id = WaveReadLaneFirst(idx) / lane_n;
+    wave_n = (64u + lane_n - 1u) / lane_n;
     meet_set = 0u;
-    views_init();
+    views_init_early();
 
 #ifdef TV_TILED_LOCAL_LIGHTS
     // 0x30-0x8c. The list grows backwards. Its entries are pixel origins,
@@ -2644,37 +2667,64 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     Cbv frame = cB_2c0;
     Buffer<float4> tiles = ResourceDescriptorHeap[min(entry(ud[1].y, 0x40u), NULL_SLOT)];
     uint slot = cbv_u(frame, 0xbcu) - 1u - (gid.x + ud[2].x);
-    uint origin = asuint(tiles.Load(int(min(slot, MAX_ELEMENT))).x);
+    uint origin = WaveReadLaneFirst(asuint(tiles.Load(int(min(slot, MAX_ELEMENT))).x));
     uint2 block = uint2(origin & 0xffffu, origin >> 16u) >> 3u;
-    K = setup(lx, ly, uint3(block, 0u));
-
-    // 0x90-0x13c. Dword 6 selects the side of the depth comparison to write.
-    bool live = K.px < uint(cbv_f(frame, 0x10u)) && K.py < uint(cbv_f(frame, 0x14u));
-    bool selected = live && (K.front == (ud[1].z == 0u));
-    if (selected && K.dry) {
-        // 0x1e4-0x1f4. A dry lane in this pass also clears the depth target.
-        RWTexture2D<float4> scatter = ResourceDescriptorHeap[sB_260];
-        RWTexture2D<float4> transmittance = ResourceDescriptorHeap[sB_240];
-        RWTexture2D<float4> depth = ResourceDescriptorHeap[sB_1c0];
-        uint2 p = uint2(K.px, K.py);
-        scatter[p] = 0.0f;
-        transmittance[p] = float4(1.0f, 1.0f, 1.0f, 0.0f);
-        depth[p] = 0.0f;
+    uint px = (block.x << 3u) + lx, py = (block.y << 3u) + ly;
+    float4 dim_inv = cbv_f4(frame, 0x10u);
+    bool live = px < uint(dim_inv.x) && py < uint(dim_inv.y);
+    P float u = (float(px) + 0.5f) * dim_inv.z;
+    P float v = (float(py) + 0.5f) * dim_inv.w;
+    float4 g160 = 0.0f, g100 = 0.0f;
+    P float m18 = 0.0f;
+    bool front = false, dry = true, selected = false;
+    if (live) {
+        Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
+        Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
+        g160 = t160.GatherRed(samp_a, float2(u, v));
+        g100 = t100.GatherRed(samp_a, float2(u, v));
+        m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);
+        P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);
+        front = m18 > m19;
+        float4 g = front ? g160 : g100;
+        dry = all(g == 0.0f);
+        selected = (front == (ud[1].z == 0u));
+        if (selected && dry) {
+            // 0x1e4-0x1f4. A dry lane in this pass also clears the depth target.
+            RWTexture2D<float4> scatter = ResourceDescriptorHeap[sB_260];
+            RWTexture2D<float4> transmittance = ResourceDescriptorHeap[sB_240];
+            RWTexture2D<float4> depth = ResourceDescriptorHeap[sB_1c0];
+            uint2 p = uint2(px, py);
+            scatter[p] = 0.0f;
+            transmittance[p] = float4(1.0f, 1.0f, 1.0f, 0.0f);
+            depth[p] = 0.0f;
+        }
     }
-    run_copy(selected && !K.dry, lx, ly);
+    bool run = selected && !dry;
+    if (!group_any(run)) return;
+    views_init_rest();
+    K = (Setup)0;
+    if (run) K = setup(px, py, u, v, g160, g100, m18, front);
+    run_copy(run, lx, ly);
 #else
     // 0x0-0x190: the pixel, its depths, and which copy takes it.
+    // Single GatherRed per depth texture + whole-tile early-out before views_init_rest()/setup():
+    // dry land/sky 8x8 tiles skip 50+ descriptor loads and all 15+ setup texture samples.
     Cbv b2c0 = cB_2c0;
     uint px = (gid.x << 3u) + lx, py = (gid.y << 3u) + ly;
-    uint w = uint(cbv_f(b2c0, 0x10u)), h = uint(cbv_f(b2c0, 0x14u));   // 0x54, 0x58
+    float4 dim_inv = cbv_f4(b2c0, 0x10u);
+    uint w = uint(dim_inv.x), h = uint(dim_inv.y);                // 0x54, 0x58
     bool live = !(w <= px || h <= py);                            // 0x5c-0x74
-    K = setup(lx, ly, gid);
+    P float u = (float(px) + 0.5f) * dim_inv.z;
+    P float v = (float(py) + 0.5f) * dim_inv.w;
+    float4 g160 = 0.0f, g100 = 0.0f;
+    P float m18 = 0.0f;
+    bool front = false;
     bool copy1 = false, copy2 = false;
     if (live) {
         Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
         Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-        float4 g160 = t160.GatherRed(samp_a, float2(K.u, K.v));   // 0xc0
-        float4 g100 = t100.GatherRed(samp_a, float2(K.u, K.v));   // 0xc8
+        g160 = t160.GatherRed(samp_a, float2(u, v));              // 0xc0
+        g100 = t100.GatherRed(samp_a, float2(u, v));              // 0xc8
         bool dry160 = g160.x == 0.0f && g160.y == 0.0f && g160.z == 0.0f && g160.w == 0.0f;   // 0xd4-0x100
         bool dry100 = g100.x == 0.0f && g100.y == 0.0f && g100.z == 0.0f && g100.w == 0.0f;   // 0x10c-0x134
         if (dry160 && dry100) {
@@ -2682,11 +2732,22 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
             RWTexture2D<float4> o240 = ResourceDescriptorHeap[sB_240];
             o260[uint2(px, py)] = float4(0.0f, 0.0f, 0.0f, 0.0f);   // 0x178
             o240[uint2(px, py)] = float4(1.0f, 1.0f, 1.0f, 0.0f);   // 0x180
+        } else {
+            m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);
+            P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);
+            front = m18 > m19;
+            copy1 = dry160 && !dry100;
+            copy2 = !dry160;
         }
-        copy1 = dry160 && !dry100;
-        copy2 = !dry160;
     }
-    run_copy(copy1, lx, ly);                                      // 0x194-0x587c
-    run_copy(copy2, lx, ly);                                      // 0x5888-0xaef0
+    if (!group_any(copy1 || copy2)) return;
+    views_init_rest();
+    K = (Setup)0;
+    if (copy1 || copy2) K = setup(px, py, u, v, g160, g100, m18, front);
+    // Keep a single inlined instance of run_copy (~2x smaller DXIL / L1 I-cache footprint).
+    [loop]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        run_copy(pass == 0u ? copy1 : copy2, lx, ly);             // 0x194-0x587c, 0x5888-0xaef0
+    }
 #endif
 }

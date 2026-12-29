@@ -324,7 +324,13 @@ fn leaves() -> Vec<Leaf> {
         }
         controls.items.push(row);
     }
-    vec![leaf("Picture", Page::Picture), leaf("Engine", Page::Untested), controls::leaf(), controls]
+    vec![
+        leaf("Picture", Page::Picture),
+        leaf("Engine", Page::Untested),
+        controls::leaf(),
+        controls,
+        controller::dualsense_leaf(),
+    ]
 }
 
 fn unavailable(why: render::Unavailable) -> (&'static str, &'static str) {
@@ -385,6 +391,7 @@ fn item(o: &settings::Shown) -> Item {
 struct Panels {
     menu: Option<Menu>,
     pads: Pads,
+    telemetry: Option<hustler_input::imu::PadTelemetry>,
     /// The figures: how much of them is painted, and when they are painted anew.
     figures: u8,
     style: settings::Appearance,
@@ -460,6 +467,7 @@ impl Panels {
             }
             self.menu = Some(menu);
             self.pads = Pads::default();
+            self.telemetry = Some(hustler_input::imu::telemetry());
             menu_changed = true;
         }
         if let Some(menu) = &mut self.menu {
@@ -469,9 +477,14 @@ impl Panels {
                 acts.extend(menu.settle());
                 acts.push(Act::Close);
             }
-            if menu.connection_changed("controller_edge_left_fn", hustler_input::edge::unavailable)
+            let tel = hustler_input::imu::telemetry();
+            let telemetry_changed = self.telemetry != Some(tel)
+                && menu.connection_changed("dualsense_status", || Some("refresh"));
+            if telemetry_changed
+                || menu.connection_changed("controller_edge_left_fn", hustler_input::edge::unavailable)
                 || menu.connection_changed("controller_touchpad", hustler_input::touchpad::unavailable)
             {
+                self.telemetry = Some(tel);
                 menu.renew(leaves());
                 menu_changed = true;
             }
@@ -521,6 +534,7 @@ impl Panels {
                 mnk::set_capturing_rebind(false);
                 OPEN.store(false, Relaxed);
                 self.menu = None;
+                self.telemetry = None;
             } else {
                 menu_changed |= menu.refresh_generation(now, render::streamline::generation);
             }
@@ -665,6 +679,7 @@ fn done(menu: &mut Menu, act: Act) {
         Act::Close => return,
         Act::Listen(on) => return mnk::set_capturing_rebind(on),
         Act::Set { key, to } if controls::has(key) => (key, controls::set(key, to)),
+        Act::Set { key, to } if settings::controller::has_dualsense(key) => (key, settings::controller::set_dualsense(key, to)),
         Act::Set { key, to } => (key, settings::choose(key, to.checked_sub(1))),
         Act::Bind { key, to } => (key, controls::bind(key, to)),
         Act::Pad { key, seat, button, at } => (key, settings::controller::bind(seat, button, at)),
@@ -826,5 +841,16 @@ mod tests {
         assert_eq!(pads.read(0, at(900)), None);
         let stick = |left_x, left_y| Pads::buttons(&pad::PadState { left_x, left_y, buttons: pad::X, ..Default::default() });
         assert_eq!([stick(0.0, 0.9), stick(-0.7, 0.3), stick(0.5, -0.5)], [pad::X | pad::UP, pad::X | pad::LEFT, pad::X]);
+    }
+
+    #[test]
+    fn leaves_exposes_dualsense_tab_and_all_headers_fit_cleanly() {
+        let all = leaves();
+        let names: Vec<_> = all.iter().map(|l| l.name).collect();
+        assert_eq!(names, ["Picture", "Engine", "Keys and mouse", "Controller", "DualSense"]);
+        let total_header_width: f32 = names.iter().map(|n| 0.62 * n.chars().count() as f32 + 1.4).sum();
+        // Menu header is 46.0 em wide with 1.2 em margin; left-aligned "Settings" (~6.7 em at 1.45x) ends near x = 8.0.
+        let tabs_left = 46.0 - 1.2 - total_header_width;
+        assert!(tabs_left >= 8.5, "tabs collide with Settings title: left={tabs_left:.2}");
     }
 }

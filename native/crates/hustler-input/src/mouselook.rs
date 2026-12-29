@@ -144,6 +144,10 @@ impl LookMotion {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Base of the image while `LOOK_PULL` (`0x00e4_e3d0`) is hooked (for 1:1 mouse
+/// aiming and/or 6-axis DualSense gyro aiming). `BASE` stays 0 when only gyro
+/// aiming hooked `LOOK_PULL` so `mouselook::installed()` stays mouse-only.
+static LOOK_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -164,6 +168,9 @@ static LATCH: Mutex<LookLatch> = Mutex::new(LookLatch {
     frame_locked: true,
     warp_locked: true,
 });
+/// Latched physical gyro look delta `(block, last_us, engine_ms, dyaw_rad, dpitch_rad)`
+/// so secondary blending cameras in the same engine tick receive the same gyro motion.
+static GYRO_LATCH: Mutex<(usize, u64, u32, f32, f32)> = Mutex::new((0, 0, 0, 0.0, 0.0));
 /// The window raw input was registered for (fallback path when dedicated raw thread is off).
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// True while the dedicated `HWND_MESSAGE` raw-input thread has registered mouse
@@ -196,26 +203,66 @@ pub fn installed() -> bool {
 }
 
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`) and its
-/// `NativeAim` not off.
+/// `NativeAim` not off, and also hooks `LOOK_PULL` for DualSense 6-axis gyro
+/// aiming whenever PlayStation HID input is enabled.
 ///
 /// # Safety
 /// As [`install`].
 pub(super) unsafe fn install_asked(base: usize) {
+    let ps_on = crate::playstation::mode() != crate::playstation::Mode::Off;
     let Some(aim) = crate::mnk::aim_settings() else {
         // The native loader leaves the external mouse loader absent.
-        // A controller still needs the map, without any mouse or UI hooks.
-        if crate::playstation::mode() != crate::playstation::Mode::Off {
+        // A controller still needs the map and 1:1 gyro camera hook, without any mouse or UI hooks.
+        if ps_on {
             // SAFETY: the same checked image, before the title starts.
-            unsafe { install_map(base, false) };
+            unsafe {
+                install_map(base, false);
+                install_gyro_only(base);
+            }
         }
         return;
     };
     if !aim.native {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+        if ps_on {
+            // SAFETY: checked image, before the title starts.
+            unsafe { install_gyro_only(base) };
+        }
         return;
     }
     // SAFETY: the caller's promise.
     unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+}
+
+/// Hooks `LOOK_PULL` (`0x00e4_e3d0`) solely for 1:1 DualSense gyro aiming when
+/// native mouse aim is disabled (controller-only or `NativeAim = 0`), leaving
+/// `BASE = 0` so `mouselook::installed()` stays false for mouse/MnK logic.
+///
+/// # Safety
+/// `base` is the mapped title image, and no title thread runs yet.
+unsafe fn install_gyro_only(base: usize) {
+    let stub = match callhook::after_stub(look_returned) {
+        Ok(stub) => stub,
+        Err(e) => {
+            tracing::warn!("gyro aiming: not in, its return stub was not made: {e}");
+            return;
+        }
+    };
+    AFTER.store(stub, Ordering::Relaxed);
+    LOOK_BASE.store(base, Ordering::Release);
+    // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
+    match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+        Ok(()) => {
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                "gyro aiming: 1:1 LookInputBlock hook installed (controller-only / NativeAim=0)"
+            );
+        }
+        Err(e) => {
+            LOOK_BASE.store(0, Ordering::Release);
+            tracing::warn!("gyro aiming: not in, the look's entry is not the code expected: {e}");
+        }
+    }
 }
 
 /// Installs the look hook: `base` the title's image;
@@ -237,6 +284,7 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    LOOK_BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
@@ -254,6 +302,7 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            LOOK_BASE.store(0, Ordering::Release);
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
@@ -289,7 +338,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let s34 = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
         count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
     };
-    let base = BASE.load(Ordering::Relaxed);
+    let base = LOOK_BASE.load(Ordering::Relaxed);
     // SAFETY: `ENGINE_TIME_MS` lies in the mapped title image when `base != 0`.
     let now_ms = if base != 0 {
         unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
@@ -311,6 +360,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if block_locked {
         if locked {
             discard_raw();
+            clear_gyro_latch();
         }
         return;
     }
@@ -324,17 +374,25 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let (sx, sy) = (zoom(0x30), zoom(0x34));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = prediction_scale(sens, sx, sy, inv_y);
-    let (dx, dy) = take_delta(block as usize, now_ms, scale);
-    if dx == 0 && dy == 0 {
+    let (dx, dy) = if installed() {
+        take_delta(block as usize, now_ms, scale)
+    } else {
+        (0, 0)
+    };
+    let (gyaw, gpitch) = take_gyro_delta(block as usize, now_ms);
+    if dx == 0 && dy == 0 && gyaw == 0.0 && gpitch == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
             // RAGE axes: mouse right turns clockwise (heading down), mouse
-            // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * scale[0];
-            let dp = dy as f32 * scale[1];
+            // up (dy < 0) raises the pitch. Gyro `+dyaw_rad` = turn left (CCW,
+            // heading up) and `+dpitch_rad` = tilt up (pitch up unless inverted).
+            let gscale = crate::imu::gyro_sensitivity_rad_scale();
+            let ginv = if crate::imu::gyro_invert_y() { -1.0 } else { 1.0 };
+            let dh = -(dx as f32) * scale[0] + gyaw * gscale * sx;
+            let dp = dy as f32 * scale[1] + gpitch * gscale * sy * ginv;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -346,6 +404,34 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+fn clear_gyro_latch() {
+    crate::imu::clear_gyro_aim();
+    *GYRO_LATCH.lock().unwrap_or_else(PoisonError::into_inner) = (0, 0, 0, 0.0, 0.0);
+}
+
+fn take_gyro_delta(block: usize, engine_ms: u32) -> (f32, f32) {
+    if !crate::imu::gyro_aim_enabled() {
+        return (0.0, 0.0);
+    }
+    if crate::held_out()
+        || !crate::frame::focused()
+        || radial_wheel_active()
+        || menu_or_paused().is_some()
+    {
+        clear_gyro_latch();
+        return (0.0, 0.0);
+    }
+    let now = now_us();
+    let mut g = GYRO_LATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    let (last_block, last_us, last_ms, last_yaw, last_pitch) = *g;
+    if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
+        return (last_yaw, last_pitch);
+    }
+    let (dyaw, dpitch) = crate::imu::take_gyro_aim();
+    *g = (block, now, engine_ms, dyaw, dpitch);
+    (dyaw, dpitch)
 }
 
 fn prediction_scale(sens: f32, sx: f32, sy: f32, invert_y: bool) -> [f32; 2] {

@@ -110,6 +110,12 @@ RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
 RWTexture2D<float4> color_out : register(u5);
 
+// Shared 10x10 luminance tile for the 8x8 threadgroup (+1 px halo on each side),
+// filled cooperatively ahead of early out-of-bounds returns whenever the 3x3
+// spark/firefly reactive mask is active (`(flags & 2u) != 0u && (flags & 4u) == 0u`).
+// Out-of-bounds halo entries store `-1.0`; valid cleaned luminances are always `>= 0.0`.
+groupshared float gs_luma[10][10];
+
 // The picture's light without the values no light has: one of those stays in Ray
 // Reconstruction's history and spreads.
 float3 clean(float3 c) {
@@ -122,23 +128,56 @@ float light_at(int2 at) {
     return dot(clean(color_in.Load(int3(at, 0)).rgb), float3(0.2126, 0.7152, 0.0722));
 }
 
-// How far a pixel is a lone spark, from the 3x3 around it: a bright one among bright ones (a
-// sunlit wall, what a car's paint mirrors) keeps the frames before it. After larp-more-better's.
-float spark(int2 id) {
-    float here = light_at(id);
+float safe_luma_at(int2 at) {
+    float3 c = color_in[uint2(at)].rgb;
+    float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+    return dot(safe, float3(0.2126, 0.7152, 0.0722));
+}
+
+void load_luma_texel(int2 origin, uint idx, bool use_spark) {
+    uint ly = idx / 10u;
+    uint lx = idx - ly * 10u;
+    int2 p = origin + int2(int(lx), int(ly));
+    float v = -1.0;
+    if (p.x >= 0 && p.y >= 0 && p.x < int(width) && p.y < int(height)) {
+        v = use_spark ? light_at(p) : safe_luma_at(p);
+    }
+    gs_luma[ly][lx] = v;
+}
+
+void load_luma_tile(uint2 gid, uint2 gtid) {
+    int2 origin = int2(gid * 8u) - int2(1, 1);
+    uint flat = gtid.y * 8u + gtid.x;
+    bool use_spark = (flags & 256u) != 0u;
+    load_luma_texel(origin, flat, use_spark);
+    if (flat < 36u) {
+        load_luma_texel(origin, flat + 64u, use_spark);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// How far a pixel is a lone spark, from the 3x3 around it in `gs_luma`: a bright one among
+// bright ones (a sunlit wall, what a car's paint mirrors) keeps the frames before it.
+// After larp-more-better's.
+float spark(uint2 gtid) {
+    int cx = int(gtid.x) + 1;
+    int cy = int(gtid.y) + 1;
+    float here = gs_luma[cy][cx];
     if (here <= 4.0) {
         return 0.0;
     }
     float sum = 0.0;
     float count = 0.0;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            int2 q = id + int2(x, y);
-            if ((x == 0 && y == 0) || any(q < 0) || q.x >= int(width) || q.y >= int(height)) {
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) {
                 continue;
             }
-            sum += light_at(q);
-            count += 1.0;
+            float v = gs_luma[cy + y][cx + x];
+            if (v >= 0.0) {
+                sum += v;
+                count += 1.0;
+            }
         }
     }
     float contrast = saturate((here / max(sum / max(count, 1.0), 0.25) - 2.5) / 1.5);
@@ -233,38 +272,33 @@ void path_hit(uint2 pixel) {
 }
 #endif
 
-void scene(uint3 id) {
+void scene(uint3 id, uint2 gtid) {
     if ((flags & 2u) != 0u) {
         float bias = 0.0;
         if ((flags & 4u) != 0u) {
             bias = saturate(reactive_in[id.xy]);
         } else if ((flags & 256u) != 0u) {
-            bias = spark(int2(id.xy));
+            bias = spark(gtid);
         } else {
-            float3 c = color_in[id.xy].rgb;
-            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-            float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+            int cx = int(gtid.x) + 1;
+            int cy = int(gtid.y) + 1;
+            float luma = gs_luma[cy][cx];
             if (luma > 4.0) {
-                // Local 3x3 spatial-contrast guard (LMB v0.8.1): flat sunlit daylight
-                // concrete and vegetation stay at 0.0 so DLSS-RR keeps full temporal
-                // stability, while isolated specular fireflies stay protected.
+                // Local 3x3 spatial-contrast guard (LMB v0.8.1) backed by `gs_luma`:
+                // flat sunlit daylight concrete and vegetation stay at 0.0 so DLSS-RR
+                // keeps full temporal stability, while isolated specular fireflies stay protected.
                 float n_sum = 0.0;
                 uint n_cnt = 0u;
-                int2 ci = int2(id.xy);
-                int2 c_max = int2(int(width) - 1, int(height) - 1);
                 [unroll] for (int dy = -1; dy <= 1; ++dy) {
                     [unroll] for (int dx = -1; dx <= 1; ++dx) {
                         if (dx == 0 && dy == 0) {
                             continue;
                         }
-                        int2 nq = ci + int2(dx, dy);
-                        if (nq.x < 0 || nq.y < 0 || nq.x > c_max.x || nq.y > c_max.y) {
-                            continue;
+                        float nl = gs_luma[cy + dy][cx + dx];
+                        if (nl >= 0.0) {
+                            n_sum += nl;
+                            n_cnt += 1u;
                         }
-                        float3 nc = color_in[uint2(nq)].rgb;
-                        float3 nsafe = all(isfinite(nc)) ? max(nc, 0.0) : float3(0.0, 0.0, 0.0);
-                        n_sum += dot(nsafe, float3(0.2126, 0.7152, 0.0722));
-                        n_cnt += 1u;
                     }
                 }
                 if (n_cnt > 0u) {
@@ -444,14 +478,17 @@ void look(uint2 pixel, uint did, bool known) {
 #endif
 
 [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
+void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    if ((flags & 2u) != 0u && (flags & 4u) == 0u) {
+        load_luma_tile(gid.xy, gtid.xy);
+    }
     if (id.x >= width || id.y >= height) {
         return;
     }
     if ((flags & 1024u) != 0u) {
         water_depth_out[id.xy] = (float)(flags >> 16 & 255u) / 255.0;
     }
-    scene(id);
+    scene(id, gtid.xy);
     bool known = (flags & 16u) != 0u && water(id.xy);
 #if PATHS
     if ((flags & 2048u) != 0u) {
@@ -1657,7 +1694,10 @@ mod tests {
         assert!(before.contains("bits >> 6 == (flags >> 6 & 3u)"), "only the water kept for this frame");
         assert!(!before.contains("_out["), "no guide is written before the test");
         assert_eq!(after.matches("_out[pixel] =").count(), 4);
-        let main = block_after("void main(uint3 id : SV_DispatchThreadID) {");
+        let main = block_after("void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {");
+        // Shared tile fill + barrier must run uniformly before any thread returns early.
+        let (before_ret, _) = main.split_once("if (id.x >= width || id.y >= height)").unwrap();
+        assert!(before_ret.contains("load_luma_tile(gid.xy, gtid.xy);"));
         assert!(main.contains("bool known = (flags & 16u) != 0u && water(id.xy);"));
         // The sun's shadows only if the picture's texture is there to take them.
         let (_, enabled) = main.split_once("if ((flags & 2048u) != 0u) {").unwrap();
@@ -1675,10 +1715,12 @@ mod tests {
 
     #[test]
     fn mask_combine_uses_luminance_only_without_a_title_mask() {
+        assert!(SOURCE.contains("groupshared float gs_luma[10][10];"));
+        assert!(SOURCE.contains("GroupMemoryBarrierWithGroupSync();"));
         let title = block_after("if ((flags & 4u) != 0u) {");
         assert_eq!(title.trim(), "bias = saturate(reactive_in[id.xy]);");
-        let fallback = block_after("bias = spark(int2(id.xy));\n        } else {");
-        assert!(fallback.contains("color_in[id.xy]"));
+        let fallback = block_after("bias = spark(gtid);\n        } else {");
+        assert!(fallback.contains("gs_luma[cy][cx]"));
         assert!(fallback.contains("neighbor_mean * 2.5"));
         assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;"));
         let glass = block_after("if ((flags & 8u) != 0u) {");

@@ -1,0 +1,7 @@
+# 1-DWORD descriptor-table UAVs for 71883e40620a567a (u_reg table_root_slot entry shape)
+# u0 (raw) packs its 2-bit alignment bias at bits 30..31 of ud[2].w (raw_uav_shift_base = 0).
+0 1 14 raw
+1 1 15 buf
+2 1 17 tex2d
+3 1 16 tex2d
+4 1 18 tex2d

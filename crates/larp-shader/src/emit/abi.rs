@@ -34,12 +34,12 @@ pub(crate) const LOOP_LEVELS: u32 = 3;
 /// can have: each takes two bits of `USER_PROMOTED_SRV_SHIFTS`.
 pub(crate) const RAW_VIEWS: usize = 16;
 /// The most root CBVs, table SRVs outside the bundle, views of the bundle
-/// and table UAVs a plan takes, whatever the budget (registers and the
-/// D3D12 limit of eight UAV registers without the 64-UAV feature).
+/// and table UAVs a plan takes, whatever the budget (`shader.rs` declares
+/// `flags::UAVS_64` whenever a stage exceeds eight UAVs).
 pub(crate) const MOST_CBVS: usize = 14;
 pub(crate) const MOST_TABLES: usize = 24;
-pub(crate) const MOST_BUNDLED: usize = 48;
-pub(crate) const MOST_UAVS: usize = 8;
+pub(crate) const MOST_BUNDLED: usize = 80;
+pub(crate) const MOST_UAVS: usize = 16;
 
 /// A table place: (root parameter, entry of the table).
 pub(crate) type Place = (u8, u32);
@@ -200,18 +200,25 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
     }
     let mut picked_views: Vec<&'a Candidate> = Vec::new();
     let mut spare: Vec<&'a Candidate> = Vec::new();
-    let mut bundle_reserved = false;
+    let mut spare_raw: Vec<Place> = Vec::new();
+    let mut bundle_reserved = bundle_all;
     let mut bundle_raw = false;
     let mut uav_table_reserved = false;
-    // In `Bundle::Overflow`, non-view bindings (root CBVs, root SRVs, UAV table,
-    // sampler tables) cannot share the SRV bundle, whereas texture views and
+    // In `Bundle::Overflow` / `Bundle::All`, non-view bindings (root CBVs, root SRVs,
+    // UAV table, sampler tables) cannot share the SRV bundle, whereas texture views and
     // raw table SRVs (if needed) can share one 1-DWORD SRV descriptor
     // table (`t0..`, space2) at zero extra shader cost. Reclaim lowest-weight
-    // individual view tables first, then fold raw tables into the same bundle.
+    // individual view tables first, then fold raw tables into the same bundle, and
+    // finally demote lowest-weight `ConstRaw` root SRVs (2 DW) into `bundle_raw`
+    // (0 extra DW once active) so CBVs, UAV tables, and zero-copy sampler tables
+    // do not fall back to `t252` / descriptor-heap indirection.
     let reclaim = |need: u32,
                    allow_raw_fold: bool,
+                   allow_root_srv_demote: bool,
                    left: &mut u32,
-                   raw_tables_len: usize,
+                   root_srvs: &mut Vec<(Place, u32)>,
+                   raw_tables: &mut Vec<Place>,
+                   bundled_len: usize,
                    picked_views: &mut Vec<&'a Candidate>,
                    spare: &mut Vec<&'a Candidate>,
                    bundle_reserved: &mut bool,
@@ -220,31 +227,33 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
         if *left >= need {
             return true;
         }
-        if limits.bundle != Bundle::Overflow {
+        if limits.bundle == Bundle::Off {
             return false;
         }
         let shortfall = (need - *left) as usize;
-        // 1) Try reclaiming individual view tables alone first.
-        let move_v = if *bundle_reserved { shortfall } else { shortfall + 1 };
-        if !*bundle_raw
-            && picked_views.len() >= move_v
-            && spare.len() + move_v <= MOST_BUNDLED
-        {
-            for _ in 0..move_v {
-                if let Some(v) = picked_views.pop() {
-                    spare.push(v);
+        // 1) Try reclaiming individual view tables alone first (`Bundle::Overflow`).
+        if limits.bundle == Bundle::Overflow {
+            let move_v = if *bundle_reserved { shortfall } else { shortfall + 1 };
+            if !*bundle_raw
+                && picked_views.len() >= move_v
+                && spare.len() + bundled_len + move_v <= MOST_BUNDLED
+            {
+                for _ in 0..move_v {
+                    if let Some(v) = picked_views.pop() {
+                        spare.push(v);
+                    }
                 }
+                *bundle_reserved = true;
+                *left += shortfall as u32;
+                return true;
             }
-            *bundle_reserved = true;
-            *left += shortfall as u32;
-            return true;
         }
         // 2) Still short: fold ALL individual raw tables + views into one 1-DWORD SRV bundle
         //    (only on stages that allow `bundle_raw` and for high-value non-`Raw` bindings).
-        if limits.allow_bundle_raw && allow_raw_fold && !*bundle_raw && raw_tables_len > 0 {
-            let total_in_bundle = raw_tables_len + picked_views.len() + spare.len();
+        if limits.allow_bundle_raw && allow_raw_fold && !*bundle_raw && !raw_tables.is_empty() {
+            let total_in_bundle = raw_tables.len() + bundled_len + picked_views.len() + spare.len();
             if total_in_bundle >= 2 && total_in_bundle <= MOST_BUNDLED {
-                let freed = raw_tables_len + picked_views.len() - usize::from(!*bundle_reserved);
+                let freed = raw_tables.len() + picked_views.len() - usize::from(!*bundle_reserved);
                 if *left + freed as u32 >= need {
                     while let Some(v) = picked_views.pop() {
                         spare.push(v);
@@ -253,6 +262,53 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                     *bundle_raw = true;
                     *left += freed as u32;
                     return true;
+                }
+            }
+        }
+        // 3) Still short: demote lowest-weight `ConstRaw` root SRV(s) (2 DW each) into the
+        //    1-DW `bundle_raw` SRV table so CBVs, UAVs, or sampler tables promote instead of
+        //    falling back to `t252` / descriptor heap. Total raw views stay unchanged (`RAW_VIEWS`).
+        if limits.allow_bundle_raw
+            && limits.raw_tables
+            && allow_root_srv_demote
+            && !root_srvs.is_empty()
+        {
+            let existing = raw_tables.len() + bundled_len + picked_views.len() + spare.len();
+            if *bundle_raw {
+                let k = (need - *left).div_ceil(2) as usize;
+                if k <= root_srvs.len() && existing + k <= MOST_BUNDLED {
+                    for _ in 0..k {
+                        let (place, _) = root_srvs.pop().unwrap();
+                        raw_tables.push(place);
+                    }
+                    *left += (2 * k) as u32;
+                    return true;
+                }
+            } else {
+                let base_freed = raw_tables.len() + picked_views.len();
+                let bundle_cost = usize::from(!*bundle_reserved);
+                for k in 1..=root_srvs.len() {
+                    let total_in_bundle = existing + k;
+                    if total_in_bundle > MOST_BUNDLED {
+                        break;
+                    }
+                    if total_in_bundle < 2 {
+                        continue;
+                    }
+                    let freed = base_freed + 2 * k - bundle_cost;
+                    if *left + freed as u32 >= need {
+                        while let Some(v) = picked_views.pop() {
+                            spare.push(v);
+                        }
+                        for _ in 0..k {
+                            let (place, _) = root_srvs.pop().unwrap();
+                            raw_tables.push(place);
+                        }
+                        *bundle_reserved = true;
+                        *bundle_raw = true;
+                        *left += freed as u32;
+                        return true;
+                    }
                 }
             }
         }
@@ -265,8 +321,11 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                     && reclaim(
                         2,
                         true,
+                        true,
                         &mut left,
-                        out.raw_tables.len(),
+                        &mut out.root_srvs,
+                        &mut out.raw_tables,
+                        out.bundled.len(),
                         &mut picked_views,
                         &mut spare,
                         &mut bundle_reserved,
@@ -284,8 +343,11 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                 if reclaim(
                     2,
                     true,
+                    false,
                     &mut left,
-                    out.raw_tables.len(),
+                    &mut out.root_srvs,
+                    &mut out.raw_tables,
+                    out.bundled.len(),
                     &mut picked_views,
                     &mut spare,
                     &mut bundle_reserved,
@@ -295,7 +357,7 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                     raw_left -= 1;
                     out.root_srvs.push((c.place, max_bytes));
                 } else if limits.raw_tables {
-                    if bundle_raw && out.raw_tables.len() + spare.len() < MOST_BUNDLED {
+                    if bundle_raw && out.raw_tables.len() + out.bundled.len() + spare.len() < MOST_BUNDLED {
                         raw_left -= 1;
                         out.raw_tables.push(c.place);
                     } else if !bundle_raw
@@ -303,8 +365,11 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                         && reclaim(
                             1,
                             false,
+                            false,
                             &mut left,
-                            out.raw_tables.len(),
+                            &mut out.root_srvs,
+                            &mut out.raw_tables,
+                            out.bundled.len(),
                             &mut picked_views,
                             &mut spare,
                             &mut bundle_reserved,
@@ -316,13 +381,15 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                         }
                         raw_left -= 1;
                         out.raw_tables.push(c.place);
+                    } else if !bundle_raw {
+                        spare_raw.push(c.place);
                     }
                 }
             }
             Kind::Raw => {
                 if raw_left > 0 {
                     if bundle_raw {
-                        if out.raw_tables.len() + spare.len() < MOST_BUNDLED {
+                        if out.raw_tables.len() + out.bundled.len() + spare.len() < MOST_BUNDLED {
                             raw_left -= 1;
                             out.raw_tables.push(c.place);
                         }
@@ -330,8 +397,11 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                         && reclaim(
                             1,
                             false,
+                            false,
                             &mut left,
-                            out.raw_tables.len(),
+                            &mut out.root_srvs,
+                            &mut out.raw_tables,
+                            out.bundled.len(),
                             &mut picked_views,
                             &mut spare,
                             &mut bundle_reserved,
@@ -343,6 +413,8 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                         }
                         raw_left -= 1;
                         out.raw_tables.push(c.place);
+                    } else if !bundle_raw {
+                        spare_raw.push(c.place);
                     }
                 }
             }
@@ -351,7 +423,7 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                     continue;
                 }
                 if bundle_raw {
-                    if out.raw_tables.len() + spare.len() < MOST_BUNDLED {
+                    if out.raw_tables.len() + out.bundled.len() + spare.len() < MOST_BUNDLED {
                         spare.push(c);
                     }
                 } else if !bundle_reserved && left >= 1 && out.raw_tables.len() + picked_views.len() < MOST_TABLES {
@@ -377,8 +449,11 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                     } else if reclaim(
                         1,
                         true,
+                        true,
                         &mut left,
-                        out.raw_tables.len(),
+                        &mut out.root_srvs,
+                        &mut out.raw_tables,
+                        out.bundled.len(),
                         &mut picked_views,
                         &mut spare,
                         &mut bundle_reserved,
@@ -394,10 +469,43 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                 }
             }
             Kind::Samplers { count } => {
-                // Only promote sampler tables from spare budget without reclaiming
-                // view/raw tables or stealing the DWORD needed by an overflow bundle.
-                let reserve = u32::from(!bundle_reserved && !bundle_raw && spare.len() >= 2);
-                if count > 0 && left >= 1 + reserve {
+                if count == 0 {
+                    continue;
+                }
+                // Reserve the overflow bundle's DWORD first if spare views already need it.
+                if limits.bundle == Bundle::Overflow
+                    && !bundle_reserved
+                    && !bundle_raw
+                    && spare.len() >= 2
+                    && left >= 1
+                {
+                    left -= 1;
+                    bundle_reserved = true;
+                }
+                let reserve = u32::from(
+                    limits.bundle == Bundle::Overflow
+                        && !bundle_reserved
+                        && !bundle_raw
+                        && spare.len() >= 2,
+                );
+                if left >= 1 + reserve {
+                    left -= 1;
+                    out.samplers.push((c.place, count));
+                } else if limits.allow_bundle_raw
+                    && reclaim(
+                        1,
+                        true,
+                        true,
+                        &mut left,
+                        &mut out.root_srvs,
+                        &mut out.raw_tables,
+                        out.bundled.len(),
+                        &mut picked_views,
+                        &mut spare,
+                        &mut bundle_reserved,
+                        &mut bundle_raw,
+                    )
+                {
                     left -= 1;
                     out.samplers.push((c.place, count));
                 }
@@ -409,8 +517,18 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
     out.uavs.sort_by_key(|&(_, shape, _)| u8::from(shape != 11));
     if bundle_raw {
         out.bundle_raw = true;
+        for place in spare_raw {
+            if raw_left == 0 || out.raw_tables.len() + out.bundled.len() >= MOST_BUNDLED {
+                break;
+            }
+            raw_left -= 1;
+            out.raw_tables.push(place);
+        }
         spare.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.place.cmp(&b.place)));
-        for c in spare.into_iter().take(MOST_BUNDLED.saturating_sub(out.raw_tables.len())) {
+        for c in spare
+            .into_iter()
+            .take(MOST_BUNDLED.saturating_sub(out.raw_tables.len() + out.bundled.len()))
+        {
             if let Kind::View { shape, props1 } = c.kind {
                 out.bundled.push((c.place, shape, props1));
             }
@@ -810,5 +928,115 @@ mod tests {
             assert!(!super::super::promote_bindings_enabled());
         });
         assert_eq!(super::super::promote_bindings_enabled(), before);
+    }
+
+    #[test]
+    fn large_compute_and_pixel_workloads_promote_with_raised_caps_and_bundle_all() {
+        // Compute hotspot shape (#2 230256e2): 9 CBVs + 77 SRVs (10 Raw + 67 Views) + 3 UAVs.
+        let mut cs_cands = Vec::new();
+        for n in 0..9u32 {
+            cs_cands.push(cand((0, n), Kind::Cbv, 24));
+        }
+        for n in 0..10u32 {
+            cs_cands.push(cand((1, n), Kind::Raw, 30));
+        }
+        for n in 0..67u32 {
+            cs_cands.push(cand((2, n), Kind::View { shape: 2, props1: 0x409 }, 16));
+        }
+        for n in 0..3u32 {
+            cs_cands.push(cand((3, n), Kind::Uav { shape: 2, props1: 0x409 }, 20));
+        }
+        // Generous budget (36 DW): all 9 CBVs (18 DW) + 10 Raw (10 DW) + 67 bundled Views (1 DW) + 3 UAVs (1 DW) = 30 DW.
+        let cs_plan = plan(&cs_cands, limits(36, Bundle::All));
+        assert_eq!(cs_plan.cbvs.len(), 9);
+        assert_eq!(cs_plan.raw_tables.len() + cs_plan.bundled.len(), 77);
+        assert_eq!(cs_plan.uavs.len(), 3);
+        assert!(cs_plan.dwords() <= 36);
+        // Tight budget (22 DW): raw tables also fold into the 1-DW bundle so all 9 CBVs + 77 SRVs + 3 UAVs fit in 20 DW!
+        let cs_tight = plan(&cs_cands, limits(22, Bundle::All));
+        assert_eq!(cs_tight.cbvs.len(), 9);
+        assert!(cs_tight.bundle_raw);
+        assert_eq!(cs_tight.raw_tables.len() + cs_tight.bundled.len(), 77);
+        assert_eq!(cs_tight.uavs.len(), 3);
+        assert_eq!(cs_tight.dwords(), 20);
+
+        // Pixel hotspot shape (#4 48e74d16): 4 CBVs (8 DW) + 41 SRVs (1 DW) + 6 samplers (6 DW) = 15 DW <= 24 DW.
+        let mut ps_cands = Vec::new();
+        for n in 0..4u32 {
+            ps_cands.push(cand((0, n), Kind::Cbv, 24));
+        }
+        for n in 0..41u32 {
+            ps_cands.push(cand((1, n), Kind::View { shape: 2, props1: 0x409 }, 20));
+        }
+        for n in 0..6u32 {
+            ps_cands.push(cand((2 + n as u8, 0), Kind::Samplers { count: 2 }, 10));
+        }
+        let ps_plan = plan(&ps_cands, limits(24, Bundle::All));
+        assert_eq!(ps_plan.cbvs.len(), 4);
+        assert_eq!(ps_plan.bundled.len(), 41);
+        assert!(ps_plan.views.is_empty());
+        assert_eq!(ps_plan.samplers.len(), 6);
+        assert_eq!(ps_plan.dwords(), 15);
+
+        // Multi-UAV compute hotspot shape (#9 c7feccae / #14 982f3ccc): 12 texture UAVs promote in 1 DW!
+        let uav_cands: Vec<Candidate> = (0..12u32)
+            .map(|n| cand((0, n), Kind::Uav { shape: 2, props1: 0x409 }, 16))
+            .collect();
+        let uav_plan = plan(&uav_cands, limits(8, Bundle::Overflow));
+        assert_eq!(uav_plan.uavs.len(), 12);
+        assert_eq!(uav_plan.dwords(), 1);
+    }
+
+    #[test]
+    fn const_raw_demotes_into_bundle_raw_for_dropped_cbvs_and_samplers() {
+        // Mirrors 48e74d16 (15-DW budget: 4 CBVs + 4 ConstRaw + 9 Raw + 28 Views) and
+        // 7bdefdfd (15-DW budget: 3 CBVs + 5 ConstRaw + 2 Raw + 2 Views + 1 Sampler table).
+        let mut p48 = Vec::new();
+        for n in 0..3u32 {
+            p48.push(cand((0, n), Kind::Cbv, 40));
+        }
+        p48.push(cand((0, 3), Kind::Cbv, 10)); // 4th CBV, lower weight than ConstRaw
+        for n in 0..4u32 {
+            p48.push(cand((1, n), Kind::ConstRaw { max_bytes: 256 }, 30 - u64::from(n) * 4));
+        }
+        for n in 0..9u32 {
+            p48.push(cand((2, n), Kind::Raw, 20));
+        }
+        for n in 0..28u32 {
+            p48.push(cand((3, n), Kind::View { shape: 2, props1: 0x409 }, 16));
+        }
+        let plan48 = plan(&p48, limits(15, Bundle::All));
+        assert_eq!(plan48.cbvs.len(), 4, "4th CBV must promote by demoting 1 ConstRaw");
+        assert_eq!(plan48.root_srvs.len(), 3);
+        assert!(plan48.bundle_raw);
+        assert_eq!(plan48.raw_tables.len(), 10);
+        assert_eq!(plan48.bundled.len(), 28);
+        assert_eq!(plan48.dwords(), 15);
+
+        let mut p7b = Vec::new();
+        p7b.push(cand((0, 0), Kind::Cbv, 100));
+        p7b.push(cand((0, 1), Kind::Cbv, 40));
+        p7b.push(cand((0, 2), Kind::Cbv, 8)); // 3rd CBV
+        for n in 0..5u32 {
+            p7b.push(cand((1, n), Kind::ConstRaw { max_bytes: 256 }, 30 - u64::from(n) * 3));
+        }
+        for n in 0..2u32 {
+            p7b.push(cand((2, n), Kind::Raw, 15));
+            p7b.push(cand((3, n), Kind::View { shape: 2, props1: 0x409 }, 12));
+        }
+        p7b.push(cand((255, 66), Kind::Samplers { count: 10 }, 56));
+        let plan7b = plan(&p7b, limits(15, Bundle::Overflow));
+        assert_eq!(plan7b.cbvs.len(), 3, "3rd CBV must promote");
+        assert_eq!(plan7b.samplers, vec![((255, 66), 10)], "sampler table must promote");
+        assert!(plan7b.bundle_raw);
+        assert_eq!(plan7b.root_srvs.len() + plan7b.raw_tables.len(), 7);
+        assert!(plan7b.dwords() <= 15);
+
+        // Ms/Vs (`allow_bundle_raw = false`) must never demote ConstRaw into `bundle_raw`.
+        let mut ms_lim = limits(15, Bundle::Overflow);
+        ms_lim.allow_bundle_raw = false;
+        let plan_ms = plan(&p7b, ms_lim);
+        assert!(!plan_ms.bundle_raw);
+        assert!(plan_ms.dwords() <= 15);
     }
 }

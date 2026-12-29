@@ -239,7 +239,7 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
 pub(crate) fn nvprofile_check(code: Option<i32>) -> Check {
     let title = "NVIDIA shader cache profile";
     match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka-continued.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for moonshine.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -346,7 +346,7 @@ pub(crate) fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
 }
 
 pub(crate) fn gpu_pref_check(value: Option<&str>) -> Check {
-    let title = "GPU used by vodka-continued.exe";
+    let title = "GPU used by moonshine.exe";
     let Some(value) = value else {
         return Check::new("gpupref", title, Status::Info, "Could not be checked.");
     };
@@ -532,7 +532,7 @@ pub(crate) fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for VODKA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for MOONSHINE (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -540,7 +540,7 @@ pub(crate) fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (MOONSHINE reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -650,7 +650,7 @@ pub(crate) fn whea_errors(hours: u64) -> Option<usize> {
 /// file name and the offset in it. A fast-fail (0xC0000409 from a driver or a
 /// library that stopped itself) skips every handler in the process, so the game
 /// cannot report it.
-pub(crate) fn recorded_crash(exe: &str) -> Option<(String, u64)> {
+pub(crate) fn recorded_crash(exes: &[&str]) -> Option<(String, u64)> {
     let query = "/q:*[System[Provider[@Name='Application Error'] and (EventID=1000) and TimeCreated[timediff(@SystemTime) <= 120000]]]";
     // The entry can follow the end of the process by a moment.
     for attempt in 0..3 {
@@ -659,7 +659,7 @@ pub(crate) fn recorded_crash(exe: &str) -> Option<(String, u64)> {
         }
         let mut cmd = command(system_directory()?.join("wevtutil.exe"));
         cmd.args(["qe", "Application", query, "/f:xml", "/rd:true", "/c:8"]);
-        let found = recorded_crash_in(&String::from_utf8_lossy(&output_within(cmd, WHEA_WAIT)?), exe);
+        let found = recorded_crash_in(&String::from_utf8_lossy(&output_within(cmd, WHEA_WAIT)?), exes);
         if found.is_some() {
             return found;
         }
@@ -667,9 +667,9 @@ pub(crate) fn recorded_crash(exe: &str) -> Option<(String, u64)> {
     None
 }
 
-/// The newest entry of `exe` in `wevtutil qe /f:xml` output, newest first.
-/// Only the module's name is taken, never its path.
-fn recorded_crash_in(xml: &str, exe: &str) -> Option<(String, u64)> {
+/// The newest entry of any executable in `exes` in `wevtutil qe /f:xml` output,
+/// newest first. Only the module's name is taken, never its path.
+fn recorded_crash_in(xml: &str, exes: &[&str]) -> Option<(String, u64)> {
     let field = |event: &str, name: &str| {
         let at = [format!("<Data Name='{name}'>"), format!("<Data Name=\"{name}\">")]
             .iter()
@@ -679,7 +679,7 @@ fn recorded_crash_in(xml: &str, exe: &str) -> Option<(String, u64)> {
     };
     xml.split("<Event ").skip(1).find_map(|event| {
         let app = field(event, "AppName")?;
-        if !app.eq_ignore_ascii_case(exe) {
+        if !exes.iter().any(|exe| app.eq_ignore_ascii_case(exe)) {
             return None;
         }
         let module = field(event, "ModuleName")?.to_ascii_lowercase();
@@ -795,7 +795,7 @@ pub(crate) fn check_dxr(facts: &Facts, exe: Option<&Path>) -> Option<Check> {
     let restore = text.is_some_and(|t| backup.as_ref().ok().and_then(Option::as_ref).is_some_and(|b| b.restorable(t, &drs)));
     let app = exe
         .and_then(Path::file_name)
-        .map_or_else(|| "vodka-continued.exe".into(), |n| n.to_string_lossy().into_owned());
+        .map_or_else(|| "moonshine.exe".into(), |n| n.to_string_lossy().into_owned());
     Some(dxr_check(&dxr, &facts.gpu, &app, &drs, repair, restore))
 }
 
@@ -875,7 +875,7 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
         }
         SetupFix::GpuPref(exe) => {
             set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
-            Ok("vodka-continued.exe uses the High performance GPU from its next start.".into())
+            Ok("moonshine.exe uses the High performance GPU from its next start.".into())
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
     }
@@ -1107,15 +1107,22 @@ mod tests {
              <Data Name='AppName'>{app}</Data><Data Name='ModuleName'>{module}</Data><Data Name='ExceptionCode'>c0000409</Data>\
              <Data Name='FaultingOffset'>{offset}</Data><Data Name='AppPath'>C:\\Users\\someone\\{app}</Data></EventData></Event>"
         );
+        let exes = &["moonshine.exe", "vodka-continued.exe"];
         let xml = [
+            event("other.exe", "other.dll", "0000000000000001"),
+            event("Moonshine.exe", "nvgpucomp64.dll", "000000000001beef"),
+            event("Vodka-Continued.exe", "sl.dlss_g.dll", "000000000004a2f0"),
+        ].concat();
+        assert_eq!(recorded_crash_in(&xml, exes), Some(("nvgpucomp64.dll".into(), 0x1beef)));
+        let legacy_xml = [
             event("other.exe", "other.dll", "0000000000000001"),
             event("Vodka-Continued.exe", "sl.dlss_g.dll", "000000000004a2f0"),
             event("vodka-continued.exe", "older.dll", "0000000000000002"),
         ].concat();
-        assert_eq!(recorded_crash_in(&xml, "vodka-continued.exe"), Some(("sl.dlss_g.dll".into(), 0x4a2f0)));
-        assert_eq!(recorded_crash_in(&event("vodka-continued.exe", "a.dll", "x"), "vodka-continued.exe"), None);
-        assert_eq!(recorded_crash_in(&event("vodka-continued.exe", "C:\\Users\\a.dll", "1"), "vodka-continued.exe"), None);
-        assert_eq!(recorded_crash_in("", "vodka-continued.exe"), None);
+        assert_eq!(recorded_crash_in(&legacy_xml, exes), Some(("sl.dlss_g.dll".into(), 0x4a2f0)));
+        assert_eq!(recorded_crash_in(&event("moonshine.exe", "a.dll", "x"), exes), None);
+        assert_eq!(recorded_crash_in(&event("moonshine.exe", "C:\\Users\\a.dll", "1"), exes), None);
+        assert_eq!(recorded_crash_in("", exes), None);
     }
 
     #[test]

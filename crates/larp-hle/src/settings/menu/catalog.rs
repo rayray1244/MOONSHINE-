@@ -76,26 +76,33 @@ pub(super) const FOR_PLAYSTATION: &str = "For PlayStation controllers.";
 /// can use too says so; the rest needs a DualSense.
 const PLAYSTATION: &[Group] = &[
     group("Controller", &[
+        Item::Control(Id::DualSenseStatus),
         Item::Option("controller_connection"), Item::Option("controller_vibration_strength"),
         Item::Option("controller_haptics_boost"),
         Item::Option("controller_trigger_strength"), Item::Option("controller_trigger_aim"),
         Item::Option("controller_trigger_shoot"), Item::Option("controller_trigger_brake"),
         Item::Option("controller_trigger_gas"), Item::Option("controller_trigger_stiffness"),
     ]),
+    group("Gyroscope", &[
+        Item::Option("controller_gyro_aim"), Item::Option("controller_gyro_sensitivity"),
+        Item::Option("controller_gyro_invert_y"), Item::Option("controller_gyro_ratchet"),
+        Item::Option("controller_gyro_steering"),
+    ]),
     group("Sound and light", &[
         Item::Option("controller_speaker"), Item::Option("controller_speaker_volume"),
         Item::Option("controller_mute_button"), Item::Option("controller_speaker_phone"),
         Item::Option("controller_cop_scanner"), Item::Option("controller_light_bar"),
-        Item::Option("controller_light_bar_color"), Item::Option("controller_light_bar_jason"),
-        Item::Option("controller_light_bar_lucia"), Item::Option("controller_wanted_stars"),
+        Item::Option("controller_light_bar_color"), Item::Option("controller_led_brightness"),
+        Item::Option("controller_light_bar_jason"), Item::Option("controller_light_bar_lucia"),
+        Item::Option("controller_wanted_stars"),
     ]),
     group("Touchpad", &[
-        Item::Option("controller_touchpad"), Item::Option("controller_touchpad_sensitivity"),
-        Item::Option("controller_touchpad_invert"), Item::Option("controller_swipe_up"),
-        Item::Option("controller_swipe_up_hold"), Item::Option("controller_swipe_down"),
-        Item::Option("controller_swipe_down_hold"), Item::Option("controller_swipe_left"),
-        Item::Option("controller_swipe_left_hold"), Item::Option("controller_swipe_right"),
-        Item::Option("controller_swipe_right_hold"),
+        Item::Option("controller_touchpad"), Item::Option("controller_touchpad_split"),
+        Item::Option("controller_touchpad_sensitivity"), Item::Option("controller_touchpad_invert"),
+        Item::Option("controller_swipe_up"), Item::Option("controller_swipe_up_hold"),
+        Item::Option("controller_swipe_down"), Item::Option("controller_swipe_down_hold"),
+        Item::Option("controller_swipe_left"), Item::Option("controller_swipe_left_hold"),
+        Item::Option("controller_swipe_right"), Item::Option("controller_swipe_right_hold"),
     ]),
 ];
 
@@ -744,6 +751,8 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
         ("panel_key", "pageup") => "Page Up",
         ("controller_connection", "usb") => "USB",
+        ("controller_gyro_ratchet", "edge left fn") => "Edge Left Fn",
+        ("controller_gyro_ratchet", "edge right fn") => "Edge Right Fn",
         (key, _) if key.starts_with("controller_edge_") => return capital(text).into(),
         ("panel_key", "pagedown") => "Page Down",
         ("panel_key", "scrolllock") => "Scroll Lock",
@@ -822,7 +831,10 @@ fn ours(def: &Setting) -> bool {
 
 /// Numbers to slide along, at most one ("off") among them not one.
 fn numbers(choices: &[Choice]) -> bool {
-    let numbers = choices.iter().filter(|c| c.text.trim_end_matches('%').parse::<f64>().is_ok()).count();
+    let numbers = choices
+        .iter()
+        .filter(|c| c.text.trim_end_matches(['%', 'x']).parse::<f64>().is_ok())
+        .count();
     numbers >= 5 && numbers + 1 >= choices.len()
 }
 
@@ -873,7 +885,7 @@ mod tests {
             Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
             Id::VehicleAutoCenter, Id::GasRamp, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
             Id::WheelWeaponSwitch, Id::AutoPadLayout,
-            Id::PromptStyle, Id::ResetDefaults,
+            Id::PromptStyle, Id::DualSenseStatus, Id::ResetDefaults,
         ].map(Item::Control));
         all.extend((0..mnk::CONTROLS.len()).map(|i| Item::Control(Id::Bind(i))));
         all
@@ -926,12 +938,21 @@ mod tests {
         let at = Tab::ALL.iter().position(|&t| t == Tab::DualSense).unwrap();
         assert_eq!(Tab::ALL[at - 1], Tab::Controller);
         let items: Vec<Item> = groups(Tab::DualSense).iter().flat_map(|g| g.items).copied().collect();
+        assert!(items.contains(&Item::Control(Id::DualSenseStatus)));
+        let option_items: Vec<Item> = items
+            .iter()
+            .copied()
+            .filter(|i| matches!(i, Item::Option(_)))
+            .collect();
         let pads: Vec<&Setting> = definitions().filter(|d| d.page == Page::Controller && !buttons(d)).collect();
-        assert_eq!(pads.len(), items.len());
+        assert_eq!(pads.len(), option_items.len());
         for def in pads {
-            assert!(items.contains(&Item::Option(def.key)), "{}", def.key);
+            assert!(option_items.contains(&Item::Option(def.key)), "{}", def.key);
         }
-        assert_eq!(groups(Tab::DualSense).iter().map(|g| g.title).collect::<Vec<_>>(), ["Controller", "Sound and light", "Touchpad"]);
+        assert_eq!(
+            groups(Tab::DualSense).iter().map(|g| g.title).collect::<Vec<_>>(),
+            ["Controller", "Gyroscope", "Sound and light", "Touchpad"]
+        );
     }
 
     /// What a PS4 controller has too says so, and nothing else does: read from

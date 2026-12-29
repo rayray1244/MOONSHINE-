@@ -173,6 +173,8 @@ struct Going {
     ran: Vec<Ran>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
+    /// Last tile-mapping fence value this queue has already waited for.
+    last_mapped: u64,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -350,7 +352,7 @@ impl Submission {
         let queue = &self.cards[which].queue;
         let began = Instant::now();
         // (If that fails the device is gone, and the next call says it.)
-        let _ = self.mapper.before(queue);
+        let _ = self.mapper.before_for(queue, &mut g.last_mapped);
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);

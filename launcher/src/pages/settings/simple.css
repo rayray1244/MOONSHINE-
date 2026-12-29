@@ -190,6 +190,35 @@
   border: 1px solid var(--border);
 }
 
+.simple-card-wide {
+  grid-column: 1 / -1;
+}
+
+.simple-ds-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 24px;
+  align-items: start;
+}
+
+.simple-ds-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.simple-ds-preset {
+  border-radius: 999px;
+  padding-inline: 14px;
+  font-weight: 700;
+}
+
+@media (max-width: 740px) {
+  .simple-ds-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .simple-card-head {
   display: flex;
   align-items: center;

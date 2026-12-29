@@ -408,37 +408,406 @@ pub(crate) fn controller_seat() -> Seat {
     seat_at(crate::HOST.get().map_or(0, |host| host.image.base()))
 }
 
-fn seat_at(base: usize) -> Seat {
-    static LAST: AtomicU8 = AtomicU8::new(0);
-    static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
-    let (seat, veh_type, wheelchair) = if base == 0 || !in_play(base) {
-        (Seat::None, None, false)
-    } else {
-        // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                (Seat::None, None, false)
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => (Seat::None, None, false),
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        let vt = vehicle_model_type(veh);
-                        // Wheelchairs keep the player in seat 0 while using on-foot
-                        // LT/RT aim & shoot controls (matching `0x144efb330`); report
-                        // `Passenger` so driving remaps stay off and auto-center holds.
-                        if vehicle_has_tag(base, veh, VEH_TAG_WHEELCHAIR) {
-                            (Seat::Passenger, vt, true)
-                        } else {
-                            (classify_driver_seat(vt, || vehicle_has_tag(base, veh, VEH_TAG_DRONE)), vt, false)
-                        }
-                    }
-                    Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
+/// Who the player is playing right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Character {
+    Jason,
+    Lucia,
+}
+
+/// Model info of the player's ped (`[ped + 0x20]`): joaat of the model's name,
+/// and of the person it is.
+const PED_MODEL_NAME_OFF: u64 = 0x174;
+const PED_PERSON_OFF: u64 = 0x110;
+const CHARACTERS: [(Character, u32, u32); 2] = [
+    (Character::Jason, 0x072b_3ff4, 0x257e_5bac), // "player_jason", "jason"
+    (Character::Lucia, 0xd058_819f, 0x2fe5_af54), // "player_lucia", "lucia"
+];
+
+/// The player's character; `None` with no player, another model, or anything
+/// that makes no sense.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+pub(crate) unsafe fn character(base: usize) -> Option<Character> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `.data` global of build 1.0.2.1; the ped and its model info are
+    // pointer-checked and the ped's type is checked first.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let model = ((player + 0x20) as *const u64).read_unaligned();
+        if !ptr_ok(model) {
+            return None;
+        }
+        let name = ((model + PED_MODEL_NAME_OFF) as *const u32).read_unaligned();
+        let person = ((model + PED_PERSON_OFF) as *const u32).read_unaligned();
+        CHARACTERS
+            .iter()
+            .find(|c| (c.1, c.2) == (name, person))
+            .map(|c| c.0)
+    }
+}
+
+/// The player's ped component that holds the wanted level, at `+0x5f2c`. The
+/// title keeps a copy of it at `0x147446558`, taken by `0x14088b687`.
+const WANTED_COMP: usize = 0x4a;
+const WANTED_LEVEL_OFF: u64 = 0x5f2c;
+const WANTED_COPY: usize = 0x0744_6558;
+/// The most stars the title shows.
+pub(crate) const WANTED_MAX: u32 = 6;
+
+unsafe fn wanted_fields(base: usize) -> Option<(u32, u32)> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `.data` globals of build 1.0.2.1, pointer- and size-checked.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if (handle & 0x003e_0000) != 0x0006_0000 {
+            return None;
+        }
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        let (comp, size) = ecs_slot_with_size(
+            (handle & INVALID_HANDLE_IDX) as usize,
+            stride,
+            map,
+            pools,
+            WANTED_COMP,
+        )?;
+        if size < WANTED_LEVEL_OFF + 4 {
+            return None;
+        }
+        let level = ((comp + WANTED_LEVEL_OFF) as *const u32).read_unaligned();
+        Some((level, ((base + WANTED_COPY) as *const u32).read_unaligned()))
+    }
+}
+
+/// The stars, only when the level and the title's copy agree and lie in 0 to
+/// 6; `None` for anything else.
+pub(crate) fn wanted_stars_of(fields: Option<(u32, u32)>) -> Option<u8> {
+    let (level, copy) = fields?;
+    (level == copy && level <= WANTED_MAX).then_some(level as u8)
+}
+
+/// The player's wanted stars, as [`wanted_stars_of`] takes them.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+pub(crate) unsafe fn wanted_stars(base: usize) -> Option<u8> {
+    // SAFETY: the caller's promise.
+    wanted_stars_of(unsafe { wanted_fields(base) })
+}
+
+/// Verified build 1.0.2.1 weather & clock globals for `controller_light_bar_color = weather`.
+const WEATHER_TYPE_COUNT: usize = 0x0ab4_5e80;
+const WEATHER_TYPES_PTR: usize = 0x0ab4_5eb8;
+const WEATHER_PREV_IDX: usize = 0x0ab4_6190;
+const WEATHER_NEXT_IDX: usize = 0x0ab4_6194;
+const WEATHER_INTERP: usize = 0x0ab4_6198;
+const WEATHER_TYPE_STRIDE: usize = 0x38;
+const WEATHER_TYPE_KIND_OFF: usize = 0x30;
+const WEATHER_CLOCK: usize = 0x0ab5_cdc0;
+const WEATHER_CLOCK_HOUR_OFF: usize = 16;
+
+fn classify_weather_kind(kind: u32, type_idx: i32) -> Option<crate::imu::WeatherMood> {
+    use crate::imu::WeatherMood;
+    match kind {
+        0x7d71_0bf6 // heavyrain
+        | 0xe7cb_5783 // heavyshower
+        | 0x7c1c_4a13 // thunderstorm
+        | 0x6515_d1fa // tropicalstorm
+        | 0x320d_0951 // hurricane
+        | 0xb677_829f // thunder
+        | 0x606d_fa69 => Some(WeatherMood::Storm), // thunderlightning
+        0x54a6_9840 // rain
+        | 0xe726_79d5 // shower
+        | 0x031e_5073 // showers
+        | 0x995c_7f44 => Some(WeatherMood::Rain), // drizzle
+        _ => match type_idx {
+            10 | 11 => Some(WeatherMood::Storm),
+            7 | 8 | 12 => Some(WeatherMood::Rain),
+            _ => None,
+        },
+    }
+}
+
+fn classify_time_of_day(hour: i32) -> crate::imu::WeatherMood {
+    use crate::imu::WeatherMood;
+    match hour {
+        0..=5 | 20..=23 => WeatherMood::Night,
+        6..=7 | 17..=19 => WeatherMood::Sunset,
+        _ => WeatherMood::SunnyDay,
+    }
+}
+
+/// Reads the live in-game weather / time-of-day mood from build 1.0.2.1 globals.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+pub(crate) unsafe fn weather_mood(base: usize) -> Option<crate::imu::WeatherMood> {
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: `.data` globals of build 1.0.2.1, pointer- and bounds-checked.
+    unsafe {
+        let count = ((base + WEATHER_TYPE_COUNT) as *const u32).read_unaligned();
+        let types = ((base + WEATHER_TYPES_PTR) as *const u64).read_unaligned();
+        let prev = ((base + WEATHER_PREV_IDX) as *const i32).read_unaligned();
+        let next = ((base + WEATHER_NEXT_IDX) as *const i32).read_unaligned();
+        let interp = ((base + WEATHER_INTERP) as *const f32).read_unaligned();
+        let active_idx = if next >= 0 && interp.is_finite() && interp >= 0.5 {
+            next
+        } else {
+            prev
+        };
+        if active_idx >= 0
+            && (active_idx as u32) < count.min(512)
+            && ptr_ok(types)
+        {
+            let record = types.checked_add((active_idx as u64) * (WEATHER_TYPE_STRIDE as u64))?;
+            if ptr_ok(record) {
+                let kind = ((record + WEATHER_TYPE_KIND_OFF as u64) as *const u32).read_unaligned();
+                if let Some(wet) = classify_weather_kind(kind, active_idx) {
+                    return Some(wet);
                 }
             }
         }
-    };
+        let hour = ((base + WEATHER_CLOCK + WEATHER_CLOCK_HOUR_OFF) as *const i32).read_unaligned();
+        (0..=23).contains(&hour).then(|| classify_time_of_day(hour))
+    }
+}
+
+/// Which pair of trigger settings counts now ([`trigger_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TriggerPlace {
+    /// On foot or a passenger (a wheelchair too): Aim and Shoot Trigger.
+    OnFoot,
+    /// The driver's seat of any vehicle: Brake and Gas Trigger.
+    Driving,
+    /// Out of play, or the seat cannot be read surely: Trigger Strength.
+    Unsure,
+}
+
+/// Where the player is for the triggers: the driver's seat of a car, bike,
+/// boat or aircraft, and flying a drone, is driving; a passenger's seat and a
+/// wheelchair are on foot, as the title's own L2 and R2 are there.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+pub(crate) unsafe fn trigger_place(base: usize) -> TriggerPlace {
+    if base == 0 || !in_play(base) {
+        return TriggerPlace::Unsure;
+    }
+    // SAFETY: the caller's.
+    match unsafe { seat_in(base) } {
+        Some((Seat::Driver | Seat::BoatDriver | Seat::AircraftPilot | Seat::DronePilot, ..)) => {
+            TriggerPlace::Driving
+        }
+        Some((Seat::Passenger, ..)) => TriggerPlace::OnFoot,
+        // No vehicle found: on foot only if the vehicle data says so too.
+        // SAFETY: the caller's.
+        Some((Seat::None, ..)) => match unsafe { in_vehicle(base) } {
+            Ok(false) => TriggerPlace::OnFoot,
+            Ok(true) => TriggerPlace::Unsure,
+            Err(Unknown { check, values }) => {
+                static LOGGED: AtomicU8 = AtomicU8::new(0);
+                let bit = 1 << check as u8;
+                if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                    tracing::warn!(
+                        "adaptive triggers: not sure whether the player is on foot, so Trigger strength counts meanwhile: {} ({})",
+                        check.text(),
+                        values
+                            .map(|(name, value)| format!("{name}={value:#x}"))
+                            .join(" "),
+                    );
+                }
+                TriggerPlace::Unsure
+            }
+        },
+        None => TriggerPlace::Unsure,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    Player,
+    Handle,
+    Tables,
+    Component,
+    AltComponent,
+    Vehicle,
+    AltVehicle,
+}
+
+impl Check {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Player => "the player is not a ped",
+            Self::Handle => "the player's handle is not a ped's",
+            Self::Tables => "the component tables cannot be read",
+            Self::Component => "the vehicle component cannot be read",
+            Self::AltComponent => "the second vehicle component cannot be read",
+            Self::Vehicle => "the vehicle component's vehicle is not one",
+            Self::AltVehicle => "the second vehicle component's vehicle is not one",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Unknown {
+    check: Check,
+    values: [(&'static str, u64); 3],
+}
+
+unsafe fn in_vehicle(base: usize) -> Result<bool, Unknown> {
+    let unknown = |check, values| Err(Unknown { check, values });
+    // SAFETY: `.data` globals of build 1.0.2.1, pointer-checked at every step.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        let kind = |entity: u64| {
+            if ptr_ok(entity) {
+                ((entity + 0x30) as *const u8).read()
+            } else {
+                0
+            }
+        };
+        if kind(player) != ENTITY_TYPE_PED {
+            return unknown(
+                Check::Player,
+                [
+                    ("player", player),
+                    ("type", kind(player).into()),
+                    ("expected", ENTITY_TYPE_PED.into()),
+                ],
+            );
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let ent_idx = (handle & INVALID_HANDLE_IDX) as usize;
+        if (handle & 0x003e_0000) != 0x0006_0000 || ent_idx >= 0x1_0000 {
+            return unknown(
+                Check::Handle,
+                [
+                    ("handle", handle.into()),
+                    ("type", u64::from((handle >> 17) & 0x1f)),
+                    ("index", ent_idx as u64),
+                ],
+            );
+        }
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        if !(PED_COMP_VEHICLE + 1..=0x400).contains(&stride) || !ptr_ok_u16(map) || !ptr_ok(pools) {
+            return unknown(
+                Check::Tables,
+                [("stride", stride as u64), ("map", map), ("pools", pools)],
+            );
+        }
+        let mut answer = Ok(false);
+        for (comp_id, flag, bit, vehicle, readable, sensible) in [
+            (
+                PED_COMP_VEHICLE,
+                0x10,
+                PED_IN_VEHICLE_BIT as u8,
+                0x898,
+                Check::Component,
+                Check::Vehicle,
+            ),
+            (
+                PED_COMP_VEH_ALT,
+                0xdb2,
+                1,
+                0xda0,
+                Check::AltComponent,
+                Check::AltVehicle,
+            ),
+        ] {
+            let slot = (map as *const u16)
+                .add(ent_idx * stride + comp_id)
+                .read_unaligned();
+            if slot == 0xffff {
+                continue;
+            }
+            let Some(comp) = ped_comp(base, handle, comp_id) else {
+                let pool = (pools + (comp_id * 16) as u64) as *const u64;
+                let (start, size) = (pool.read_unaligned(), pool.add(1).read_unaligned());
+                answer = answer.and(unknown(
+                    readable,
+                    [("slot", slot.into()), ("pool", start), ("size", size)],
+                ));
+                continue;
+            };
+            let flags = ((comp + flag) as *const u8).read();
+            let veh = ((comp + vehicle) as *const u64).read_unaligned();
+            if flags & bit == 0 || veh == 0 {
+                continue;
+            }
+            if kind(veh) == ENTITY_TYPE_VEHICLE {
+                return Ok(true);
+            }
+            answer = answer.and(unknown(
+                sensible,
+                [
+                    ("flags", flags.into()),
+                    ("vehicle", veh),
+                    ("type", kind(veh).into()),
+                ],
+            ));
+        }
+        answer
+    }
+}
+
+/// The seat, the vehicle's type and whether it is a wheelchair; `None` out of
+/// play.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool)> {
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        Some(match vehicle_ped_is_in(base, player, handle) {
+            None => (Seat::None, None, false),
+            Some(veh) if is_driver_of(base, veh, player) => {
+                let vt = vehicle_model_type(veh);
+                if vehicle_has_tag(base, veh, VEH_TAG_WHEELCHAIR) {
+                    (Seat::Passenger, vt, true)
+                } else {
+                    (
+                        classify_driver_seat(vt, || vehicle_has_tag(base, veh, VEH_TAG_DRONE)),
+                        vt,
+                        false,
+                    )
+                }
+            }
+            Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
+        })
+    }
+}
+
+fn seat_at(base: usize) -> Seat {
+    static LAST: AtomicU8 = AtomicU8::new(0);
+    static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
+    // SAFETY: `base` is 0 or the checked image of build 1.0.2.1.
+    let (seat, veh_type, wheelchair) = unsafe { seat_in(base) }.unwrap_or((Seat::None, None, false));
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
@@ -998,5 +1367,30 @@ mod tests {
             pools[VEH_COMP_TAGS * 2 + 1] = VEH_TAGS_BITSET_OFF + 4;
             assert!(!veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
         }
+    }
+
+    #[test]
+    fn wanted_stars_requires_matching_copy_within_0_to_6() {
+        for stars in 0..=6 {
+            assert_eq!(wanted_stars_of(Some((stars, stars))), Some(stars as u8));
+        }
+        assert_eq!(wanted_stars_of(Some((7, 7))), None);
+        assert_eq!(wanted_stars_of(Some((2, 3))), None);
+        assert_eq!(wanted_stars_of(None), None);
+    }
+
+    #[test]
+    fn weather_classification_covers_rain_storm_and_day_night_cycle() {
+        use crate::imu::WeatherMood;
+        assert_eq!(classify_weather_kind(0x54a6_9840, 0), Some(WeatherMood::Rain));
+        assert_eq!(classify_weather_kind(0x7c1c_4a13, 0), Some(WeatherMood::Storm));
+        assert_eq!(classify_weather_kind(0, 10), Some(WeatherMood::Storm));
+        assert_eq!(classify_weather_kind(0, 8), Some(WeatherMood::Rain));
+        assert_eq!(classify_weather_kind(0, 0), None);
+        assert_eq!(classify_time_of_day(2), WeatherMood::Night);
+        assert_eq!(classify_time_of_day(6), WeatherMood::Sunset);
+        assert_eq!(classify_time_of_day(12), WeatherMood::SunnyDay);
+        assert_eq!(classify_time_of_day(18), WeatherMood::Sunset);
+        assert_eq!(classify_time_of_day(22), WeatherMood::Night);
     }
 }

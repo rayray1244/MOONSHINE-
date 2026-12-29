@@ -398,6 +398,8 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
+    // SAFETY: image is mapped and no title thread has started yet.
+    unsafe { crate::scale::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     // The upscaler is optional. The GPU is required for CPU-addressed
     // textures, including the first water readback. Stop before spawn_main
     // with the original initialization error instead of aborting there.

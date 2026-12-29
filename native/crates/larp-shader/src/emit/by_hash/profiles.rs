@@ -9,6 +9,10 @@
     // --- Compute Shader Profiles ---
     (0x922e1d0ee1e19a85, OptProfile::NoHoist),
     (0x5cf00dc39042edaf, OptProfile::BalancedRemat),
+    (0x230256e20bfd61ab, OptProfile::BalancedSinkRematWide),
+    (0xe82463dae16a79ee, OptProfile::BalancedSinkRematWide),
+    (0x9d4962b03185c07b, OptProfile::BalancedSinkRematWide),
+    (0xc7feccae4e01e454, OptProfile::BalancedSinkRematWide),
     (0xbe6ce5d849d51127, OptProfile::BalancedSinkRemat),
     (0x6bb493a39685ddcc, OptProfile::AggressiveRemat),
     (0x919bafe017d59512, OptProfile::NoHoistWide),
@@ -37,6 +41,10 @@
 
     // --- Pixel & Paired Mesh Shader Profiles ---
     (0x48e74d16cbfa45e3, OptProfile::BalancedRematWide),
+    (0x612df2975f0911b8, OptProfile::BalancedRematWide),
+    (0x1702071f810bed34, OptProfile::BalancedRematWide),
+    (0x7bdefdfde461f6e3, OptProfile::BalancedSinkRematWide),
+    (0xc94c4c7b5775cc2b, OptProfile::BalancedSinkRematWide),
     (0xa944b2f732760372, OptProfile::BalancedRematWide),
     (0xe5a6ec7657990b89, OptProfile::NoHoistWide),
     (0x21e71a8255a23fba, OptProfile::NoHoist),

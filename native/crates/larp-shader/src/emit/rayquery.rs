@@ -233,7 +233,7 @@ impl<'a> Lower<'a> {
         let mut committed = Vec::new();
         self.cur = at;
         if extended {
-            committed = self.query_fields(at, rq, true);
+            committed = self.query_fields(at, rq, true).0;
             let view = self.view_index(s, site)?.0;
             committed.extend(self.matrix_and_corners(rq, hit, view));
         }
@@ -498,25 +498,25 @@ impl<'a> Lower<'a> {
             let v = inst.read(sites::ray_reg(r)).ok_or("an unread ray register")?;
             bits.push(self.i32_of(v)?);
         }
-        let tmin_bits = match site.tmin {
-            Tmin::Const(f) => self.s.m.i32(f.to_bits()),
+        let (tmin_bits, tmin) = match site.tmin {
+            Tmin::Const(f) => (self.s.m.i32(f.to_bits()), self.s.m.f32(f.to_bits())),
             Tmin::Reg { reg, .. } => {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread t min register")?;
-                self.i32_of(v)?
+                let b = self.i32_of(v)?;
+                (b, self.as_float(b))
             }
         };
         let clamp_tmin = !matches!(site.tmin, Tmin::Const(f) if !f.is_nan() && f >= 0.0 && !f.is_sign_negative());
-        bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
         Ok(Ray {
             target,
             tmax: x[0],
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
-            tmin: x[7],
+            tmin,
             clamp_tmin,
             // (as samples keep it: origin, direction, t min, t max)
-            ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
+            ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], tmin_bits, bits[0]],
             in_heap,
         })
     }
@@ -672,24 +672,27 @@ impl<'a> Lower<'a> {
     }
 
     /// The field registers' values from the query's getters (`committed`: the committed
-    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
-    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
+    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`, along
+    /// with the raw unshifted geometry index (avoiding a duplicate `GeometryIndex` query).
+    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> (Vec<V>, V) {
         let i32t = self.s.t.i32;
         // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
         // InstanceIndex, GeometryIndex, PrimitiveIndex)
         let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
         let mut out = Vec::with_capacity(ops.len());
+        let mut raw_geometry = None;
         for (slot, &(candidate, commit)) in ops.iter().enumerate() {
             let op = if committed { commit } else { candidate };
             let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, op, &[rq]);
             if slot == 3 {
+                raw_geometry = Some(v);
                 // (the geometry's word holds its index from bit 8)
                 let eight = self.s.m.i32(8);
                 v = self.s.m.bin(c, Bin::Shl, v, eight);
             }
             out.push(v);
         }
-        out
+        (out, raw_geometry.expect("slot 3 always emitted"))
     }
 
     /// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
@@ -746,7 +749,7 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             values.push((v, zero));
         }
-        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
+        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false).0) {
             regs.push(reg);
             values.push((v, zero));
         }
@@ -827,9 +830,8 @@ impl<'a> Lower<'a> {
         let t = self.s.op(at, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 200, &[rq]);
         let front = self.s.op(at, "rayQuery_StateScalar.i1", Attr::NoUnwind, i1, 192, &[rq]);
         let bary = needs_bary.then(|| self.query_barycentrics(at, rq, true));
-        let mut fields = self.query_fields(at, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(at, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 209, &[rq]);
+        let (mut fields, geometry) = self.query_fields(at, rq, true);
+        let need_sample_geometry = sites::counted() && s.site < SAMPLE_SITES;
         // (a site that gives extended fields: the matrix and the corners after the five)
         let at = if site.extended_fields() {
             let view = self.view_index(s, site)?.0;
@@ -851,24 +853,36 @@ impl<'a> Lower<'a> {
             };
             let t = join_phi(f32t, t, no_t);
             let front = join_phi(i1, front, fls);
-            let geometry = join_phi(i32t, geometry, zero);
+            let geometry = need_sample_geometry.then(|| join_phi(i32t, geometry, zero));
             let bary = bary.map(|[bi, bj]| [join_phi(f32t, bi, no_t), join_phi(f32t, bj, no_t)]);
             let fields: Vec<V> = fields.into_iter().map(|v| join_phi(i32t, v, zero)).collect();
             (t, front, geometry, bary, fields)
         } else {
-            (t, front, geometry, bary, fields)
+            (t, front, need_sample_geometry.then_some(geometry), bary, fields)
         };
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+        let mut values = vec![(hit, fls), (t, no_t), (front, fls)];
+        if let Some(geometry) = geometry {
+            values.push((geometry, zero));
+        }
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
-        let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
-        let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = if guarded {
-            out[4 + 2 * usize::from(needs_bary)..].to_vec()
+        let (hit, t, front) = (out[0], self.as_int(out[1]), out[2]);
+        let mut idx = 3;
+        let geometry = if need_sample_geometry {
+            let g = out[idx];
+            idx += 1;
+            Some(g)
         } else {
-            out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect()
+            None
+        };
+        let bary: Vec<V> = out[idx..idx + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
+        idx += 2 * usize::from(needs_bary);
+        let fields: Vec<V> = if guarded {
+            out[idx..].to_vec()
+        } else {
+            out[idx..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect()
         };
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
@@ -906,7 +920,7 @@ impl<'a> Lower<'a> {
             self.body_count(count, s, 3);
             self.s.m.terminate(count, Term::Br(after));
             self.cur = after;
-            if s.site < SAMPLE_SITES {
+            if let Some(geometry) = geometry {
                 let front = self.s.m.cast(after, Cast::ZExt, front, i32t);
                 let [index, id, primitive] = [fields[2], fields[0], fields[4]];
                 let geometry = self.s.m.select(after, hit, geometry, zero);
@@ -1046,11 +1060,36 @@ fn emit_ray_valid(
     } else {
         tmin
     };
-    let lo = order_key(s, c, clamped_tmin);
-    let hi = order_key(s, c, tmax);
-    let in_order = s.m.cmp(c, pred::SLE, lo, hi);
-    let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
-    let mut valid = s.m.bin(c, Bin::And, ordered, in_order);
+    let mut valid = if !clamp_tmin
+        && let Some(tmin_f) = s.m.float_k(clamped_tmin)
+        && !tmin_f.is_nan()
+        && !tmin_f.is_sign_negative()
+    {
+        // Fast bit-exact range check for constant non-negative `tmin` (including `Tmin::Const(0.0)`):
+        // handles subnormals, -0.0, +inf, and all NaN payloads identically to `order_key` even under FTZ.
+        let i32t = s.t.i32;
+        let tb = s.m.cast(c, Cast::Bitcast, tmax, i32t);
+        let c_bits = tmin_f.to_bits();
+        const POS_INF_BITS: u32 = 0x7f80_0000;
+        if c_bits == 0 {
+            let max_ok = s.m.i32(POS_INF_BITS);
+            let neg_zero = s.m.i32((-0.0_f32).to_bits());
+            let nonneg = s.m.cmp(c, pred::IULE, tb, max_ok);
+            let is_neg_zero = s.m.cmp(c, pred::EQ, tb, neg_zero);
+            s.m.bin(c, Bin::Or, nonneg, is_neg_zero)
+        } else {
+            let lo_bits = s.m.i32(c_bits);
+            let span = s.m.i32(POS_INF_BITS - c_bits);
+            let delta = s.m.bin(c, Bin::Sub, tb, lo_bits);
+            s.m.cmp(c, pred::IULE, delta, span)
+        }
+    } else {
+        let lo = order_key(s, c, clamped_tmin);
+        let hi = order_key(s, c, tmax);
+        let in_order = s.m.cmp(c, pred::SLE, lo, hi);
+        let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
+        s.m.bin(c, Bin::And, ordered, in_order)
+    };
     for &v in origin.iter().chain(&direction) {
         let ordered = s.m.cmp(c, pred::ORD, v, v);
         valid = s.m.bin(c, Bin::And, valid, ordered);
@@ -1096,12 +1135,15 @@ mod ray_valid_tests {
                     constants = values.len();
                     return;
                 }
+                (12, 2) if ops[2] == Bin::Sub as u64 => read(0).wrapping_sub(read(1)),
                 (12, 2) if ops[2] == Bin::And as u64 => read(0) & read(1),
+                (12, 2) if ops[2] == Bin::Or as u64 => read(0) | read(1),
                 (12, 2) if ops[2] == Bin::Xor as u64 => read(0) ^ read(1),
                 (12, 2) if ops[2] == Bin::AShr as u64 => ((read(0) as i32) >> (read(1) & 31)) as u32,
                 (12, 3) if ops[2] == Cast::Bitcast as u64 => read(0),
                 (12, 28) if ops[2] == u64::from(pred::EQ) => u32::from(read(0) == read(1)),
                 (12, 28) if ops[2] == u64::from(pred::IULT) => u32::from(read(0) < read(1)),
+                (12, 28) if ops[2] == u64::from(pred::IULE) => u32::from(read(0) <= read(1)),
                 (12, 28) if ops[2] == u64::from(pred::IUGE) => u32::from(read(0) >= read(1)),
                 (12, 28) if ops[2] == u64::from(pred::SLE) => u32::from((read(0) as i32) <= (read(1) as i32)),
                 (12, 28) if ops[2] == u64::from(pred::OGT) => u32::from(f(0) > f(1)),
@@ -1221,6 +1263,73 @@ mod ray_valid_tests {
             assert_eq!(run(ftz_mode, POS_ZERO, false, ONE, QNAN, ONE).0, 0);
             assert_eq!(run(ftz_mode, POS_ZERO, false, ONE, POS_ZERO, QNAN).0, 0);
         }
+    }
+
+    #[test]
+    fn emit_ray_valid_const_tmin_fast_path_matches_ieee_and_cuts_instructions() {
+        let tmins = [
+            0.0f32.to_bits(),
+            0x0000_0001u32, // min pos subnormal
+            1e-4f32.to_bits(),
+            1.0f32.to_bits(),
+            f32::INFINITY.to_bits(),
+        ];
+        let tmaxs = [
+            f32::NEG_INFINITY.to_bits(),
+            (-1.0f32).to_bits(),
+            0x8000_0001u32, // -min subnormal
+            (-0.0f32).to_bits(),
+            0.0f32.to_bits(),
+            0x0000_0001u32, // +min subnormal
+            0x0000_0002u32,
+            1e-4f32.to_bits(),
+            1.0f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            0x7f80_0001u32, // +sNaN
+            0x7fc0_0000u32, // +qNaN
+            0xffc0_0000u32, // -qNaN
+        ];
+        for ftz_mode in [false, true] {
+            for &tmin in &tmins {
+                for &tmax in &tmaxs {
+                    let (a, b) = (f32::from_bits(tmin), f32::from_bits(tmax));
+                    let expected = u32::from(!a.is_nan() && !b.is_nan() && a <= b);
+                    let (got, out_tmin) = eval(ftz_mode, |s, c| {
+                        let z = s.m.f32(0);
+                        let origin = [z, z, z];
+                        let dir = [s.m.f32(1.0f32.to_bits()), z, z];
+                        let tmin_v = s.m.f32(tmin);
+                        let tmax_v = s.m.f32(tmax);
+                        emit_ray_valid(s, c, tmin_v, false, tmax_v, origin, dir)
+                    });
+                    assert_eq!(got, expected, "ftz={ftz_mode} tmin={tmin:#010x} tmax={tmax:#010x}");
+                    assert_eq!(out_tmin, tmin);
+                }
+            }
+        }
+        // Verify constant non-negative tmin emits far fewer instructions than dynamic order_key.
+        let count_insts = |tmin_const: bool| {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let z = s.m.f32(0);
+            let tmin = if tmin_const {
+                z
+            } else {
+                let h = s.user_data_handle();
+                let k0 = s.m.i32(0);
+                let r = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+                let x = s.m.extract(b, r, 0);
+                s.m.cast(b, Cast::Bitcast, x, s.t.f32)
+            };
+            let (valid, _) = emit_ray_valid(&mut s, b, tmin, false, z, [z; 3], [z; 3]);
+            match valid {
+                V::Inst(id) => id as usize,
+                _ => 0,
+            }
+        };
+        let const_n = count_insts(true);
+        let dyn_n = count_insts(false);
+        assert!(const_n + 10 < dyn_n, "expected const tmin=0.0 ({const_n}) << dynamic ({dyn_n})");
     }
 }
 #[cfg(test)]

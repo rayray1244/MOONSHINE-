@@ -30,11 +30,12 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The v0.9.1 shader pack with the seven local shadow programs of Vodka Continued 1.0.2.
+// The v0.10.0 shader pack with promoted 6d7fe7745ab9c6d8.compute, d4f7cbbbf181e452.pixel,
+// 7168dd781ca7efb9.compute, 71883e40620a567a.compute, df11dcd012cd7382.compute and lossless 4K opts.
 // Pin one digest over the sorted release manifest (name, NUL, binary SHA-256), including
 // the guarded variant. Regenerate with bundled_shader_fingerprint when shipping changed
 // replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "dc7d4d6f8fdb71c46e81fb90b59b9990cb047845aab3dc2d5834d62ee84bddb9";
+const SHADER_PACK_SHA256: &str = "20fb648c61dc4cd521bc610d673e74f017d3a97bb7d772adf5e17cf4d7445528";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -101,21 +102,37 @@ macro_rules! promoted_sidecars {
     (@file $name:expr) => {
         ($name, include_bytes!(concat!("../../../shaders/replace/", $name)))
     };
-    ($($stem:literal),+ $(,)?) => {
-        &[$(
-            promoted_sidecars!(@file concat!($stem, ".cbvs")),
-            promoted_sidecars!(@file concat!($stem, ".srvs")),
-            promoted_sidecars!(@file concat!($stem, ".tsrvs")),
-            promoted_sidecars!(@file concat!($stem, ".tuavs")),
-        )+]
+    (full: [$($full:literal),* $(,)?], no_tuavs: [$($no_tuavs:literal),* $(,)?] $(,)?) => {
+        &[
+            $(
+                promoted_sidecars!(@file concat!($full, ".cbvs")),
+                promoted_sidecars!(@file concat!($full, ".srvs")),
+                promoted_sidecars!(@file concat!($full, ".tsrvs")),
+                promoted_sidecars!(@file concat!($full, ".tuavs")),
+            )*
+            $(
+                promoted_sidecars!(@file concat!($no_tuavs, ".cbvs")),
+                promoted_sidecars!(@file concat!($no_tuavs, ".srvs")),
+                promoted_sidecars!(@file concat!($no_tuavs, ".tsrvs")),
+            )*
+        ]
     };
 }
 
 const PROMOTED_SIDECARS: &[(&str, &[u8])] = promoted_sidecars!(
-    "2dc364df5d3278b8.compute",
-    "34fb51b8a0312e82.compute",
-    "940c2635dc1312f4.compute",
-    "f0c91b4d2578f5bf.compute",
+    full: [
+        "2dc364df5d3278b8.compute",
+        "34fb51b8a0312e82.compute",
+        "6d7fe7745ab9c6d8.compute",
+        "7168dd781ca7efb9.compute",
+        "71883e40620a567a.compute",
+        "940c2635dc1312f4.compute",
+        "df11dcd012cd7382.compute",
+        "f0c91b4d2578f5bf.compute",
+    ],
+    no_tuavs: [
+        "d4f7cbbbf181e452.pixel",
+    ],
 );
 
 fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
@@ -170,6 +187,12 @@ fn compare_cores(selected: &Path, sibling: &Path, launcher_build: &'static str) 
             && crate::config::validate_path("larpExe", sibling).is_ok()
             && installed_build_id(candidate).as_deref() == Some(launcher_build)
     }).map(|_| sibling.to_owned());
+    // Only flag a core mismatch for known pre-v0.9.0 8-bit tile runtimes or when
+    // a verified sibling from this launcher's build exists at another path.
+    // Compatible MOONSHINE 9-bit cores built independently must not show a false banner.
+    if !is_known_old_runtime(&selected_build) && bundled.is_none() {
+        return None;
+    }
     Some(CoreMismatch { launcher_build, selected_build, selected: selected.to_owned(), bundled })
 }
 
@@ -180,6 +203,10 @@ const KNOWN_OLD_RUNTIMES: &[(&str, &str)] = &[
     ("7fc1ea06e380-20261219040349", "v0.8.0"),
     ("da4549a76632-20261219050901", "v0.8.1"),
 ];
+
+fn is_known_old_runtime(id: &str) -> bool {
+    KNOWN_OLD_RUNTIMES.iter().any(|(known, _)| *known == id)
+}
 
 /// Whether the selected runtime comes from the same build as this launcher,
 /// which embeds the declarations it may restore.
@@ -233,8 +260,8 @@ impl SidecarRepair {
         match self {
             Self::Nothing | Self::Restored(_) => None,
             Self::OtherRuntime(runtime) => Some(format!(
-                ". Missing declarations were not restored because the selected vodka-continued.exe is {} and this launcher is build {}. \
-                 Select vodka-continued.exe and shader-replace from the same release as this launcher.",
+                ". Missing declarations were not restored because the selected moonshine.exe is {} and this launcher is build {}. \
+                 Select moonshine.exe and shader-replace from the same release as this launcher.",
                 runtime.describe(),
                 env!("VODKA_BUILD_ID"),
             )),
@@ -358,15 +385,18 @@ fn shader_pack_issue(
             let pack = format!("shader-replace matches launcher build {launcher_build} (9-bit wide-tile format).");
             let (status, detail) = match runtime {
                 SelectedRuntime::Paired => return None,
-                SelectedRuntime::Unpaired(Some(_)) => (Status::Bad, format!(
-                    "{pack} The selected vodka-continued.exe is {}. Mixing tile formats across releases causes horizontal \
-                     shadow striping and broken lighting. Select vodka-continued.exe and shader-replace from the same release.",
+                SelectedRuntime::Unpaired(Some(ref id)) if is_known_old_runtime(id) => (Status::Bad, format!(
+                    "{pack} The selected moonshine.exe is {}. Mixing tile formats across releases causes horizontal \
+                     shadow striping and broken lighting. Select moonshine.exe and shader-replace from the same release.",
                     runtime.describe()
                 )),
+                // Compatible MOONSHINE 9-bit cores (stamped builds outside KNOWN_OLD_RUNTIMES)
+                // share the 9-bit wide-tile format — never emit a false Status::Bad mismatch.
+                SelectedRuntime::Unpaired(Some(_)) => return None,
                 SelectedRuntime::Unpaired(None) => (Status::Warn, format!(
-                    "{pack} The selected vodka-continued.exe has no matching release stamp (custom/dev build). \
+                    "{pack} The selected moonshine.exe has no matching release stamp (custom/dev build). \
                      A core based on v0.8.1 or older causes horizontal shadow striping with this pack. \
-                     If shadows or lighting look wrong, restore the official vodka-continued.exe from this release."
+                     If shadows or lighting look wrong, restore the official moonshine.exe from this release."
                 )),
             };
             return Some(Check::new("shaders", "Shader replacements", status, detail));
@@ -900,11 +930,11 @@ mod shared_tests {
                 skipped.push(name);
             }
         }
-        assert_eq!(skipped.len(), 16);
+        assert_eq!(skipped.len(), PROMOTED_SIDECARS.len());
         assert_eq!(shaders::check_shader_replace(&config, temp.path()).status, Status::Warn);
         let paired = || SelectedRuntime::Paired;
         let repair = restore_promoted_sidecars_checked(&dir, PROMOTED_SIDECARS, SHADER_PACK_SHA256, paired);
-        assert_eq!(repair, SidecarRepair::Restored(16));
+        assert_eq!(repair, SidecarRepair::Restored(PROMOTED_SIDECARS.len()));
         let check = check_shader_replace(&config, temp.path());
         assert_eq!(check.status, Status::Ok, "{}", check.detail);
         assert_eq!(bundled_fingerprint(&dir).unwrap(), SHADER_PACK_SHA256);
@@ -999,8 +1029,8 @@ mod shared_tests {
         let dir = temp.path().join("shader-replace");
         let expected = fixture_pack(&dir);
         let removed = remove_sidecars(&dir);
-        assert_eq!(removed.len(), 16);
-        assert_eq!(repair(&dir, &expected, SelectedRuntime::Paired), SidecarRepair::Restored(16));
+        assert_eq!(removed.len(), PROMOTED_SIDECARS.len());
+        assert_eq!(repair(&dir, &expected, SelectedRuntime::Paired), SidecarRepair::Restored(PROMOTED_SIDECARS.len()));
         for name in removed {
             assert_eq!(fs::read(dir.join(name)).unwrap(), embedded(name).unwrap());
         }
@@ -1154,6 +1184,13 @@ mod shared_tests {
         assert_eq!(offer.bundled.as_ref(), Some(&sibling));
         stamp(&selected, CURRENT);
         assert!(check().is_none());
+        // A compatible 9-bit MOONSHINE core (not in KNOWN_OLD_RUNTIMES) living beside
+        // the launcher does not trigger a false mismatch banner when no newer sibling exists.
+        const COMPAT_9BIT: &str = "abcdef123456-20261228010203";
+        stamp(&sibling, COMPAT_9BIT);
+        assert!(compare_cores(&sibling, &temp.path().join("./vodka-continued.exe"), CURRENT).is_none());
+        stamp(&selected, COMPAT_9BIT);
+        assert!(check().is_none());
     }
 
     #[test]
@@ -1253,27 +1290,30 @@ mod shared_tests {
         let check = |runtime| shader_pack_issue(Ok(SHADER_PACK_SHA256.to_owned()), launcher, || runtime);
         assert!(check(Some(SelectedRuntime::Paired)).is_none());
         assert!(check(None).is_none());
+        // Pre-v0.9.0 8-bit tile runtimes emit Status::Bad.
         for (id, version) in [
+            ("88d765f72692-20261211220843", "v0.6.0"),
             ("7fc1ea06e380-20261219040349", "v0.8.0"),
             ("da4549a76632-20261219050901", "v0.8.1"),
-            ("abcdef123456-20261214000000", "build"),
         ] {
             let issue = check(Some(SelectedRuntime::of(Some(id.to_owned()), launcher))).unwrap();
             assert_eq!(issue.status, Status::Bad);
             assert!(issue.fix.is_none());
-            for term in [launcher, version, id, "9-bit", "horizontal shadow striping", "same release"] {
+            for term in [launcher, version, id, "9-bit", "horizontal shadow striping", "same release", "moonshine.exe"] {
                 assert!(issue.detail.contains(term), "{}", issue.detail);
             }
         }
+        // Compatible MOONSHINE 9-bit cores (not in KNOWN_OLD_RUNTIMES) must not emit Status::Bad.
+        assert!(check(Some(SelectedRuntime::of(Some("abcdef123456-20261228000000".to_owned()), launcher))).is_none());
         let temp = tempfile::tempdir().unwrap();
-        let exe = temp.path().join("vodka-continued.exe");
+        let exe = temp.path().join("moonshine.exe");
         for bytes in ["MZ", "MZ\0VODKA-BUILD-ID:dev;"] {
             fs::write(&exe, bytes).unwrap();
             let runtime = SelectedRuntime::of(crate::updater::installed_build_id(&exe), launcher);
             let issue = check(Some(runtime)).unwrap();
             assert_eq!(issue.status, Status::Warn);
             assert!(issue.fix.is_none());
-            for term in [launcher, "custom/dev", "v0.8.1 or older", "horizontal shadow striping", "official vodka-continued.exe"] {
+            for term in [launcher, "custom/dev", "v0.8.1 or older", "horizontal shadow striping", "official moonshine.exe"] {
                 assert!(issue.detail.contains(term), "{}", issue.detail);
             }
         }

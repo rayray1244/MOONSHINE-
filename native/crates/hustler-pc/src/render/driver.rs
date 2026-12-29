@@ -164,6 +164,8 @@ pub(super) fn files() -> Vec<String> {
 const WINDOWS: &str = r"D3DSCache\";
 const AMD: &str = r"AMD\DxcCache\";
 const AMD_PREFIX: &str = "amd-";
+const NVIDIA: &str = r"NVIDIA\DXCache\";
+const NVIDIA_PREFIX: &str = "nv-";
 /// So much memory has to be left for the game and everybody else.
 const FOR_THE_GAME: u64 = 12 << 30;
 
@@ -202,13 +204,13 @@ fn local() -> Option<PathBuf> {
 /// Files containing the finished code for a program. The driver owns them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Place {
-    /// Windows cache folder, or amd- followed by the program number.
+    /// Windows cache folder, `amd-` followed by the program number, or read-only `nv-` fallback for `NVIDIA\DXCache\<hex>.nvph`.
     pub name: String,
-    /// Windows file creation time or the identity of the AMD archive set.
+    /// Windows/NVIDIA file creation time or the identity of the AMD archive set.
     pub made: u64,
     /// Total size when preparation completed.
     pub bytes: u64,
-    /// AMD archives in deterministic filename order. Windows has a single file.
+    /// AMD archives in deterministic filename order. Windows and NVIDIA fallback have a single file.
     pub sizes: Vec<u64>,
 }
 
@@ -229,12 +231,46 @@ impl Place {
             }
             return Self::of_amd(local, program);
         }
-        let folder = names.iter().find_map(|name| name.strip_prefix(WINDOWS)?.split_once('\\')?.0.into()).filter(|name: &&str| number(name))?;
-        Self::now(local, folder)
+        if let Some(folder) = names.iter().find_map(|name| name.strip_prefix(WINDOWS)?.split_once('\\')?.0.into()).filter(|name: &&str| number(name))
+            && let Some(place) = Self::now(local, folder)
+        {
+            return Some(place);
+        }
+        // On NVIDIA R615+ / Blackwell drivers on Win11 26200+, D3DSCache\<hex>\ has no `_VEN_*.dxcache`
+        // and all compiled SASS lives in `NVIDIA\DXCache\<hex>.nvph`. Track it read-only so Finished,
+        // Ready, and read_ahead work without ever deleting the driver cache.
+        Self::of_nvidia(local, names)
     }
 
     fn now(local: &Path, folder: &str) -> Option<Place> {
         Self::file(local, folder).map(|(_, file)| Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len(), sizes: Vec::new() })
+    }
+
+    fn nvidia_stem(name: &str) -> Option<&str> {
+        name.strip_prefix(NVIDIA)?.strip_suffix(".nvph").filter(|stem| number(stem))
+    }
+
+    fn nvidia_file(local: &Path, stem: &str) -> Option<(PathBuf, std::fs::Metadata)> {
+        if !number(stem) {
+            return None;
+        }
+        let path = local.join(NVIDIA).join(format!("{stem}.nvph"));
+        let meta = std::fs::metadata(&path).ok()?;
+        (meta.is_file() && meta.len() > 0).then_some((path, meta))
+    }
+
+    fn of_nvidia_file(local: &Path, stem: &str) -> Option<Place> {
+        let (_, meta) = Self::nvidia_file(local, stem)?;
+        Some(Place { name: format!("{NVIDIA_PREFIX}{stem}"), made: meta.creation_time(), bytes: meta.len(), sizes: Vec::new() })
+    }
+
+    fn of_nvidia(local: &Path, names: &[String]) -> Option<Place> {
+        names
+            .iter()
+            .filter_map(|name| Self::nvidia_stem(name))
+            .filter_map(|stem| Self::nvidia_file(local, stem).map(|(_, meta)| (meta.len(), stem, meta.creation_time())))
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+            .map(|(bytes, stem, made)| Place { name: format!("{NVIDIA_PREFIX}{stem}"), made, bytes, sizes: Vec::new() })
     }
 
     fn primary(name: &str) -> Option<&str> {
@@ -274,6 +310,19 @@ impl Place {
 
     pub(super) fn is_amd(&self) -> bool {
         self.name.strip_prefix(AMD_PREFIX).is_some_and(number)
+    }
+
+    /// Read-only `NVIDIA\DXCache\<hex>.nvph` fallback tracked when `D3DSCache` has no `_VEN_` file.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn is_nvidia_dxcache(&self) -> bool {
+        self.name.strip_prefix(NVIDIA_PREFIX).is_some_and(number)
+    }
+
+    /// Only a verified Windows `D3DSCache` `_VEN_` file holds a second copy of SASS that makes
+    /// deleting `NVIDIA\DXCache\*.nvph` safe. An NVIDIA `DXCache` fallback or AMD archive is
+    /// explicitly non-deletable.
+    pub(super) fn can_forget_driver_cache(&self) -> bool {
+        number(&self.name)
     }
 
     /// The completion index can outlive a readiness marker or executable.
@@ -325,8 +374,17 @@ impl Place {
     /// needs the memory. The driver looks a program up in hundreds of small reads, and a draw waits for that when it is one no run has drawn with before.
     /// So many bytes; none: there is too little memory.
     pub(super) fn read_ahead(&self) -> std::io::Result<Option<u64>> {
-        let file = local().and_then(|local| Self::file(&local, &self.name)).ok_or(std::io::ErrorKind::NotFound)?.0;
-        read_through(&file, free_memory().saturating_sub(FOR_THE_GAME))
+        let local = local().ok_or(std::io::ErrorKind::NotFound)?;
+        self.read_ahead_in(&local, free_memory().saturating_sub(FOR_THE_GAME))
+    }
+
+    fn read_ahead_in(&self, local: &Path, most: u64) -> std::io::Result<Option<u64>> {
+        let file = match self.name.strip_prefix(NVIDIA_PREFIX) {
+            Some(stem) => Self::nvidia_file(local, stem).map(|(path, _)| path),
+            None => Self::file(local, &self.name).map(|(path, _)| path),
+        }
+        .ok_or(std::io::ErrorKind::NotFound)?;
+        read_through(&file, most)
     }
 
     /// It cannot have the finished code of so many pipelines: each takes some nine thousand bytes there.
@@ -342,8 +400,11 @@ impl Place {
     fn is_in(&self, local: &Path) -> bool {
         let now = match self.name.strip_prefix(AMD_PREFIX) {
             Some(program) => Self::of_amd(local, program),
-            None if number(&self.name) => Self::now(local, &self.name),
-            None => None,
+            None => match self.name.strip_prefix(NVIDIA_PREFIX) {
+                Some(stem) => Self::of_nvidia_file(local, stem),
+                None if number(&self.name) => Self::now(local, &self.name),
+                None => None,
+            },
         };
         now.is_some_and(|now| now.covers(self))
     }
@@ -388,10 +449,20 @@ fn of_program(name: &str) -> Option<&str> {
     name.strip_prefix(r"NVIDIA\DXCache\")?.strip_suffix(".nvph").is_some_and(number).then_some(name)
 }
 
-/// Deletes what the driver kept by itself for a program that compiled everything and has ended: `names` as [`files`] said them there. How many
-/// bytes that were.
-pub(super) fn forget(names: &[String]) -> u64 {
-    local().map_or(0, |local| forget_in(&local, names))
+/// Deletes `NVIDIA\DXCache\*.nvph` files ONLY when `made > 0` and `place` is a verified Windows
+/// `D3DSCache` `_VEN_` cache large enough to hold the compiled pipelines. Never deletes anything
+/// when `place` is `None`, an NVIDIA `DXCache` read-only fallback (`nv-*`), an AMD archive (`amd-*`),
+/// or when zero pipelines were compiled (`made == 0`).
+pub(super) fn forget_for(names: &[String], place: Option<&Place>, made: usize) -> u64 {
+    local().map_or(0, |local| forget_for_in(&local, names, place, made))
+}
+
+fn forget_for_in(local: &Path, names: &[String], place: Option<&Place>, made: usize) -> u64 {
+    let Some(place) = place else { return 0 };
+    if made == 0 || !place.can_forget_driver_cache() || place.too_small_for(made) {
+        return 0;
+    }
+    forget_in(local, names)
 }
 
 fn forget_in(local: &Path, names: &[String]) -> u64 {
@@ -562,5 +633,66 @@ mod tests {
         println!("its own threads took {:?} until now; {looks} looks", behind());
         assert!(looks > 5);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// On Blackwell / NVIDIA R615+ drivers where `D3DSCache` has no `_VEN_*.dxcache`, `Place::among`
+    /// falls back to the read-only `NVIDIA\DXCache\<hex>.nvph` file, supports `is_in` and `read_ahead`,
+    /// and is NEVER deleted by `forget_for`.
+    #[test]
+    fn nvidia_dxcache_fallback_is_tracked_read_ahead_and_never_deleted() {
+        let local = crate::render::compiled::tests::folder("place-nvidia-fallback");
+        let nv_dir = local.join(NVIDIA);
+        let win_dir = local.join(r"D3DSCache\5b2c7ac7e4c6900b");
+        std::fs::create_dir_all(&nv_dir).unwrap();
+        std::fs::create_dir_all(&win_dir).unwrap();
+        // Only a non-VEN file in D3DSCache (Blackwell Win11 26200 layout).
+        std::fs::write(win_dir.join("F4EB.dxcache"), vec![1; 4096]).unwrap();
+        let small_nv = r"NVIDIA\DXCache\0002a91a6a9d96db.nvph";
+        let big_nv = r"NVIDIA\DXCache\7c2aa91a6a9d96db.nvph";
+        std::fs::write(local.join(small_nv), vec![2; 2048]).unwrap();
+        std::fs::write(local.join(big_nv), vec![3; 8192]).unwrap();
+        let names = [
+            small_nv.to_owned(),
+            big_nv.to_owned(),
+            r"D3DSCache\5b2c7ac7e4c6900b\F4EB.dxcache-shm".to_owned(),
+        ];
+
+        // Picks the largest NVIDIA DXCache .nvph file as a read-only fallback.
+        let place = Place::among_in(&local, &names, false).expect("nvidia fallback place");
+        assert_eq!((&*place.name, place.bytes), ("nv-7c2aa91a6a9d96db", 8192));
+        assert!(place.is_nvidia_dxcache() && !place.is_amd() && !place.can_forget_driver_cache());
+        assert!(place.is_in(&local));
+        assert_eq!(place.read_ahead_in(&local, 1 << 20).unwrap(), Some(8192));
+        assert_eq!(place.read_ahead_in(&local, 1024).unwrap(), None);
+
+        // AMD lookup must never match NVIDIA DXCache fallback.
+        assert_eq!(Place::among_in(&local, &names, true), None);
+
+        // forget_for MUST NEVER delete the .nvph files when place is None, nv-* fallback, made == 0, or D3DSCache is too small.
+        assert_eq!(forget_for_in(&local, &names, None, 50_000), 0);
+        assert_eq!(forget_for_in(&local, &names, Some(&place), 50_000), 0);
+        assert_eq!(forget_for_in(&local, &names, Some(&place), 0), 0);
+        assert!(local.join(big_nv).exists() && local.join(small_nv).exists());
+
+        // Growing keeps validity; shrinking or deletion invalidates.
+        std::fs::write(local.join(big_nv), vec![3; 10_000]).unwrap();
+        assert!(place.is_in(&local));
+        std::fs::write(local.join(big_nv), vec![3; 4096]).unwrap();
+        assert!(!place.is_in(&local));
+
+        // Once a real Windows D3DSCache `_VEN_` file exists, it takes priority over the nv-* fallback.
+        std::fs::write(win_dir.join("6F75_VEN_10DE&DEV_2F04.dxcache"), vec![4; 4096]).unwrap();
+        let win_place = Place::among_in(&local, &names, false).expect("windows place");
+        assert_eq!(&*win_place.name, "5b2c7ac7e4c6900b");
+        assert!(win_place.can_forget_driver_cache() && !win_place.is_nvidia_dxcache());
+        // Still refused if made == 0 or if D3DSCache file is too small for the compiled pipeline count.
+        assert_eq!(forget_for_in(&local, &names, Some(&win_place), 0), 0);
+        assert_eq!(forget_for_in(&local, &names, Some(&win_place), 2000), 0);
+        assert!(local.join(big_nv).exists());
+        // Allowed ONLY when a verified D3DSCache `_VEN_` file is big enough and made > 0.
+        assert_eq!(forget_for_in(&local, &names, Some(&win_place), 500), 2048 + 4096);
+        assert!(!local.join(big_nv).exists() && !local.join(small_nv).exists());
+
+        let _ = std::fs::remove_dir_all(&local);
     }
 }

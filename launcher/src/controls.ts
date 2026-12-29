@@ -169,8 +169,8 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dsHaptics',
-    label: 'DualSense Haptics (USB)',
-    description: 'Connect by USB for detailed vibration effects.',
+    label: 'DualSense HD Haptics',
+    description: 'Detailed DualSense vibration over USB or Bluetooth.',
     control: 'toggle',
   },
   {

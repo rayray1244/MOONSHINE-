@@ -556,6 +556,7 @@ struct Output {
     motors: (u16, u16),
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
+    led_brightness: super::imu::LedBrightness,
     audio: PadAudio,
     /// The player lights: `None` while they are the normal ones.
     player: Option<u8>,
@@ -598,8 +599,16 @@ impl Told {
     /// The report that tells `next`.
     fn report(&self, pad: Sony, bluetooth: bool, len: usize, next: &Output) -> Vec<u8> {
         let triggers = resolve_trigger_transition(self.pad.triggers, next.triggers);
-        let mut report =
-            rumble_report_with_lightbar(pad, bluetooth, len, next.motors.0, next.motors.1, triggers, next.lightbar);
+        let mut report = rumble_report_with_lightbar_and_brightness(
+            pad,
+            bluetooth,
+            len,
+            next.motors.0,
+            next.motors.1,
+            triggers,
+            next.lightbar,
+            next.led_brightness,
+        );
         set_audio(pad, bluetooth, &mut report, next.audio);
         if let Some(lights) = player_lights_in_report(next.player, self.pad.player, next.lightbar.is_some()) {
             set_player_lights(pad, bluetooth, &mut report, lights);
@@ -626,6 +635,7 @@ impl Told {
                 right: trigger(self.pad.triggers.right, next.triggers.right),
             },
             lightbar: next.lightbar.or(self.pad.lightbar),
+            led_brightness: next.led_brightness,
             audio: next.audio.unconfirmed(self.pad.audio),
             player: next.player.or(self.pad.player),
         };
@@ -747,8 +757,8 @@ pub(super) fn set_live_lightbar(spec: Option<&str>) {
 }
 
 /// The F10 menu's Light Bar Color, or the player's character's where chosen.
-fn chosen_lightbar() -> Option<[u8; 3]> {
-    chosen_for(character_colour()).or_else(|| colour_of(ControllerOption::LightBarColor))
+fn chosen_lightbar(elapsed: std::time::Duration) -> Option<[u8; 3]> {
+    chosen_for(character_colour(), elapsed).or_else(|| colour_of(ControllerOption::LightBarColor, elapsed))
 }
 
 /// The character's own colour option, where one is chosen.
@@ -762,9 +772,15 @@ fn character_colour() -> Option<ControllerOption> {
     super::seat::now().character.map(option)
 }
 
+#[cfg(not(test))]
+fn current_weather_mood() -> super::imu::WeatherMood {
+    super::seat::now().weather.unwrap_or_default()
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_CHARACTER: std::cell::Cell<Option<ControllerOption>> = const { std::cell::Cell::new(None) };
+    static TEST_WEATHER: std::cell::Cell<super::imu::WeatherMood> = const { std::cell::Cell::new(super::imu::WeatherMood::SunnyDay) };
 }
 
 #[cfg(test)]
@@ -772,11 +788,16 @@ fn character_colour() -> Option<ControllerOption> {
     TEST_CHARACTER.get()
 }
 
-fn chosen_for(option: Option<ControllerOption>) -> Option<[u8; 3]> {
-    colour_of(option?)
+#[cfg(test)]
+fn current_weather_mood() -> super::imu::WeatherMood {
+    TEST_WEATHER.get()
 }
 
-fn colour_of(option: ControllerOption) -> Option<[u8; 3]> {
+fn chosen_for(option: Option<ControllerOption>, elapsed: std::time::Duration) -> Option<[u8; 3]> {
+    colour_of(option?, elapsed)
+}
+
+fn colour_of(option: ControllerOption, elapsed: std::time::Duration) -> Option<[u8; 3]> {
     Some(match super::options::chosen(option)?.round() as u8 {
         1 => [0x00, 0x00, 0xFF],
         2 => title_presets::LIGHTBAR_RED,
@@ -785,6 +806,10 @@ fn colour_of(option: ControllerOption) -> Option<[u8; 3]> {
         5 => [0x00, 0xFF, 0x00],
         6 => [0x80, 0x00, 0xFF],
         7 => title_presets::LIGHTBAR_WHITE,
+        8 if option == ControllerOption::LightBarColor => {
+            super::imu::battery_lightbar_rgb(super::imu::telemetry(), elapsed)
+        }
+        9 if option == ControllerOption::LightBarColor => current_weather_mood().lightbar_rgb(),
         _ => return None,
     })
 }
@@ -816,8 +841,8 @@ fn pick_bar(title: TitleBar, effects: bool, chosen: Option<[u8; 3]>, configured:
     })
 }
 
-/// The light bar to show: the live override when set, else [`pick_bar`]'s.
-pub(super) fn lightbar() -> Option<[u8; 3]> {
+/// The light bar to show at elapsed time `elapsed` (used by the low-battery pulse).
+pub(super) fn lightbar_at(elapsed: std::time::Duration) -> Option<[u8; 3]> {
     let live = *LIVE_LIGHTBAR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -825,8 +850,14 @@ pub(super) fn lightbar() -> Option<[u8; 3]> {
     match live {
         Some(Some(rgb)) => Some(rgb),
         Some(None) => pick_bar(title_lightbar(), effects, None, None),
-        None => pick_bar(title_lightbar(), effects, chosen_lightbar(), configured_lightbar()),
+        None => pick_bar(title_lightbar(), effects, chosen_lightbar(elapsed), configured_lightbar()),
     }
+}
+
+/// The light bar to show: the live override when set, else [`pick_bar`]'s.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn lightbar() -> Option<[u8; 3]> {
+    lightbar_at(std::time::Duration::ZERO)
 }
 
 /// The first player's colour, the console's own: put back on the way out.
@@ -1144,6 +1175,68 @@ pub(super) fn headphones(pad: Sony, report: &[u8], bluetooth: bool) -> Option<bo
     report.get(at).map(|status| status & 1 != 0)
 }
 
+/// Whether `LARP_DS_TOUCHPAD=split` forces touchpad split click on.
+#[cfg(any(windows, test))]
+fn env_touchpad_split() -> bool {
+    static ENV_SPLIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_DS_TOUCHPAD")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("split"))
+    });
+    *ENV_SPLIT
+}
+
+/// Whether clicking the right half of the touchpad maps to `MENU` (Pause) while
+/// the left half stays `VIEW` (Map). Honors `LARP_DS_TOUCHPAD=split` as override.
+#[cfg(any(windows, test))]
+pub(super) fn split_click_enabled() -> bool {
+    env_touchpad_split() || super::options::chosen(ControllerOption::TouchpadSplit) == Some(1.0)
+}
+
+/// Standalone split-click latch used when `controller_touchpad_split = on` is
+/// combined with a touchpad mode (`off`, `map`, `swipes`) whose `TouchpadMode`
+/// is not `TouchpadMode::Split`.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct SplitClickLatch {
+    last_frame: Option<super::touchpad::TouchFrame>,
+    last_clicked: bool,
+    locked_right: bool,
+}
+
+#[cfg(any(windows, test))]
+impl SplitClickLatch {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn update(
+        &mut self,
+        packets: &super::touchpad::TouchPackets,
+        clicked: bool,
+        settings_open: bool,
+    ) -> bool {
+        if settings_open {
+            self.locked_right = false;
+            self.last_clicked = clicked;
+            return false;
+        }
+        if let Some(last) = packets.as_slice().last() {
+            self.last_frame = Some(*last);
+        }
+        if clicked && !self.last_clicked {
+            self.locked_right = self
+                .last_frame
+                .and_then(|f| f.points[0].or(f.points[1]).map(|pt| pt.x >= f.width / 2))
+                .unwrap_or(false);
+        } else if !clicked {
+            self.locked_right = false;
+        }
+        self.last_clicked = clicked;
+        clicked && self.locked_right
+    }
+}
+
 /// Applies a split-click right-half override (`VIEW` -> `MENU`) while keeping
 /// `VIEW` set if Create/Share is held simultaneously.
 #[cfg(any(windows, test))]
@@ -1274,13 +1367,36 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
+    rumble_report_with_lightbar_and_brightness(
+        pad,
+        bluetooth,
+        length,
+        low,
+        high,
+        triggers,
+        lightbar,
+        super::imu::LedBrightness::High,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rumble_report_with_lightbar_and_brightness(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    brightness: super::imu::LedBrightness,
+) -> Vec<u8> {
     let motor = |level: u16| match pad {
         // As the PS5 build hands them to `scePadSetVibration`.
         Sony::DualSense => ((u32::from(level) * 0xff01) >> 24) as u8,
         Sony::DualShock4 => (level >> 8) as u8,
     };
     let (low, high) = (motor(low), motor(high));
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
+    let min_usb = if pad == Sony::DualSense && (lightbar.is_some() || brightness != super::imu::LedBrightness::High) {
         48
     } else {
         32
@@ -1334,25 +1450,34 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common] |= 0x08;
                 r[common + 21..common + 32].copy_from_slice(&triggers.left);
             }
-            if let Some([red, green, blue]) = lightbar
+            if let Some(rgb) = lightbar
                 && r.len() > common + 46
             {
+                let [red, green, blue] = brightness.scale_rgb(rgb);
                 // DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE (0x04)
                 r[common + 1] |= 0x04;
                 r[common + 38] |= 0x02; // lightbar setup enable
                 r[common + 41] = 0x02; // enable LEDs immediately
+                r[common + 42] = brightness.hardware_byte();
                 r[common + 44] = red;
                 r[common + 45] = green;
                 r[common + 46] = blue;
                 // The first player's LED alone, as the PS5 lights it.
                 r[common + 1] |= 0x10;
                 r[common + 43] = 0x04;
+            } else if brightness != super::imu::LedBrightness::High && r.len() > common + 43 {
+                r[common + 38] |= 0x02; // lightbar setup enable
+                r[common + 41] = 0x02;
+                r[common + 42] = brightness.hardware_byte();
+                r[common + 1] |= 0x10;
+                r[common + 43] = 0x04;
             }
         }
         Sony::DualShock4 => {
-            if let Some([red, green, blue]) = lightbar
+            if let Some(rgb) = lightbar
                 && r.len() > common + 7
             {
+                let [red, green, blue] = brightness.scale_rgb(rgb);
                 // DS4_OUTPUT_VALID_FLAG0_LED (0x02): RGB at common+5..=common+7
                 // (USB bytes 6..=8, Bluetooth bytes 8..=10).
                 r[common] |= 0x02;
@@ -1749,12 +1874,12 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::super::endpoint::Container;
-    use super::super::{Motors, haptics, speaker};
+    use super::super::{Motors, haptics, imu, speaker};
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, rumble_report_with_lightbar, serial_mac,
-        Output, PadAudio, Told, set_audio, sync_active_hooks, triggers,
+        CONNECTED_NOW, DONGLE, PadState, RELEASING, Sony, SplitClickLatch, Triggers,
+        apply_split_click, clear_effects, dongle_empty, effect_off, enabled, lightbar_at, mac,
+        parse, raw_clicks, release_report, rumble_report_with_lightbar, serial_mac,
+        split_click_enabled, Output, PadAudio, Told, set_audio, sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1914,6 +2039,9 @@ mod host {
         };
         if !any_open {
             sync_active_hooks();
+            imu::clear_telemetry();
+            imu::clear_gyro_aim();
+            imu::set_steering_x(0.0);
             // Or the police lights would be on still for the next pad.
             super::set_title_lightbar(super::TitleBar::Never);
             if !enabled() {
@@ -2428,13 +2556,6 @@ mod host {
             // The Bluetooth HID service in the path; reports longer than USB's
             // 64 bytes are Bluetooth's too.
             let bluetooth = over_bluetooth(&lower) || reports.input.len() > 64;
-            let link = Connection {
-                pad,
-                dongle: product == DONGLE,
-                edge: super::super::edge::is(product),
-                bluetooth,
-                took_over: false,
-            };
             let name = pad.name();
             // A paired pad that is switched off can still be listed over
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
@@ -2445,6 +2566,28 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             }
+            // Capture the 41-byte DualSense Feature Report 0x05 factory IMU
+            // calibration block before `address()` reuses `reports.feature` for 0x09.
+            let imu_calib = if pad == Sony::DualSense {
+                let calib = imu::ImuCalibration::from_report_05(&reports.feature);
+                tracing::info!(
+                    pad = name,
+                    bluetooth,
+                    factory_calib = calib.factory,
+                    "DualSense IMU calibration loaded from feature report 0x05"
+                );
+                calib
+            } else {
+                imu::ImuCalibration::fallback()
+            };
+            let link = Connection {
+                pad,
+                dongle: product == DONGLE,
+                edge: super::super::edge::is(product),
+                bluetooth,
+                took_over: false,
+                imu_calib,
+            };
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             let container = if bluetooth { None } else { container_of(&path) };
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -2559,6 +2702,8 @@ mod host {
         /// The same pad was read over its other connection until now, whose
         /// reader leaves what it told the pad to this one.
         took_over: bool,
+        /// Factory IMU calibration parsed from Feature Report `0x05` (or fallback).
+        imu_calib: imu::ImuCalibration,
     }
 
     /// Reads reports until the pad goes away, then forgets it. Between
@@ -2572,7 +2717,25 @@ mod host {
             edge,
             bluetooth,
             took_over,
+            imu_calib,
         } = link;
+        let pad_model = match (kind, edge) {
+            (Sony::DualSense, true) => imu::PadModel::DualSenseEdge,
+            (Sony::DualSense, false) => imu::PadModel::DualSense,
+            (Sony::DualShock4, _) => imu::PadModel::DualShock4,
+        };
+        let pad_transport = if bluetooth {
+            imu::PadTransport::Bluetooth
+        } else {
+            imu::PadTransport::Usb
+        };
+        imu::publish_telemetry(imu::PadTelemetry {
+            connected: true,
+            model: pad_model,
+            transport: pad_transport,
+            battery_pct: None,
+            charging: imu::ChargeState::Unknown,
+        });
         // Sets the state (and optional touchpad pulse update), returning the
         // motor speeds the title wants.
         let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
@@ -2585,6 +2748,9 @@ mod host {
             })
         };
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
+        let mut split_latch = SplitClickLatch::default();
+        let mut imu_filter = imu::ImuFilter::new(imu_calib);
+        let mut was_aiming_gyro = false;
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
             (
@@ -2609,6 +2775,7 @@ mod host {
             // set, so the first report releases both triggers.
             triggers: Triggers { left: [0xFF; 11], right: [0xFF; 11] },
             lightbar: None,
+            led_brightness: imu::LedBrightness::High,
             // As if the mute light were lit: a run that crashed may have left
             // it. The same for the speaker, by the pad's other connection.
             audio: PadAudio::new(speaker_left, false, speaker::mute_button().then_some(true)),
@@ -2648,17 +2815,23 @@ mod host {
             // Vibration Strength, the same over USB and Bluetooth.
             let wanted = if carried { (0, 0) } else { super::motor_speeds(kind, asked, haptics::usb::strength()) };
             let usb_haptics = carried && !bluetooth;
+            let elapsed = stars_since.elapsed();
             let player = if kind != Sony::DualSense {
                 None
             } else {
-                super::wanted_player_lights(stars_since.elapsed())
+                super::wanted_player_lights(elapsed)
             };
+            let led_brightness = imu::LedBrightness::current();
+            let bar = lightbar_at(elapsed)
+                .or(told.pad.lightbar.and(Some(super::LIGHTBAR_DEFAULT)))
+                .or((led_brightness != imu::LedBrightness::High).then_some(super::LIGHTBAR_DEFAULT));
             let muted = speaker::muted() && speaker::owned_by(id);
             let next = Output {
                 motors: wanted,
                 triggers: triggers(),
                 // A colour nothing sets any more does not stay.
-                lightbar: lightbar().or(told.pad.lightbar.and(Some(super::LIGHTBAR_DEFAULT))),
+                lightbar: bar,
+                led_brightness,
                 audio: PadAudio::new(
                     speaker::audio(id, told.pad.audio.speaker, false),
                     carried,
@@ -2745,6 +2918,13 @@ mod host {
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 touchpad.reset();
+                split_latch.reset();
+                imu_filter.reset_timing();
+                imu::set_steering_x(0.0);
+                if was_aiming_gyro {
+                    imu::clear_gyro_aim();
+                    was_aiming_gyro = false;
+                }
                 set(None, Some(None));
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
@@ -2757,7 +2937,25 @@ mod host {
                 }
             }
             let report = &reports.input[..got as usize];
+            let f10_open = crate::modules::gameinput::f10_open();
             let touchpad_mode = super::super::touchpad::mode();
+            let split_on = split_click_enabled();
+            let effective_touchpad_mode = if split_on
+                && touchpad_mode == super::super::touchpad::TouchpadMode::Full
+            {
+                super::super::touchpad::TouchpadMode::Split
+            } else {
+                touchpad_mode
+            };
+            if let Some((pct, charging)) = imu::parse_battery(kind, report, bluetooth) {
+                imu::publish_telemetry(imu::PadTelemetry {
+                    connected: true,
+                    model: pad_model,
+                    transport: pad_transport,
+                    battery_pct: Some(pct),
+                    charging,
+                });
+            }
             if let Some(plugged) = super::headphones(kind, report, bluetooth) {
                 speaker::headphones(id, plugged);
             }
@@ -2771,6 +2969,13 @@ mod host {
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
                 touchpad.reset();
+                split_latch.reset();
+                imu_filter.reset_timing();
+                imu::set_steering_x(0.0);
+                if was_aiming_gyro {
+                    imu::clear_gyro_aim();
+                    was_aiming_gyro = false;
+                }
                 pulse_update = Some(None);
                 Some(None)
             } else {
@@ -2778,8 +2983,12 @@ mod host {
                     if edge {
                         super::super::edge::add(&mut state, report, bluetooth);
                     }
-                    let gestures = touchpad_mode != super::super::touchpad::TouchpadMode::Off;
-                    let packets = if gestures {
+                    let ratchet_mode = imu::gyro_ratchet();
+                    let gestures = effective_touchpad_mode != super::super::touchpad::TouchpadMode::Off;
+                    let need_packets = gestures
+                        || split_on
+                        || (kind == Sony::DualSense && ratchet_mode == imu::GyroRatchet::TouchpadTouch);
+                    let packets = if need_packets {
                         super::super::touchpad::parse_report(kind, report, bluetooth)
                     } else {
                         Default::default()
@@ -2788,11 +2997,11 @@ mod host {
                     let now = Instant::now();
                     if gestures {
                         let out = touchpad.update_with(
-                            touchpad_mode,
+                            effective_touchpad_mode,
                             &packets,
                             click_held,
                             crate::mouselook::map_active(),
-                            false, // VODKA: no F10 settings overlay
+                            f10_open,
                             now,
                             || !crate::modules::gameinput::f10_open() && super::super::seat::now().gameplay,
                         );
@@ -2811,6 +3020,58 @@ mod host {
                                 out.pulse_buttons,
                                 now + super::super::touchpad::PULSE_DURATION,
                             )));
+                        }
+                    }
+                    if split_on && !effective_touchpad_mode.split_click() {
+                        if split_latch.update(&packets, click_held, f10_open) {
+                            apply_split_click(&mut state, create_held);
+                        }
+                    } else {
+                        split_latch.reset();
+                    }
+                    // 6-axis IMU gyro aiming & vehicle steering (DualSense / DualSense Edge).
+                    if kind == Sony::DualSense {
+                        let aim_mode = imu::gyro_aim_mode();
+                        let steer_on = imu::gyro_steering_enabled();
+                        if aim_mode != imu::GyroAimMode::Off || steer_on {
+                            if let Some(sample) = imu::parse_dualsense_imu(report, bluetooth) {
+                                let out = imu_filter.update(sample);
+                                if steer_on {
+                                    imu::set_steering_x(out.steer_x);
+                                } else {
+                                    imu::set_steering_x(0.0);
+                                }
+                                let touch_active = packets
+                                    .as_slice()
+                                    .last()
+                                    .is_some_and(|f| f.points[0].is_some() || f.points[1].is_some());
+                                let (left_fn, right_fn) = imu::edge_fn_held(report, bluetooth, edge);
+                                let ratcheting = match ratchet_mode {
+                                    imu::GyroRatchet::Off => false,
+                                    imu::GyroRatchet::TouchpadTouch => touch_active,
+                                    imu::GyroRatchet::EdgeLeftFn => left_fn,
+                                    imu::GyroRatchet::EdgeRightFn => right_fn,
+                                };
+                                let aim_now = imu::should_aim_now(aim_mode, state.left_trigger, ratcheting)
+                                    && !f10_open;
+                                if aim_now {
+                                    let (dy_urad, dp_urad) = imu_filter.quantize_urad(out.dyaw_rad, out.dpitch_rad);
+                                    imu::add_gyro_aim_urad(dy_urad, dp_urad);
+                                } else {
+                                    imu_filter.clear_carry();
+                                    if was_aiming_gyro {
+                                        imu::clear_gyro_aim();
+                                    }
+                                }
+                                was_aiming_gyro = aim_now;
+                            }
+                        } else {
+                            if was_aiming_gyro {
+                                imu_filter.clear_carry();
+                                imu::clear_gyro_aim();
+                                was_aiming_gyro = false;
+                            }
+                            imu::set_steering_x(0.0);
                         }
                     }
                     Some(state)
@@ -3600,6 +3861,7 @@ mod tests {
             motors: (0, 0),
             triggers: Triggers::default(),
             lightbar: None,
+            led_brightness: super::super::imu::LedBrightness::High,
             audio: PadAudio::new(speaker::Audio::Untouched, false, None),
             player: None,
         }
@@ -4695,6 +4957,158 @@ mod tests {
         // Late `set_levels` during shutdown must not repopulate trigger state.
         set_levels(super::super::Feedback::current(), 1.0, 1.0);
         assert_eq!(triggers(), Triggers::default());
+    }
+
+    #[test]
+    fn led_brightness_encodes_common_42_and_scales_rgb_over_usb_and_bluetooth() {
+        use super::super::imu::LedBrightness;
+        let off = Triggers::default();
+        let rgb = [200, 100, 40];
+
+        // DualSense USB (common = 1 => brightness at 43, RGB at 45..48).
+        for (level, hw, scaled) in [
+            (LedBrightness::High, 0x00, [200, 100, 40]),
+            (LedBrightness::Medium, 0x01, [110, 55, 22]),
+            (LedBrightness::Low, 0x02, [50, 25, 10]),
+        ] {
+            let usb = rumble_report_with_lightbar_and_brightness(
+                Sony::DualSense,
+                false,
+                48,
+                0,
+                0,
+                off,
+                Some(rgb),
+                level,
+            );
+            assert_eq!(usb[1 + 38] & 0x02, 0x02, "{level:?}");
+            assert_eq!(usb[1 + 42], hw, "{level:?}");
+            assert_eq!(&usb[1 + 44..1 + 47], &scaled, "{level:?}");
+
+            // DualSense Bluetooth (common = 3 => brightness at 45, RGB at 47..50, valid CRC).
+            let bt = rumble_report_with_lightbar_and_brightness(
+                Sony::DualSense,
+                true,
+                547,
+                0,
+                0,
+                off,
+                Some(rgb),
+                level,
+            );
+            assert_eq!(bt[3 + 42], hw, "{level:?}");
+            assert_eq!(&bt[3 + 44..3 + 47], &scaled, "{level:?}");
+            let crc = crc32(&[&[0xA2], &bt[..74]]);
+            assert_eq!(&bt[74..78], &crc.to_le_bytes());
+
+            // DualShock 4 scales RGB too.
+            let ds4 = rumble_report_with_lightbar_and_brightness(
+                Sony::DualShock4,
+                false,
+                32,
+                0,
+                0,
+                off,
+                Some(rgb),
+                level,
+            );
+            assert_eq!(&ds4[6..9], &scaled, "{level:?}");
+        }
+
+        // Low brightness without an explicit lightbar still encodes common + 42 on DualSense.
+        let dim_only = rumble_report_with_lightbar_and_brightness(
+            Sony::DualSense,
+            false,
+            48,
+            0,
+            0,
+            off,
+            None,
+            LedBrightness::Low,
+        );
+        assert_eq!(dim_only[1 + 38] & 0x02, 0x02);
+        assert_eq!(dim_only[1 + 42], 0x02);
+        assert_eq!(dim_only[1 + 43], 0x04);
+    }
+
+    #[test]
+    fn battery_and_weather_lightbar_modes_preserve_police_siren_priority() {
+        use super::super::imu::{
+            self, ChargeState, PadModel, PadTelemetry, PadTransport, WeatherMood,
+        };
+        use super::super::options;
+        use std::time::Duration;
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                options::set(ControllerOption::LightBarColor, None);
+                options::set(ControllerOption::LightBar, None);
+                set_title_lightbar(TitleBar::Never);
+                imu::clear_telemetry();
+                TEST_WEATHER.set(WeatherMood::SunnyDay);
+            }
+        }
+        let _reset = Reset;
+
+        // Battery mode: 100% green -> 50% amber -> police siren still overrides.
+        imu::publish_telemetry(PadTelemetry {
+            connected: true,
+            model: PadModel::DualSense,
+            transport: PadTransport::Bluetooth,
+            battery_pct: Some(100),
+            charging: ChargeState::Discharging,
+        });
+        options::set(ControllerOption::LightBarColor, Some(8.0));
+        assert_eq!(lightbar_at(Duration::ZERO), Some([0, 255, 32]));
+
+        let mut police_blue = [0u8; 16];
+        police_blue[..3].copy_from_slice(&[0x00, 0x00, 0xFF]);
+        title_lightbar_effect(1, &police_blue);
+        assert_eq!(lightbar_at(Duration::ZERO), Some([0x00, 0x00, 0xFF]));
+        title_lightbar_effect(2, &[0; 16]);
+        assert_eq!(lightbar_at(Duration::ZERO), Some([0, 255, 32]));
+
+        // Weather mode: Storm / Night / Sunny tints, with police siren priority.
+        options::set(ControllerOption::LightBarColor, Some(9.0));
+        for mood in [WeatherMood::SunnyDay, WeatherMood::Night, WeatherMood::Storm] {
+            TEST_WEATHER.set(mood);
+            assert_eq!(lightbar_at(Duration::ZERO), Some(mood.lightbar_rgb()), "{mood:?}");
+        }
+        title_lightbar_effect(1, &police_blue);
+        assert_eq!(lightbar_at(Duration::ZERO), Some([0x00, 0x00, 0xFF]));
+    }
+
+    #[test]
+    fn split_click_latch_maps_right_half_to_menu_and_suppresses_when_f10_open() {
+        let mut usb = [0u8; 64];
+        usb[0] = 0x01;
+        // Touch point 0 active (bit 7 = 0) at x = 1500 (right half of 1920), y = 500.
+        let x: u16 = 1500;
+        let y: u16 = 500;
+        usb[33] = 0x01;
+        usb[34] = (x & 0xFF) as u8;
+        usb[35] = ((x >> 8) as u8 & 0x0F) | (((y & 0x0F) as u8) << 4);
+        usb[36] = (y >> 4) as u8;
+        usb[37] = 0x80; // touch point 1 inactive
+
+        let right_packets = super::super::touchpad::parse_report(Sony::DualSense, &usb, false);
+        let mut latch = SplitClickLatch::default();
+        assert!(!latch.update(&right_packets, false, false));
+        assert!(latch.update(&right_packets, true, false));
+        // F10 open suppresses split click immediately.
+        assert!(!latch.update(&right_packets, true, true));
+
+        // Left half (x = 200) stays VIEW (false).
+        let lx: u16 = 200;
+        usb[34] = (lx & 0xFF) as u8;
+        usb[35] = ((lx >> 8) as u8 & 0x0F) | (((y & 0x0F) as u8) << 4);
+        let left_packets = super::super::touchpad::parse_report(Sony::DualSense, &usb, false);
+        assert!(!latch.update(&left_packets, false, false));
+        assert!(!latch.update(&left_packets, true, false));
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then

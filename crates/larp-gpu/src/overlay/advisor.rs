@@ -1108,6 +1108,19 @@ fn run() {
     }
 }
 
+/// The banner shown to the user: suppresses both the `AlertKind::Shaders`
+/// warning banner and the `CompilingShaders` limiter bar while the top shader
+/// progress card is visible (`top_shown`), preventing two overlapping
+/// shader-loading boxes with conflicting numbers.
+fn visible_banner(alerts: &Alerts, mode: Mode, diagnosis: &Diagnosis, top_shown: bool) -> Option<Notice> {
+    let suppress_shaders_warning = top_shown && alerts.shown == Some(AlertKind::Shaders);
+    let suppress_shaders_limiter = top_shown && matches!(diagnosis, Diagnosis::CompilingShaders { .. });
+    alerts.banner(mode, diagnosis).filter(|b| {
+        !(suppress_shaders_warning && matches!(b, Notice::Warning { .. }))
+            && !(suppress_shaders_limiter && matches!(b, Notice::Limiter(_)))
+    })
+}
+
 fn tick(now: Instant, fps: Option<f32>) {
     let mode = mode();
     let watched = super::menu_shown() || super::perf::panel_open();
@@ -1127,9 +1140,9 @@ fn tick(now: Instant, fps: Option<f32>) {
     publish(Some(diagnosis));
     let previous = state.alerts.shown;
     state.alerts.step_sample(now, &sample, mode);
-    // The bar would repeat the progress card right above it.
-    let told = matches!(diagnosis, Diagnosis::CompilingShaders { .. }) && super::top_shown();
-    let banner = state.alerts.banner(mode, &diagnosis).filter(|b| !(told && matches!(b, Notice::Limiter(_))));
+    // Neither the limiter bar nor the shaders warning banner should repeat
+    // the top shader progress card right above it.
+    let banner = visible_banner(&state.alerts, mode, &diagnosis, super::top_shown());
     if banner == state.drawn {
         return;
     }
@@ -2006,5 +2019,39 @@ mod tests {
         let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(state.alerts.dismissed.is_none() && state.alerts.shown.is_none() && state.drawn.is_none());
         assert!(state.alerts.tracks.iter().all(|t| !t.active && t.cause.is_none()));
+    }
+
+    #[test]
+    fn shaders_warning_and_limiter_are_suppressed_while_top_card_is_shown() {
+        let t0 = Instant::now();
+        let compiling = Diagnosis::CompilingShaders { left: 42 };
+        let gpu = Diagnosis::GpuBound { busy: 99.0, fix: GpuFix::UpscalingMode };
+
+        // Sustained AlertKind::Shaders warning banner.
+        let mut shader_alerts = Alerts::default();
+        run(&mut shader_alerts, t0, 7, [false, false, false, true], Mode::Auto);
+        assert_eq!(shader_alerts.shown, Some(AlertKind::Shaders));
+        assert!(visible_banner(&shader_alerts, Mode::Auto, &compiling, true).is_none());
+        assert!(visible_banner(&shader_alerts, Mode::Auto, &gpu, true).is_none());
+        assert!(matches!(
+            visible_banner(&shader_alerts, Mode::Auto, &compiling, false),
+            Some(Notice::Warning { .. })
+        ));
+
+        // Limiter bar in Always mode is suppressed for CompilingShaders when top card is shown,
+        // but kept for other diagnoses or when top card is hidden.
+        let empty = Alerts::default();
+        assert!(visible_banner(&empty, Mode::Always, &compiling, true).is_none());
+        assert!(matches!(visible_banner(&empty, Mode::Always, &compiling, false), Some(Notice::Limiter(_))));
+        assert!(matches!(visible_banner(&empty, Mode::Always, &gpu, true), Some(Notice::Limiter(_))));
+
+        // Critical non-shader warnings (e.g. VRAM) still show while top card is visible.
+        let mut vram_alerts = Alerts::default();
+        run(&mut vram_alerts, t0, 11, [true, false, false, false], Mode::Auto);
+        assert_eq!(vram_alerts.shown, Some(AlertKind::Vram));
+        assert!(matches!(
+            visible_banner(&vram_alerts, Mode::Auto, &compiling, true),
+            Some(Notice::Warning { .. })
+        ));
     }
 }

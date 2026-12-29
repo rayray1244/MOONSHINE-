@@ -1,0 +1,11 @@
+# Native descriptor-table UAVs for 6d7fe7745ab9c6d8 (<u_reg> <table_slot> <entry> <shape>)
+0 1 11 raw
+1 1 13 raw
+2 1 15 raw
+3 1 12 buf
+4 1 14 buf
+5 1 16 buf
+6 1 17 tex2d
+7 1 18 tex2d
+8 1 19 tex2d
+9 1 20 tex2d

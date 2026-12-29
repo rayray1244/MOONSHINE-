@@ -117,6 +117,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INLINE_COMPUTE_V2", "LARP_INLINE_GRAPHICS_BIND",
     "LARP_TEXTURE_ASYNC_UPLOAD",
     "LARP_CARD_PRELUDE",
+    "LARP_TRUST_COMPUTE_TOUCHES",
+    "LARP_ASYNC_PRELUDE_SPLIT",
     "LARP_SAFECOPY_SSE2_CUTOFF",
     "LARP_SAFECOPY_COMPACT",
     // Whether the title's cache write-back loop runs after its range is

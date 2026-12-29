@@ -65,18 +65,22 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
-/// `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707): an
-/// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
-/// written in place at first use and a write lock's close where safe
-/// (`crate::shadow::objdirect`). Read once.
+/// `LARP_OBJECT_DIRECT` (default ON on ReBAR / `GPU_UPLOAD`-capable adapters,
+/// `=0`/`off` to disable; LarpCity #5707): an object's copy in CPU-mapped card
+/// memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`), written in place at first use and a
+/// write lock's close where safe (`crate::shadow::objdirect`).
 pub(crate) fn direct_wanted() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("LARP_OBJECT_DIRECT").ok().map(|v| {
             let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+            !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
         })
-    })
+    });
+    match explicit {
+        Some(v) => v,
+        None => crate::host::host().is_some_and(|h| h.card_mapped_supported()),
+    }
 }
 
 /// The heap an object of the class lies in.

@@ -32,17 +32,18 @@ use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
-use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::System::Threading::{NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-use super::ahead::{Wanted, fading_in, in_order};
-use super::compiled::{self, NAMELESS, Name};
+use super::ahead::{Drawn, Wanted, fading_in, in_order};
+use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::costs::{Costs, Kind, Turn, some_first};
 use super::desc::Pipeline;
 use super::driver::Place;
 use super::finished::Finished;
 use super::kin;
 use super::pack::Pack;
-use super::pipelines::{Missing, Pipelines};
+use super::pipelines::{Missing, Pipelines, pipeline_id};
+use super::rootsig;
 use super::start::{Places, folder, kept, known};
 use super::{card, collect, created, driver, trial};
 use crate::panels::waiting::{self, Wish};
@@ -101,7 +102,7 @@ impl Ready {
             let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
             compiled::name(compiled::name(of, &is.map_or(u64::MAX, |m| m.len()).to_le_bytes()), &time.to_le_bytes())
         });
-        let of = kin::word(compiled::name(of, &fading_in(folder).to_le_bytes()));
+        let of = rootsig::word(kin::word(compiled::name(of, &fading_in(folder).to_le_bytes())));
         Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
     }
 
@@ -340,12 +341,29 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
         let Some(dir) = program.parent() else { return };
         files.push(dir.join(r"D3D12\D3D12Core.dll"));
     }
+    let base_ready = Ready::new(&folder, &program, head, &files);
     let mut ready = Ready::new(&folder, &program, head, &files);
     if std::env::var("VODKA_NATIVE_WARMUP_LEARNED").as_deref() == Ok("1") {
         // The existing worker already processes this list, including quad variants.
         ready = ready.with_learned(&own_list(places));
     }
     if let Some(place) = ready.is().filter(|p| amd == p.is_amd() && !(amd && collect::just_collected())) {
+        if !amd {
+            reads_ahead(place);
+        }
+        return;
+    }
+    // Fast read-only check before spawning the compiler subprocess: if every listed pipeline is
+    // already compiled & finished for an existing verified driver cache (e.g. `--warmup-learned`
+    // with 0 new pipelines), mark ready and skip spawning `by_another()` entirely.
+    if !(amd && collect::just_collected())
+        && let Some(place) = known_place(&ready, &base_ready, amd)
+        && let Some(checked) = all_present(&folder, head, places, &place)
+    {
+        tracing::info!("PC renderer: all {checked} pipelines are already compiled; skipping compiler process");
+        if let Err(why) = ready.say(Some(&place)) {
+            tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
+        }
         if !amd {
             reads_ahead(place);
         }
@@ -396,6 +414,16 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
     other.env(COMPILES, "1");
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
+    if let Ok((_, ref names)) = came
+        && !amd
+        && made > 0
+    {
+        let place = Place::among(names, false);
+        let freed = driver::forget_for(names, place.as_ref(), made as usize);
+        if freed > 0 {
+            tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
+        }
+    }
     match came {
         Ok((true, names)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
@@ -455,13 +483,69 @@ pub(super) fn own_list(places: &Places) -> PathBuf {
     places.pipelines.join("pc").join(super::met::PIPELINES)
 }
 
+/// Finds an already-existing driver cache [`Place`] from a previous readiness marker (or currently
+/// mapped shader cache files) without waking the driver compiler in the game process.
+fn known_place(ready: &Ready, base_ready: &Ready, amd: bool) -> Option<Place> {
+    known_place_with(ready, base_ready, amd, Place::is_there, || Place::among(&driver::files(), amd))
+}
+
+fn known_place_with(
+    ready: &Ready,
+    base_ready: &Ready,
+    amd: bool,
+    there: impl Fn(&Place) -> bool,
+    mapped: impl FnOnce() -> Option<Place>,
+) -> Option<Place> {
+    let valid = |p: Place| (!p.name.is_empty() && amd == p.is_amd() && there(&p)).then_some(p);
+    ready
+        .said()
+        .and_then(|(_, p, _)| valid(p))
+        .or_else(|| base_ready.said().and_then(|(_, p, _)| valid(p)))
+        .or_else(|| mapped().and_then(valid))
+}
+
+/// Checks read-only whether every pipeline in `known(places)` is already present in both
+/// `pipelines.list` and `finished-<place>.bin`. Stops early on the first missing pipeline.
+fn all_present(folder: &Path, head: &[u8], places: &Places, place: &Place) -> Option<usize> {
+    let head: [u8; compiled::HEAD] = head.try_into().ok()?;
+    let compiled = Compiled::read_names(folder, head)?;
+    let finished = Finished::read_names(folder, &head, place)?;
+    if compiled.is_empty() || finished.is_empty() {
+        return None;
+    }
+    let lists = known(places);
+    let mut listed = Vec::new();
+    for list in lists.iter().filter(|l| l.exists()) {
+        if let Ok(some) = created::pipelines(list) {
+            listed.extend(some);
+        }
+    }
+    if listed.is_empty() {
+        return None;
+    }
+    let drawn = Drawn::open(folder).ok().map_or_else(Vec::new, |(_, drawn)| drawn);
+    let wanted = in_order(listed, drawn);
+    let pack = Pack::open(&places.programs).ok()?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).max(1);
+    let missing = AtomicBool::new(false);
+    each(wanted.len(), threads, &mut |_| !missing.load(Relaxed), &|i| {
+        let (of, quad) = &wanted[i].1;
+        if let Ok(Some(name)) = pipeline_id(&pack, of, *quad)
+            && (!compiled.contains(&name) || !finished.contains(&name))
+        {
+            missing.store(true, Relaxed);
+        }
+    });
+    (!missing.load(Relaxed)).then_some(wanted.len())
+}
+
 /// Has another process compile ([`compile_everything`]). `look` gets how far it is, again and again, and says whether to go on. Then whether everything
 /// is finished that can be, and the files the driver and Windows have of it.
 fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
     let sheet = Shared::new()?;
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
-    other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
+    other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(NORMAL_PRIORITY_CLASS.0);
     let mut other = other.spawn().map_err(|e| format!("another process: {e}"))?;
     let ((mut heard, mut last), mut stopped) = ((Instant::now(), Far::default()), None::<Instant>);
     let ended = loop {
@@ -490,10 +574,6 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     };
     look(sheet.far());
     let names = sheet.names();
-    let freed = driver::forget(&names);
-    if freed > 0 {
-        tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
-    }
     match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
         (whole, true) => Ok((whole, names)),
         (_, false) => Err(format!("the process that compiles ended with {ended}")),
@@ -756,3 +836,107 @@ fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(d
 #[cfg(test)]
 #[path = "prepare_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod v10_tests {
+    use super::*;
+    use crate::render::bindings::tests::{COMPUTE, Data};
+    use crate::render::compiled::tests::folder as test_folder;
+    use crate::render::pack::tests::written as pack_bytes;
+    use crate::render::pipelines::tests::compiled as compile_hlsl;
+
+    #[test]
+    fn all_present_skips_compiler_subprocess_when_compiled_and_finished_cover_all_listed() {
+        let Some(code) = compile_hlsl("cs_6_0", "[numthreads(1, 1, 1)] void main() {}") else { return };
+        let dir = test_folder("all-present");
+        let cache = dir.join("pc");
+        std::fs::create_dir_all(&cache).unwrap();
+        let pack_path = dir.join("programs.pack");
+        std::fs::write(
+            &pack_path,
+            pack_bytes(&[
+                (0x1234, 3, 0, Data::of(COMPUTE).written(), code.clone()),
+                (0x5678, 3, 0, Data::of(COMPUTE).written(), code),
+            ]),
+        )
+        .unwrap();
+        let list_path = pack_path.with_extension("pipelines");
+        let make_list = |hashes: &[u64]| {
+            let mut bytes = created::TAG.to_vec();
+            for &h in hashes {
+                let mut rec = vec![1u8, 5u8];
+                rec.extend(h.to_le_bytes());
+                rec.push(0u8);
+                bytes.extend((rec.len() as u32).to_le_bytes());
+                bytes.extend(&rec);
+            }
+            bytes
+        };
+        std::fs::write(&list_path, make_list(&[0x1234])).unwrap();
+
+        let places = Places { programs: pack_path.clone(), pipelines: dir.clone() };
+        let head = [7u8; compiled::HEAD];
+        let place = Place { name: "nv-deadbeef".into(), made: 99, bytes: 1 << 20, sizes: Vec::new() };
+
+        // Nothing compiled yet -> None (must spawn compiler).
+        assert_eq!(all_present(&cache, &head, &places, &place), None);
+
+        // Compute the pipeline's cache Name and populate Compiled + Finished.
+        let pack = Pack::open(&pack_path).unwrap();
+        let parsed = created::pipelines(&list_path).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let id = pipeline_id(&pack, &parsed[0], false).unwrap().expect("lasting compute pipeline");
+        {
+            let kept = Compiled::open(&cache, head).unwrap();
+            kept.put(id, vec![42u8; 128]);
+        }
+        // Compiled has it, Finished does not -> None.
+        assert_eq!(all_present(&cache, &head, &places, &place), None);
+
+        {
+            let fin = Finished::open(&cache, &head, &place).unwrap();
+            fin.add(id);
+        }
+        // Both Compiled and Finished have every listed pipeline -> Some(1) (skip by_another!).
+        assert_eq!(all_present(&cache, &head, &places, &place), Some(1));
+
+        // Duplicate of already-compiled pipeline in own_list still skips spawning compiler.
+        let own = own_list(&places);
+        std::fs::write(&own, make_list(&[0x1234])).unwrap();
+        assert_eq!(all_present(&cache, &head, &places, &place), Some(1));
+
+        // Adding a genuinely uncompiled pipeline to own_list returns None so by_another runs.
+        std::fs::write(&own, make_list(&[0x1234, 0x5678])).unwrap();
+        assert_eq!(all_present(&cache, &head, &places, &place), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_place_falls_back_to_base_ready_for_learned_warmup() {
+        let dir = test_folder("known-place");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(compiled::LIST), [1u8; compiled::HEAD + compiled::ENTRY]).unwrap();
+        let list = dir.join("learned.bin");
+        let mut list_bytes = created::TAG.to_vec();
+        list_bytes.extend(11u32.to_le_bytes());
+        list_bytes.extend([1, 5]);
+        list_bytes.extend(42u64.to_le_bytes());
+        list_bytes.push(0);
+        std::fs::write(&list, &list_bytes).unwrap();
+
+        let regular = Ready::new(&dir, Path::new("larp.exe"), b"card", &[]);
+        let learned = Ready::new(&dir, Path::new("larp.exe"), b"card", &[]).with_learned(&list);
+        let nv_place = Place { name: "nv-00000001".into(), made: 1, bytes: 100, sizes: Vec::new() };
+        regular.say(Some(&nv_place)).unwrap();
+
+        // Stale place on disk (there == false) is rejected.
+        assert!(known_place_with(&learned, &regular, false, |_| false, || None).is_none());
+        // Live place from base_ready is recovered for learned warmup even before ready.learned.bin exists.
+        assert_eq!(known_place_with(&learned, &regular, false, |_| true, || None), Some(nv_place.clone()));
+        // Mismatched AMD flag rejects non-AMD place.
+        assert!(known_place_with(&learned, &regular, true, |_| true, || None).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

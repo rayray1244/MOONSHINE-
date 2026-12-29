@@ -12,17 +12,31 @@
 //! * What changes with nearly every draw comes first (words, then constants, then vertex and other raw buffers), what stays for a
 //!   material next (tables of views, samplers), and the shared table, set once, last. Drivers keep the front of a signature closest.
 //!
-//! **What the signature promises the driver.** Everything is volatile (it may change until the list is executed, its data any time),
-//! which is always right, but for two things that hold by how the recorder works: the four shared descriptors are written once and stay,
-//! and the words behind a constant view are written to memory of their own before the list is executed and never after. The promise that
-//! other data stays as it is "while set" would not hold: a table set for one draw is still set when a compute pass or a copy between two
-//! draws writes what it shows, and the recorder does not set it again when it is the same one.
+//! **What the signature promises the driver.** Descriptor tables remain volatile so recycled descriptors
+//! and cross-pass resource updates stay valid. Root CBVs and SRVs default to `DATA_STATIC_WHILE_SET_AT_EXECUTE`
+//! (with `LARP_PC_STATIC_ROOT_VIEWS=0` fallback to `DATA_VOLATILE`) to unlock hardware constant-cache prefetch;
+//! the recorder emits pending memory barriers before binding root views and invalidates cached view bindings
+//! whenever a memory barrier runs, strictly upholding the D3D12 while-set contract. Root UAVs remain volatile.
+use std::sync::LazyLock;
+
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
+use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure, WORDS_ROOT};
+use super::compiled::{Name, name};
 use super::desc::Stage;
 use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+
+/// `LARP_PC_STATIC_ROOT_VIEWS=0` reverts root CBV/SRV descriptors to `DATA_VOLATILE`.
+pub(super) fn static_root_views() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| !std::env::var("LARP_PC_STATIC_ROOT_VIEWS").is_ok_and(|v| v.trim() == "0"));
+    *ON
+}
+
+/// Mix root-signature descriptor-flag policy into readiness markers so upgrades recompile once cleanly.
+pub(super) fn word(before: Name) -> Name {
+    if static_root_views() { name(before, b"rootsig-static-views-1") } else { before }
+}
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -90,6 +104,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         };
         plan.samplers = b.samplers.iter().map(run).collect();
     }
+    let words_root = stages.iter().any(|s| s.1.words_root).then(|| params.words_root());
     let system = stages.iter().any(|s| s.1.system).then(|| params.system());
 
     let dwords = params.words();
@@ -101,13 +116,15 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     slot_entries.dedup();
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, system, words_root, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
 fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
     let mut views = vec![false; stages.len()];
-    let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
+    let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>()
+        + if stages.iter().any(|s| s.1.words_root) { VIEW_WORDS } else { 0 }
+        + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
     let mut longest: Vec<usize> = (0..stages.len()).collect();
     longest.sort_by_key(|&i| std::cmp::Reverse(stages[i].1.word_count()));
     for i in longest {
@@ -226,9 +243,15 @@ impl Params {
         self.add(visibility(stage), Param::View { kind: D3D12_ROOT_PARAMETER_TYPE_CBV, register: 0, space: WORDS_SPACE, flags })
     }
 
-    /// An address of the engine's data.
+    /// An address of the engine's data. Root CBVs/SRVs use `DATA_STATIC_WHILE_SET_AT_EXECUTE`
+    /// when enabled (the D3D12 1.1 default, enabling constant-cache prefetch); root UAVs stay volatile.
     fn view(&mut self, stage: Stage, kind: D3D12_ROOT_PARAMETER_TYPE, register: u8) -> u32 {
-        self.add(visibility(stage), Param::View { kind, register: u32::from(register), space: ADDRESS_SPACE, flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE })
+        let flags = if static_root_views() && matches!(kind, D3D12_ROOT_PARAMETER_TYPE_CBV | D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        } else {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        };
+        self.add(visibility(stage), Param::View { kind, register: u32::from(register), space: ADDRESS_SPACE, flags })
     }
 
     fn root_views(&mut self, stage: Stage, kind: D3D12_ROOT_PARAMETER_TYPE, slots: &[u8]) -> Vec<RootView> {
@@ -246,6 +269,17 @@ impl Params {
         let first = u32::from(views[0].0);
         let count = u32::from(views[views.len() - 1].0) - first + 1;
         Run { param: self.table(stage, kind, first, count), count, views: views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect() }
+    }
+
+    /// Root SRV (`t245, space1`) pointing directly to the tables buffer (`LARP_HEAP_AT_ROOT=words`).
+    /// Marked `DATA_VOLATILE` because the tables buffer is updated dynamically across draws in a list.
+    fn words_root(&mut self) -> u32 {
+        self.add(D3D12_SHADER_VISIBILITY_ALL, Param::View {
+            kind: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            register: u32::from(WORDS_ROOT),
+            space: ADDRESS_SPACE,
+            flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        })
     }
 
     /// The shared table. Its descriptors stay as they are; with that alone a driver may take the view of a buffer for a plain address, and a
@@ -580,6 +614,64 @@ pub(crate) mod tests {
         let b = d.read().unwrap();
         let made = build(&[(Stage::Compute, &b)], false).unwrap();
         assert_eq!(made.plan.stages[0].words.as_ref().unwrap(), &Words { at: WordsAt::Constants { param: 0 }, count: 4, from: vec![(2, Source::Table { slot: 3, packed: true })] });
+    }
+
+    #[test]
+    fn root_cbvs_and_srvs_use_static_while_set_while_uavs_and_tables_stay_volatile() {
+        let b = full().read().unwrap();
+        let made = build(&[(Stage::Pixel, &b)], false).unwrap();
+        let mut reader: Option<ID3D12VersionedRootSignatureDeserializer> = None;
+        // SAFETY: serialized bytes live through deserialization; union fields match ParameterType.
+        unsafe {
+            D3D12CreateVersionedRootSignatureDeserializer(
+                made.bytes.as_ptr().cast(),
+                made.bytes.len(),
+                &<ID3D12VersionedRootSignatureDeserializer as windows::core::Interface>::IID,
+                (&raw mut reader).cast(),
+            )
+            .unwrap();
+            let reader = reader.unwrap();
+            let desc = &(*reader.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1).unwrap()).Anonymous.Desc_1_1;
+            let params = std::slice::from_raw_parts(desc.pParameters, desc.NumParameters as usize);
+            let want_ro = if static_root_views() {
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+            } else {
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            };
+            let (mut cbvs, mut srvs, mut uavs, mut tables) = (0, 0, 0, 0);
+            for p in params {
+                match p.ParameterType {
+                    D3D12_ROOT_PARAMETER_TYPE_CBV => {
+                        cbvs += 1;
+                        assert_eq!(p.Anonymous.Descriptor.Flags, want_ro);
+                    }
+                    D3D12_ROOT_PARAMETER_TYPE_SRV => {
+                        srvs += 1;
+                        assert_eq!(p.Anonymous.Descriptor.Flags, want_ro);
+                    }
+                    D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                        uavs += 1;
+                        assert_eq!(p.Anonymous.Descriptor.Flags, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE);
+                    }
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                        tables += 1;
+                        let range = *p.Anonymous.DescriptorTable.pDescriptorRanges;
+                        if range.RegisterSpace == ADDRESS_SPACE {
+                            assert_eq!(
+                                range.Flags,
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                            );
+                        } else if range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER {
+                            assert_eq!(range.Flags, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+                        } else {
+                            assert_eq!(range.Flags, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(cbvs > 0 && srvs > 0 && uavs > 0 && tables > 0);
+        }
     }
 
     /// What a program declares to read (the `PSV0` part of its container, which D3D12 checks a signature against): the kind of resource,

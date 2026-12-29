@@ -377,7 +377,7 @@ function renderDetail(run: BenchmarkRun): string {
       </table>`
     : ''
   return `<tr class="bench-detail" id="bench-run-${esc(run.id)}"><td colspan="8"><div class="bench-detail-body">
-    <p>${esc(run.adapter ?? t('Unknown graphics card'))} · Vodka Continued ${esc(run.vodka)} · VIrage ${esc(run.virage)}</p>
+    <p>${esc(run.adapter ?? t('Unknown graphics card'))} · MOONSHINE ${esc(run.vodka)} · VIrage ${esc(run.virage)}</p>
     ${run.duration !== null ? `<p>${tx('Duration: {0} s', run.duration)}</p>` : ''}
     ${run.message ? renderFailure(run.message, '', run.busy) : ''}
     <dl class="bench-facts">${run.vram ? `<dt>${tx('Peak VRAM')}</dt><dd>${gigabytes(run.vram.peakMb)} / ${gigabytes(run.vram.budgetMb)}</dd>` : ''}${SAVED.map(([key, label]) => `<dt>${tx(label)}</dt><dd>${run.settings[key] ? esc(displayValue(key, run.settings[key])) : '—'}</dd>`).join('')}</dl>

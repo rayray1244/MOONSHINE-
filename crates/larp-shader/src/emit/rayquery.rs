@@ -186,24 +186,27 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(r)).ok_or("an unread ray register")?;
             bits.push(self.i32_of(v)?);
         }
-        let tmin_bits = match site.tmin {
-            Tmin::Const(f) => self.s.m.i32(if f <= 0.0 { 0 } else { f.to_bits() }),
+        let (tmin_bits, tmin) = match site.tmin {
+            Tmin::Const(f) => {
+                let b = if f <= 0.0 { 0 } else { f.to_bits() };
+                (self.s.m.i32(b), self.s.m.f32(b))
+            }
             Tmin::Reg { reg, .. } => {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread t min register")?;
                 let bits = self.i32_of(v)?;
-                clamp_tmin(&mut self.s, self.cur, bits)
+                let b = clamp_tmin(&mut self.s, self.cur, bits);
+                (b, self.as_float(b))
             }
         };
-        bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
         Ok(Ray {
             handle,
             tmax: x[0],
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
-            tmin: x[7],
+            tmin,
             // (as samples keep it: origin, direction, t min, t max)
-            ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
+            ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], tmin_bits, bits[0]],
         })
     }
 
@@ -213,11 +216,35 @@ impl<'a> Lower<'a> {
     /// flushes subnormals to zero (SousaTrashBin/larp 188da6b, larp #4550).
     fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
         let c = self.cur;
-        let lo = self.order_key(tmin);
-        let hi = self.order_key(tmax);
-        let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
-        let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
-        let mut valid = self.s.m.bin(c, Bin::And, ordered, in_order);
+        let mut valid = if let Some(tmin_f) = self.s.m.float_k(tmin)
+            && !tmin_f.is_nan()
+            && !tmin_f.is_sign_negative()
+        {
+            // Fast bit-exact range check for constant non-negative `tmin` (including `Tmin::Const(0.0)`):
+            // handles subnormals, -0.0, +inf, and all NaN payloads identically to `order_key` even under FTZ.
+            let i32t = self.s.t.i32;
+            let tb = self.s.m.cast(c, Cast::Bitcast, tmax, i32t);
+            let c_bits = tmin_f.to_bits();
+            const POS_INF_BITS: u32 = 0x7f80_0000;
+            if c_bits == 0 {
+                let max_ok = self.s.m.i32(POS_INF_BITS);
+                let neg_zero = self.s.m.i32((-0.0_f32).to_bits());
+                let nonneg = self.s.m.cmp(c, pred::IULE, tb, max_ok);
+                let is_neg_zero = self.s.m.cmp(c, pred::EQ, tb, neg_zero);
+                self.s.m.bin(c, Bin::Or, nonneg, is_neg_zero)
+            } else {
+                let lo_bits = self.s.m.i32(c_bits);
+                let span = self.s.m.i32(POS_INF_BITS - c_bits);
+                let delta = self.s.m.bin(c, Bin::Sub, tb, lo_bits);
+                self.s.m.cmp(c, pred::IULE, delta, span)
+            }
+        } else {
+            let lo = self.order_key(tmin);
+            let hi = self.order_key(tmax);
+            let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
+            let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
+            self.s.m.bin(c, Bin::And, ordered, in_order)
+        };
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
@@ -331,24 +358,27 @@ impl<'a> Lower<'a> {
 
 impl Shader {
     /// The field registers' values from the query's getters (`committed`: the committed
-    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
-    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
+    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`, along
+    /// with the raw unshifted geometry index (avoiding a duplicate `GeometryIndex` query).
+    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> (Vec<V>, V) {
         let i32t = self.t.i32;
         // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
         // InstanceIndex, GeometryIndex, PrimitiveIndex)
         let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
         let mut out = Vec::with_capacity(ops.len());
+        let mut raw_geometry = None;
         for (slot, &(candidate, commit)) in ops.iter().enumerate() {
             let op = if committed { commit } else { candidate };
             let mut v = self.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
             if slot == 3 {
+                raw_geometry = Some(v);
                 // (the geometry's word holds its index from bit 8)
                 let eight = self.m.i32(8);
                 v = self.m.bin(c, Bin::Shl, v, eight);
             }
             out.push(v);
         }
-        out
+        (out, raw_geometry.expect("slot 3 always emitted"))
     }
 
     /// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
@@ -383,7 +413,7 @@ impl Shader {
         self.m.terminate(test, Term::CondBr(hit, read, join));
 
         let front = self.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
-        let geometry = self.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let (fields, geometry) = self.query_fields(read, rq, true);
         let (fls, zero, no_t) = (self.m.bool(false), self.m.i32(0), self.m.f32(0));
         // Values on a triangle hit, on a traced miss and in an untraced lane.
         let mut values = vec![
@@ -392,7 +422,7 @@ impl Shader {
         if needs_bary {
             values.extend(self.query_barycentrics(read, rq, true).map(|v| (v, no_t, no_t)));
         }
-        values.extend(self.query_fields(read, rq, true).into_iter().map(|v| (v, zero, zero)));
+        values.extend(fields.into_iter().map(|v| (v, zero, zero)));
         self.m.terminate(read, Term::Br(join));
 
         // Untraced lanes and misses use the same defaults, except that a
@@ -447,7 +477,7 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             values.push((v, zero));
         }
-        for (reg, v) in s.candidate_fields().into_iter().zip(self.s.query_fields(c, rq, false)) {
+        for (reg, v) in s.candidate_fields().into_iter().zip(self.s.query_fields(c, rq, false).0) {
             regs.push(reg);
             values.push((v, zero));
         }

@@ -55,9 +55,20 @@ pub fn unavailable() -> Option<&'static str> {
     }
 }
 
-/// The legacy override only applies to a pad with full reports.
+/// The legacy override or `controller_touchpad_split` applies to a pad with full reports.
 pub fn split_requested() -> bool {
-    mode().split_click()
+    split_click_enabled(mode())
+}
+
+fn split_click_enabled(mode: TouchpadMode) -> bool {
+    mode.split_click()
+        || (mode != TouchpadMode::Off
+            && crate::options::chosen(crate::options::DualSenseOption::TouchpadSplit) == Some(1.0))
+}
+
+/// Cancels any active touchpad gesture when `controller_touchpad_split` toggles live.
+pub(crate) fn on_split_changed() {
+    invalidate();
 }
 
 pub fn map_ready() -> bool {
@@ -642,7 +653,7 @@ impl TouchpadTracker {
 
         // Latch left/right half on physical click press so lifting a finger
         // slightly before releasing the switch never flips VIEW <-> MENU.
-        if mode.split_click() {
+        if split_click_enabled(mode) {
             if touchpad_clicked && !self.last_clicked {
                 self.locked_click_right = self
                     .last_frame

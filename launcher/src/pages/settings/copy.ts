@@ -274,7 +274,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   dsHaptics: {
     label: 'Haptic feedback',
-    description: 'Detailed DualSense vibration. Requires a USB connection.',
+    description: 'Detailed DualSense vibration over USB or Bluetooth.',
   },
   dsLightbar: { label: 'Light bar', description: 'Game changes the color with what happens on screen.' },
   left_stick_sensitivity: {

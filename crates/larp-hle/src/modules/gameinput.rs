@@ -37,6 +37,7 @@ pub(crate) mod endpoint;
 mod engine_haptics;
 mod feedback;
 mod haptics;
+pub(crate) mod imu;
 pub(crate) mod menumouse;
 pub mod mnk;
 pub mod options;
@@ -102,6 +103,33 @@ pub(crate) fn trigger_strength() -> u8 {
 /// that has them.
 pub(crate) fn adaptive_triggers_available() -> bool {
     playstation::hooks_enabled()
+}
+
+/// Live PlayStation controller status string for the F10 DualSense tab
+/// (e.g. `"DualSense · USB · 80% Charging"` or `"Not connected"`).
+pub(crate) fn dualsense_status_line() -> String {
+    imu::telemetry().status_line()
+}
+
+/// Blends calibrated gyroscope steering roll into `left_x` while the player
+/// operates a vehicle (`Driver | BoatDriver | AircraftPilot`) during gameplay.
+fn apply_gyro_steering(
+    left_x: f32,
+    steer_x: f32,
+    seat: crate::vehicle::Seat,
+    gameplay: bool,
+    f10_open: bool,
+) -> f32 {
+    use crate::vehicle::Seat;
+    if gameplay
+        && !f10_open
+        && matches!(seat, Seat::Driver | Seat::BoatDriver | Seat::AircraftPilot)
+        && steer_x != 0.0
+    {
+        (left_x + steer_x).clamp(-1.0, 1.0)
+    } else {
+        left_x
+    }
 }
 
 /// The F10 settings menu has the input.
@@ -3199,7 +3227,19 @@ impl Hub {
         // stick as it comes whether it takes over from the mouse.
         let right_stick_active = pad.is_some_and(|raw| raw.right_stick_active());
         let pad = pad.map(|raw| {
-            let pad = sticks::shaped(raw, physical_zero, pads[0], &gameplay);
+            let mut pad = sticks::shaped(raw, physical_zero, pads[0], &gameplay);
+            if imu::gyro_steering_enabled() {
+                let steer = imu::steering_x();
+                if steer != 0.0 {
+                    pad.left_x = apply_gyro_steering(
+                        pad.left_x,
+                        steer,
+                        crate::vehicle::seat(),
+                        gameplay(),
+                        menu_open,
+                    );
+                }
+            }
             if larp_gpu::framewarp::active() {
                 larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
             }
@@ -3209,6 +3249,9 @@ impl Hub {
         let events = state.poll(&self.devices, pad, pad_moved.is_some(), right_stick_active, keys);
         drop(state);
         if was_open != mnk::menu_open() {
+            if mnk::menu_open() {
+                imu::clear_gyro_aim();
+            }
             // The look has now released or reclaimed the mouse, even if it hasn't moved.
             mnk::refresh_cursor();
         }
@@ -4334,6 +4377,27 @@ mod sdl_switch_tests {
         }
         for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("auto"), Some("00"), Some("nope")] {
             assert!(sdl_allowed(on), "{on:?} skips SDL");
+        }
+    }
+}
+
+#[cfg(test)]
+mod gyro_steering_tests {
+    use super::apply_gyro_steering;
+    use crate::vehicle::Seat;
+
+    #[test]
+    fn gyro_steering_blends_only_for_driver_boat_or_aircraft_during_gameplay() {
+        for seat in [Seat::Driver, Seat::BoatDriver, Seat::AircraftPilot] {
+            assert_eq!(apply_gyro_steering(0.0, 0.65, seat, true, false), 0.65, "{seat:?}");
+            assert_eq!(apply_gyro_steering(0.5, 0.8, seat, true, false), 1.0, "{seat:?}");
+            assert_eq!(apply_gyro_steering(-0.5, -0.8, seat, true, false), -1.0, "{seat:?}");
+            // Suppressed outside gameplay or with F10 open.
+            assert_eq!(apply_gyro_steering(0.2, 0.65, seat, false, false), 0.2, "{seat:?}");
+            assert_eq!(apply_gyro_steering(0.2, 0.65, seat, true, true), 0.2, "{seat:?}");
+        }
+        for seat in [Seat::None, Seat::Passenger, Seat::DronePilot] {
+            assert_eq!(apply_gyro_steering(0.2, 0.65, seat, true, false), 0.2, "{seat:?}");
         }
     }
 }

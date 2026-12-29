@@ -8,7 +8,7 @@
 //! as Windows offers when it tidies up, there is another file afterwards, and everything is finished once more.
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -19,14 +19,38 @@ use super::driver::Place;
 const TAG: &[u8; 8] = b"HPCDONE3";
 const FIRST: &[u8; 8] = b"HPCDONE1";
 const EACH: usize = size_of::<Name>();
+/// Buffer 1,024 finished pipeline names (16 KiB) per OS write instead of one syscall per pipeline.
+const BUFFER_BYTES: usize = 1024 * EACH;
 
 /// See the module.
 pub(super) struct Finished {
-    /// The file, written at its end only, and what stands in it.
-    known: Mutex<(File, HashSet<Name>)>,
+    /// The file, buffered and written at its end only, and what stands in it.
+    known: Mutex<(BufWriter<File>, HashSet<Name>)>,
 }
 
 impl Finished {
+    /// Read-only snapshot of what is already finished for `(head, place)` without creating or modifying files.
+    pub(super) fn read_names(folder: &Path, head: &[u8; HEAD], place: &Place) -> Option<HashSet<Name>> {
+        if !place.can_resume(folder) {
+            return None;
+        }
+        let begins = [&TAG[..], head, &place.made.to_le_bytes()].concat();
+        let have = std::fs::read(folder.join(format!("finished-{}.bin", place.name))).ok()?;
+        let names = if let Some(names) = have.strip_prefix(&begins[..]) {
+            names
+        } else if let Some(behind) = have.strip_prefix(FIRST)
+            && let Some(names) = behind.strip_prefix(&begins[TAG.len()..])
+            && !place.too_small_for(names.len() / EACH)
+        {
+            names
+        } else {
+            return None;
+        };
+        let mut known = HashSet::with_capacity(names.len() / EACH);
+        known.extend(names.as_chunks::<EACH>().0.iter().map(|name| Name::from_le_bytes(*name)));
+        Some(known)
+    }
+
     /// `folder`: where the first halves are kept, `head`: what theirs begin with ([`super::compiled::card`]).
     pub(super) fn open(folder: &Path, head: &[u8; HEAD], place: &Place) -> std::io::Result<Finished> {
         let begins = [&TAG[..], head, &place.made.to_le_bytes()].concat();
@@ -45,6 +69,7 @@ impl Finished {
             }
         }
         if let Some(names) = have.strip_prefix(&begins[..]) {
+            known.reserve(names.len() / EACH);
             known.extend(names.as_chunks::<EACH>().0.iter().map(|name| Name::from_le_bytes(*name)));
             // (The last one may have been cut short.)
             let whole = (begins.len() + names.len() / EACH * EACH) as u64;
@@ -56,7 +81,7 @@ impl Finished {
             file.write_all(&begins)?;
         }
         place.remember_sizes(folder)?;
-        Ok(Finished { known: Mutex::new((file, known)) })
+        Ok(Finished { known: Mutex::new((BufWriter::with_capacity(BUFFER_BYTES, file), known)) })
     }
 
     pub(super) fn has(&self, name: Name) -> bool {
@@ -69,6 +94,12 @@ impl Finished {
         if known.1.insert(name) {
             let _ = known.0.write_all(&name.to_le_bytes());
         }
+    }
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        let _ = self.known.get_mut().unwrap_or_else(PoisonError::into_inner).0.flush();
     }
 }
 
@@ -147,6 +178,29 @@ mod tests {
         assert!(!open(2, &here).has(7));
         open(2, &here).add(7);
         assert!(open(2, &here).has(7) && !open(2, &place("5b2c", 101)).has(7));
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn buffered_writes_flush_on_drop_and_read_names_does_not_mutate() {
+        let at = folder("finished-buffered");
+        std::fs::create_dir_all(&at).unwrap();
+        let place = Place { name: "nv-deadbeef".into(), made: 42, bytes: 20 << 20, ..Default::default() };
+        assert!(Finished::read_names(&at, &[5; HEAD], &place).is_none());
+        {
+            let f = Finished::open(&at, &[5; HEAD], &place).unwrap();
+            for i in 0..2500u128 {
+                f.add(i);
+            }
+            assert!(f.has(2499));
+        }
+        let read = Finished::read_names(&at, &[5; HEAD], &place).unwrap();
+        assert_eq!(read.len(), 2500);
+        assert!(read.contains(&0) && read.contains(&2499));
+        // Wrong head or made returns None without modifying the file on disk.
+        assert!(Finished::read_names(&at, &[6; HEAD], &place).is_none());
+        assert!(Finished::read_names(&at, &[5; HEAD], &Place { made: 43, ..place.clone() }).is_none());
+        assert_eq!(Finished::read_names(&at, &[5; HEAD], &place).unwrap().len(), 2500);
         let _ = std::fs::remove_dir_all(&at);
     }
 }

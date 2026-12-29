@@ -3,9 +3,17 @@
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1192, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1192 at 483874ab00e6784d7c228a741975ae241c60a3ad
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
+use std::sync::OnceLock;
+
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
+
+/// `LARP_PC_COMPACT_FILE_BLAS=0` disables GPU-side compaction of static `of_file` BLASes.
+fn compact_file_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_COMPACT_FILE_BLAS").is_ok_and(|v| v.trim() == "0"))
+}
 
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
@@ -61,6 +69,8 @@ struct Build {
     instances: u64,
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     notes: u64,
+    /// Temporary uncompacted BLAS destination on the bench when compacting a static `of_file` BLAS into `to`.
+    compact_from: Option<u64>,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
     size: Option<(u64, usize)>,
 }
@@ -85,6 +95,7 @@ fn dependent_levels_need_separate_batches() {
             instances: 0,
             geometries: Vec::new(),
             notes: 0,
+            compact_from: None,
             size: None,
         });
         assert!(batch.conflicts(256, top));
@@ -144,8 +155,10 @@ impl Recorder {
             let r = self.shared();
             let list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
-            self.tracker.memory();
-            self.tracker.emit(&list);
+            self.tracker.memory_rtas();
+            if self.tracker.emit(&list) {
+                self.invalidate_views();
+            }
             for (&from, &to) in from.iter().zip(to) {
                 let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
@@ -162,7 +175,7 @@ impl Recorder {
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
             rays::barrier(&list);
-            self.tracker.memory();
+            self.invalidate_views();
             self.worked = true;
         }
     }
@@ -297,12 +310,26 @@ impl Recorder {
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        // Static file-backed BLASes are built into a temporary bench region with ALLOW_COMPACTION and
+        // immediately GPU-compacted into `job.to` (improving RT L2 cache density with zero CPU readback).
+        let mut effective_of = job.of;
+        let mut compact_file = job.of_file && !again && !top && compact_file_blas() && (effective_of.wanted() & ALLOW_UPDATE == 0);
+        if compact_file {
+            effective_of.flags |= ALLOW_COMPACTION;
+        }
         // (Asked now: what the engine was told once may have been for fewer instances.)
-        let sizes = all.sizes(&job.of, &geometries);
+        let mut sizes = all.sizes(&effective_of, &geometries);
+        if compact_file && sizes[0] > room {
+            // Fall back to direct uncompacted build if adding ALLOW_COMPACTION exceeds the caller's slot.
+            compact_file = false;
+            effective_of = job.of;
+            sizes = all.sizes(&effective_of, &geometries);
+        }
         if !again && sizes[0] > room {
             return Err("a structure that takes more than its memory".into());
         }
         let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        let compact_bytes = if compact_file { sizes[0].max(256).next_multiple_of(256) } else { 0 };
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -330,13 +357,22 @@ impl Recorder {
             unsafe { self.look_at(job) };
         }
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
-        let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        let needs = notes + compact_bytes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to, top) }?;
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
+        let mut build = Build {
+            to: job.to,
+            of: effective_of,
+            again,
+            instances,
+            geometries: Vec::with_capacity(geometries.len()),
+            notes: 0,
+            compact_from: None,
+            size: None,
+        };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, top, small: again && before.is_some_and(|b| b.small) };
+        let is = Built { flags: effective_of.wanted(), sum, top, small: compact_file || (again && before.is_some_and(|b| b.small)) };
         let place = all.built(job.to, is, kept);
 
         let mut first = 0;
@@ -397,6 +433,9 @@ impl Recorder {
             batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
         }
         build.notes = self.bench(notes);
+        if compact_file {
+            build.compact_from = Some(self.bench(compact_bytes));
+        }
         if job.size_to != 0 {
             build.size = Some((self.bench(8), job.size_to));
         }
@@ -484,8 +523,10 @@ impl Recorder {
         let r = self.shared();
         let list = self.list();
         self.mark(clock::STRUCTURES, || "structures for rays".into());
-        self.tracker.memory();
-        self.tracker.emit(&list);
+        self.tracker.memory_rtas();
+        if self.tracker.emit(&list) {
+            self.invalidate_views();
+        }
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             let run = |runs: &[Run]| {
@@ -514,23 +555,35 @@ impl Recorder {
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
+            let mut any_compact = false;
             for b in &batch.builds {
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
                 let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: b.to,
+                    DestAccelerationStructureData: b.compact_from.unwrap_or(b.to),
                     Inputs: rays::inputs(b.of.kind, flags, count, b.instances, &b.geometries),
                     SourceAccelerationStructureData: if b.again { b.to } else { 0 },
                     ScratchAccelerationStructureData: b.notes,
                 };
+                any_compact |= b.compact_from.is_some();
                 let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                     DestBuffer: at,
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
+            if any_compact {
+                rays::barrier_before_compact(&list);
+                for b in &batch.builds {
+                    if let Some(src) = b.compact_from {
+                        list.CopyRaytracingAccelerationStructure(b.to, src, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                        r.rays.counts.made_small.fetch_add(1, Relaxed);
+                    }
+                }
+            }
             rays::barrier_after_build(&list);
+            self.invalidate_views();
             // The engine's processor reads the sizes some frames from now via queue fence,
             // so no extra full-GPU pipeline stall is required after CopyBufferRegion.
             for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
@@ -552,3 +605,54 @@ impl Recorder {
 
 /// (The least a packed buffer is, for a source that says nothing.)
 const _: () = assert!(PACKED_HEAD == 12 && NOWHERE == u32::MAX);
+
+#[cfg(test)]
+mod compact_tests {
+    use super::super::super::rays::{ALLOW_COMPACTION, Geometry, Inputs, Rays, barrier_after_build, barrier_before_compact, inputs, own_buffer};
+    use super::super::super::testgpu::{Gpu, committed};
+    use super::*;
+
+    /// Verifies GPU-side static file BLAS compaction (`BuildRaytracingAccelerationStructure` into `bench`
+    /// -> `barrier_before_compact` -> `CopyRaytracingAccelerationStructure(COMPACT)` into `Field`)
+    /// executes with zero D3D12 Debug Layer errors on real hardware.
+    #[test]
+    fn bench_build_and_compact_into_field_validates_cleanly() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+        let rays = Rays::new(&gpu.device, &mapper).unwrap();
+        let verts: [f32; 9] = [0.0, 0.0, 5.0, 1.0, 0.0, 5.0, 0.0, 1.0, 5.0];
+        let vb = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        let vb_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_le_bytes()).collect();
+        gpu.write_buffer(&vb, 0, &vb_bytes);
+        // SAFETY: plain query on a live buffer.
+        let vb_va = unsafe { vb.GetGPUVirtualAddress() };
+        let geom = Geometry([1 << 32, 0, u64::from(6u32) << 32, u64::from(3u32) << 32, 0, vb_va, 12]);
+        let of_compact = Inputs::new(1, ALLOW_COMPACTION, 1, 0);
+        let sizes = rays.sizes(&of_compact, &[geom]);
+        let dest = rays.take(sizes[0]).expect("field slot");
+        let bench = own_buffer(&gpu.device, (sizes[0] + sizes[1] + 512).next_power_of_two().max(4096)).unwrap();
+        // SAFETY: plain query on a live bench buffer.
+        let bench_va = unsafe { bench.GetGPUVirtualAddress() };
+        let temp_dest = bench_va;
+        let scratch = (bench_va + sizes[0]).next_multiple_of(256);
+        let desc_geom = [geom.for_card([0, 0, vb_va])];
+        let build_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: temp_dest,
+            Inputs: inputs(1, of_compact.wanted(), 1, 0, &desc_geom),
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch,
+        };
+        gpu.run(|list| {
+            // SAFETY: valid buffers and barriers alive through gpu.run synchronization.
+            unsafe {
+                list.BuildRaytracingAccelerationStructure(&build_desc, None);
+                barrier_before_compact(list);
+                list.CopyRaytracingAccelerationStructure(dest, temp_dest, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                barrier_after_build(list);
+            }
+        });
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+}

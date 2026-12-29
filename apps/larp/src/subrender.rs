@@ -49,10 +49,14 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! Async compute uses selective context lending (`LARP_BESIDE`, ported from
+//! `native/crates/hustler-pc/src/engine/beside.rs`): the title numbers twelve
+//! contexts in all (the render thread's, one per recording thread, and
+//! `12 - 1 - threads` spare compute contexts — 5, 4 or 3 for 6, 7 or 8
+//! threads). When `LARP_ASYNC_COMPUTE` is on and `LARP_BESIDE` is not off,
+//! spare compute contexts are lent to jobs that use `good_kinds` (`0x1843`)
+//! with a 256-slot `cmpxchg16b` sender ring; otherwise (or if any patch site
+//! mismatches) async compute is turned off by the title's own switch.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -1835,20 +1839,21 @@ mod tests {
 
     #[test]
     fn exec_hook_respects_disabled_boost_priority() {
-        // When LPT/splits/skip_yield/bg_phase/prof are off and boost_priority is None
+        // When LPT/splits/skip_yield/bg_phase/prof/beside are off and boost_priority is None
         // (`LARP_SUBRENDER_BOOST_PRIORITY=0`), SITE_EXEC must not be installed even
         // though LARP_LIGHTING_BOOST / LARP_RT_PHASE_BOOST default true.
-        assert!(!exec_hook_needed(false, false, false, true, true, false, false, false, false));
+        assert!(!exec_hook_needed(false, false, false, true, true, false, false, false, false, false));
         // With boost priority enabled, either boost flag requires SITE_EXEC.
-        assert!(exec_hook_needed(false, false, false, true, false, true, false, false, false));
-        assert!(exec_hook_needed(false, false, false, false, true, true, false, false, false));
+        assert!(exec_hook_needed(false, false, false, true, false, true, false, false, false, false));
+        assert!(exec_hook_needed(false, false, false, false, true, true, false, false, false, false));
         // Any other active feature still requires SITE_EXEC even when boost_priority is None.
-        assert!(exec_hook_needed(true, false, false, false, false, false, false, false, false));
-        assert!(exec_hook_needed(false, true, false, false, false, false, false, false, false));
-        assert!(exec_hook_needed(false, false, true, false, false, false, false, false, false));
-        assert!(exec_hook_needed(false, false, false, false, false, false, true, false, false));
-        assert!(exec_hook_needed(false, false, false, false, false, false, false, true, false));
-        assert!(exec_hook_needed(false, false, false, false, false, false, false, false, true));
+        assert!(exec_hook_needed(true, false, false, false, false, false, false, false, false, false));
+        assert!(exec_hook_needed(false, true, false, false, false, false, false, false, false, false));
+        assert!(exec_hook_needed(false, false, true, false, false, false, false, false, false, false));
+        assert!(exec_hook_needed(false, false, false, false, false, false, true, false, false, false));
+        assert!(exec_hook_needed(false, false, false, false, false, false, false, true, false, false));
+        assert!(exec_hook_needed(false, false, false, false, false, false, false, false, true, false));
+        assert!(exec_hook_needed(false, false, false, false, false, false, false, false, false, true));
     }
 
     #[test]
@@ -3254,6 +3259,7 @@ fn next_render_run() -> u64 {
 
 static LPT_WAVE_POPS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_DYN_HOISTED: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_BESIDE_PASSED: AtomicU32 = AtomicU32::new(0);
 static DYN_HOIST_COUNT: AtomicU64 = AtomicU64::new(0);
 static DYN_UNREADY_SKIP: AtomicU64 = AtomicU64::new(0);
 
@@ -3593,6 +3599,8 @@ fn lpt_order_wave(
 
 thread_local! {
     static TLS_DYN_HOISTED: Cell<bool> = const { Cell::new(false) };
+    static TLS_WORKER_SEAT: Cell<usize> = const { Cell::new(0) };
+    static TLS_BESIDE_PASSED: Cell<bool> = const { Cell::new(false) };
     static TLS_B_BLOCKED_US: Cell<u64> = const { Cell::new(0) };
     static TLS_C_BLOCKED_US: Cell<u64> = const { Cell::new(0) };
 }
@@ -4108,147 +4116,265 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
     }
 }
 
-/// Replaces `0x43c42ac: call 0x4e9b640` (`lock(queue_mutex)` in the subrender worker pop loop).
-/// While holding `queue_mutex`, if a heavy phase whose `dep_sem` was still unready at wave start
-/// (e.g. RT BVH `phase=78`, `phase=67/69/76`, `phase=11`) has now become ready (`*dep_sem < 0`),
-/// rotates it to the ring head so this worker pops it immediately instead of leaving it stranded
-/// at the tail of FIFO. Keeps at least 2 workers draining strict FIFO (`hoist_room > 0`)
-/// and never swaps across a NULL wave sentinel.
-extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
-    let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
-    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
-    let res = lock_fn(mutex);
+/// Rotates `ring[(read_idx + 1 + chosen) & 127]` to the front (`slot0`),
+/// shifting `0..chosen` right by 1 so remaining entries preserve FIFO order.
+///
+/// # Safety
+/// Caller holds `queue_mutex`; `chosen < 128`.
+#[inline]
+unsafe fn ring_rotate_to_front(ring: *mut usize, read_idx: usize, chosen: usize) {
+    let slot0 = (read_idx + 1) & 127;
+    // SAFETY: caller holds `queue_mutex` and indices stay masked to 0..128.
+    unsafe {
+        let picked = ring.add((read_idx + 1 + chosen) & 127).read();
+        for k in (1..=chosen).rev() {
+            let src = (read_idx + 1 + k - 1) & 127;
+            let dst = (read_idx + 1 + k) & 127;
+            ring.add(dst).write(ring.add(src).read());
+        }
+        ring.add(slot0).write(picked);
+    }
+}
 
-    if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
+/// Replaces `0x43c42ac: call 0x4e9b640` (`lock(queue_mutex)` in the subrender worker pop loop).
+/// Captures the calling worker's table entry (`r15`, holding the worker's
+/// graphics context at `+0x28` and lent async compute context at `+0x30`) into
+/// `rdx` before jumping to [`lpt_worker_lock_and_pick`].
+#[unsafe(naked)]
+extern "system" fn lpt_worker_lock_and_pick_entry(_mutex: usize) -> usize {
+    core::arch::naked_asm!("mov rdx, r15", "jmp {inner}", inner = sym lpt_worker_lock_and_pick)
+}
+
+/// Holds `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
+/// Coordinates both [`beside`] selective async compute context lending and
+/// dynamic ready-aware LPT hoisting without violating FIFO progress or context
+/// reservation invariants.
+extern "system" fn lpt_worker_lock_and_pick(mutex: usize, seat: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + 0x4e9b640` is the queue mutex lock function; `base + 0x4e9b630` is unlock.
+    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
+    let unlock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B630) };
+    let mut res = lock_fn(mutex);
+
+    if base == 0 {
+        return res;
+    }
+
+    TLS_WORKER_SEAT.with(|c| c.set(seat));
+    let active_beside = beside::get().filter(|b| b.on());
+    if let Some(b) = active_beside {
+        // Defensively return any context still attached to this worker's seat.
+        // SAFETY: `seat` is this worker's own table entry; its prior job is done.
+        unsafe { b.take_back(seat) };
+        if TLS_BESIDE_PASSED.with(|c| c.replace(false)) {
+            release_credit(&ACTIVE_BESIDE_PASSED);
+        }
+    }
+
+    let lpt_on = lpt_mode() != LptMode::Off && CREDIT_HOOKS_READY.load(Ordering::Relaxed);
+    if !lpt_on && active_beside.is_none() {
         return res;
     }
 
     // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
     unsafe {
-        let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
-        if count == 0 {
-            return res;
-        }
-        let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
-        let ring = (base + 0x9C3_BA30) as *mut usize;
-        let slot0 = (read_idx + 1) & 127;
-        let head_ptr = ring.add(slot0).read();
-        if head_ptr == 0 {
-            return res;
-        }
-
-        let pop_idx = LPT_WAVE_POPS.load(Ordering::Relaxed);
-        LPT_WAVE_POPS.store(pop_idx.wrapping_add(1), Ordering::Relaxed);
-        match pop_credit(
-            pop_idx,
-            INITIAL_HOISTS.load(Ordering::Relaxed),
-            WAVE_WORKERS.load(Ordering::Relaxed),
-            ACTIVE_DYN_HOISTED.load(Ordering::Acquire),
-            count,
-        ) {
-            PopCredit::InheritInitial => {
-                TLS_DYN_HOISTED.with(|c| c.set(true));
+        let mut looks = 0u32;
+        loop {
+            let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+            if count == 0 {
                 return res;
             }
-            PopCredit::Fifo => return res,
-            PopCredit::MayHoist if !lpt_dynamic_pop_enabled() => return res,
-            PopCredit::MayHoist => {}
-        }
+            let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+            let ring = (base + 0x9C3_BA30) as *mut usize;
+            let slot0 = (read_idx + 1) & 127;
+            let head_ptr = ring.add(slot0).read();
+            if head_ptr == 0 {
+                return res;
+            }
 
-        const DYN_HEAVY_US: u32 = 3_000;
-        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
-        let (allow_dep, _, _) = hoist_dep_cfg();
-        let head_phase = (head_ptr as *const usize).read();
-        let order = LightingOrder::current(
-            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-        );
-        // While a producer can override a weight-based pick, a bound alone
-        // cannot skip the scan. Avoid the extra reads and blocked weights.
-        let cache = if order.is_none() && fast_pop_enabled() {
-            let revision = WEIGHT_REVISION.load(Ordering::Acquire);
-            let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile();
-            segment_stamp(revision, write_idx).map(|stamp| (revision, stamp))
-        } else {
-            None
-        };
-        // The head's weight only matters when it is ready. A cached bound
-        // covers the tail, including tasks that may become ready later.
-        let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, false, allow_dep);
-        if let Some((revision, stamp)) = cache
-            && head_ready
-            && let Some(bound) = segment_prefix_bound(SEGMENT_BOUND.load(Ordering::Relaxed), stamp, slot0)
-            && (bound < DYN_HEAVY_US || bound <= head_w)
-            && revision == WEIGHT_REVISION.load(Ordering::Acquire)
-        {
+            let mut needs = [false; 128];
+            let mut numbers = [0u32; 128];
+            let (n, fallback, min_beside_j, may_pass_beside, free_contexts) = if let Some(b) = active_beside {
+                let mut n = 0usize;
+                while n < count.min(128) {
+                    let ptr = ring.add((read_idx + 1 + n) & 127).read();
+                    if ptr == 0 {
+                        break;
+                    }
+                    let phase = (ptr as *const usize).read();
+                    needs[n] = phase != 0 && b.needs_phase(phase);
+                    numbers[n] = ((ptr + 0x2C) as *const u32).read();
+                    n += 1;
+                }
+                let free = b.free();
+                let contexts = b.contexts();
+                let passed = ACTIVE_BESIDE_PASSED.load(Ordering::Acquire);
+                let plan = beside::plan_eligibility(&needs[..n], &numbers[..n], count, free, contexts, passed);
+                match plan {
+                    beside::Eligibility::RestAt(sentinel) => {
+                        ring_rotate_to_front(ring, read_idx, sentinel);
+                        return res;
+                    }
+                    beside::Eligibility::Wait => {
+                        unlock_fn(mutex);
+                        looks = looks.saturating_add(1);
+                        if looks < 64 {
+                            for _ in 0..32 {
+                                std::hint::spin_loop();
+                            }
+                        } else {
+                            std::thread::yield_now();
+                        }
+                        res = lock_fn(mutex);
+                        continue;
+                    }
+                    beside::Eligibility::Ready { fallback, min_beside_j, may_pass } => {
+                        (n, fallback, min_beside_j, may_pass, free)
+                    }
+                }
+            } else {
+                (count.min(128), 0, None, true, 0)
+            };
+
+            let is_eligible = |j: usize| -> bool {
+                active_beside.is_none()
+                    || !needs[j]
+                    || (free_contexts > 0 && (may_pass_beside || min_beside_j == Some(j)))
+            };
+
+            let mut chosen = fallback;
+            let mut dyn_hoisted = false;
+            let mut dyn_head_ready = true;
+
+            if lpt_on {
+                let pop_idx = LPT_WAVE_POPS.load(Ordering::Relaxed);
+                LPT_WAVE_POPS.store(pop_idx.wrapping_add(1), Ordering::Relaxed);
+                match pop_credit(
+                    pop_idx,
+                    INITIAL_HOISTS.load(Ordering::Relaxed),
+                    WAVE_WORKERS.load(Ordering::Relaxed),
+                    ACTIVE_DYN_HOISTED.load(Ordering::Acquire),
+                    count,
+                ) {
+                    PopCredit::InheritInitial => {
+                        TLS_DYN_HOISTED.with(|c| c.set(true));
+                    }
+                    PopCredit::Fifo => {}
+                    PopCredit::MayHoist if !lpt_dynamic_pop_enabled() => {}
+                    PopCredit::MayHoist => {
+                        const DYN_HEAVY_US: u32 = 3_000;
+                        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+                        let (allow_dep, _, _) = hoist_dep_cfg();
+                        let base_ptr = ring.add((read_idx + 1 + fallback) & 127).read();
+                        let base_phase = (base_ptr as *const usize).read();
+                        let order = LightingOrder::current(
+                            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+                            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+                        );
+                        // While a producer can override a weight-based pick (or slot 0 was
+                        // context-ineligible), a bound alone cannot skip the scan.
+                        let cache = if fallback == 0 && order.is_none() && fast_pop_enabled() {
+                            let revision = WEIGHT_REVISION.load(Ordering::Acquire);
+                            let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile();
+                            segment_stamp(revision, write_idx).map(|stamp| (revision, stamp))
+                        } else {
+                            None
+                        };
+                        let (head_ready, _, head_w) = lpt_eval_phase(base_phase, base, use_ema, false, allow_dep);
+                        dyn_head_ready = head_ready;
+                        let fast_skip = cache.is_some_and(|(revision, stamp)| {
+                            head_ready
+                                && segment_prefix_bound(SEGMENT_BOUND.load(Ordering::Relaxed), stamp, slot0)
+                                    .is_some_and(|bound| bound < DYN_HEAVY_US || bound <= head_w)
+                                && revision == WEIGHT_REVISION.load(Ordering::Acquire)
+                        });
+
+                        if !fast_skip {
+                            let mut best_j = fallback;
+                            let mut best_w = 0u32;
+                            let mut bound = 0u32;
+                            let mut segment_end = (slot0 + count) & 127;
+                            let mut producer_j = None;
+                            let mut a1_j = None;
+                            let mut best_phase = 0;
+                            for j in (fallback + 1)..n {
+                                let ptr = ring.add((read_idx + 1 + j) & 127).read();
+                                if ptr == 0 {
+                                    segment_end = (slot0 + j) & 127;
+                                    break;
+                                }
+                                let phase = (ptr as *const usize).read();
+                                let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, cache.is_some(), allow_dep);
+                                bound = bound.max(w);
+                                if hoistable && is_eligible(j) {
+                                    if order.as_ref().is_some_and(|order| phase == order.producer) {
+                                        producer_j = Some(j);
+                                    }
+                                    if order.as_ref().is_some_and(|order| order.a1 == Some(phase)) {
+                                        a1_j = Some(j);
+                                    }
+                                    if w > best_w {
+                                        best_phase = phase;
+                                        best_w = w;
+                                        best_j = j;
+                                    }
+                                }
+                            }
+                            if let Some((revision, stamp)) = cache
+                                && revision == WEIGHT_REVISION.load(Ordering::Acquire)
+                                && let Ok(bound) = u16::try_from(bound)
+                            {
+                                let packed = stamp << 30 | (slot0 as u64) << 23 | (segment_end as u64) << 16 | u64::from(bound);
+                                SEGMENT_BOUND.store(packed, Ordering::Relaxed);
+                            }
+
+                            if head_ready && (best_w < DYN_HEAVY_US || best_w <= head_w) {
+                                best_j = fallback;
+                            }
+                            if let Some(order) = order {
+                                let ordered = order.worker_pick(
+                                    head_ready.then_some(base_phase),
+                                    best_phase,
+                                    best_j,
+                                    producer_j,
+                                    a1_j,
+                                );
+                                if ordered < n && is_eligible(ordered) {
+                                    best_j = ordered;
+                                }
+                            }
+                            chosen = best_j;
+                            dyn_hoisted = chosen != fallback;
+                        }
+                    }
+                }
+            }
+
+            if chosen > 0 {
+                ring_rotate_to_front(ring, read_idx, chosen);
+            }
+            if dyn_hoisted {
+                ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
+                TLS_DYN_HOISTED.with(|c| c.set(true));
+                if !dyn_head_ready {
+                    DYN_UNREADY_SKIP.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if let Some(b) = active_beside
+                && needs[chosen]
+            {
+                let lent = b.lend(seat);
+                debug_assert!(lent, "a free context was reserved under queue_mutex");
+                if lent && min_beside_j != Some(chosen) {
+                    ACTIVE_BESIDE_PASSED.fetch_add(1, Ordering::AcqRel);
+                    TLS_BESIDE_PASSED.with(|c| c.set(true));
+                }
+            }
             return res;
         }
-
-        let mut best_j = 0usize;
-        let mut best_w = 0u32;
-        let mut bound = 0u32;
-        let mut segment_end = (slot0 + count) & 127;
-        let mut producer_j = None;
-        let mut a1_j = None;
-        let mut best_phase = 0;
-        for j in 1..count {
-            let ptr = ring.add((read_idx + 1 + j) & 127).read();
-            if ptr == 0 {
-                segment_end = (slot0 + j) & 127;
-                break;
-            }
-            let phase = (ptr as *const usize).read();
-            let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, cache.is_some(), allow_dep);
-            bound = bound.max(w);
-            if hoistable {
-                if order.as_ref().is_some_and(|order| phase == order.producer) {
-                    producer_j = Some(j);
-                }
-                if order.as_ref().is_some_and(|order| order.a1 == Some(phase)) {
-                    a1_j = Some(j);
-                }
-                if w > best_w {
-                    best_phase = phase;
-                    best_w = w;
-                    best_j = j;
-                }
-            }
-        }
-        if let Some((revision, stamp)) = cache
-            && revision == WEIGHT_REVISION.load(Ordering::Acquire)
-            && let Ok(bound) = u16::try_from(bound)
-        {
-            // A later pop must still be inside the same scanned segment.
-            let packed = stamp << 30 | (slot0 as u64) << 23 | (segment_end as u64) << 16 | u64::from(bound);
-            SEGMENT_BOUND.store(packed, Ordering::Relaxed);
-        }
-
-        if head_ready && (best_w < DYN_HEAVY_US || best_w <= head_w) {
-            best_j = 0;
-        }
-        if let Some(order) = order {
-            best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j, a1_j);
-        }
-        if best_j > 0 {
-            let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
-            // Rotate ring[0..=best_j] right by 1 so all remaining tasks preserve exact FIFO order.
-            for k in (1..=best_j).rev() {
-                let src = (read_idx + 1 + k - 1) & 127;
-                let dst = (read_idx + 1 + k) & 127;
-                ring.add(dst).write(ring.add(src).read());
-            }
-            ring.add(slot0).write(best_ptr);
-            ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
-            TLS_DYN_HOISTED.with(|c| c.set(true));
-            if !head_ready {
-                DYN_UNREADY_SKIP.fetch_add(1, Ordering::Relaxed);
-            } else {
-                DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
-            }
-        }
     }
-    res
 }
 
 fn lighting_boost_enabled() -> bool {
@@ -5093,6 +5219,14 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
 /// Returns `(split_active, three_way_active, four_way_active)`.
 fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
     if list == 0 || !lighting_split_enabled() {
+        return (false, false, false);
+    }
+    // When selective async compute lending (`Beside`) is active and the frame's
+    // lighting kinds (`0x820C`) need a second context (e.g. frame 0-1 before
+    // `handed_over` applies `good_kinds = 0x1843`, or explicit `LARP_BESIDE=on`),
+    // keep lighting unsplit on this frame so split consumers waiting on their
+    // producer can never deadlock against a 3-5 context lending pool.
+    if beside::get().is_some_and(beside::Beside::lighting_uses_second_context) {
         return (false, false, false);
     }
     let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_3way_enabled();
@@ -6199,9 +6333,12 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize, arg
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;
+    let mut task_number = 0u32;
     if task != 0 && base != 0 {
-        // SAFETY: `task` is a live record in `[0x9c3be60..]`; `[task]` is the phase object.
+        // SAFETY: `task` is a live record in `[0x9c3be60..]`; `[task]` is the phase object,
+        // and `[task + 0x2c]` is its frame task number (`PhaseRing::number`).
         unsafe {
+            task_number = ((task + 0x2C) as *const u32).read();
             let phase = (task as *const usize).read();
             if phase != 0 {
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
@@ -6281,6 +6418,29 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize, arg
         let _recording = larp_gpu::list::enter_recording_task();
         exec(task, gctx, async_ctx, arg4)
     };
+
+    // Selective async compute lending (`beside`): either pass the sender turn
+    // on for a job that ran without a second context, or return the lent
+    // context immediately so waiting workers can reuse it without waiting for
+    // the next queue-mutex cycle.
+    if let Some(b) = beside::get() {
+        if async_ctx == 0 {
+            if task != 0 {
+                // SAFETY: this worker just recorded `task` without a second context;
+                // all marks have been left and nobody else speaks for it.
+                unsafe { b.nothing(task_number) };
+            }
+        } else {
+            let seat = TLS_WORKER_SEAT.with(Cell::get);
+            if seat != 0 {
+                // SAFETY: `seat` is this worker's own table entry; its job just finished.
+                unsafe { b.take_back(seat) };
+            }
+            if TLS_BESIDE_PASSED.with(|c| c.replace(false)) {
+                release_credit(&ACTIVE_BESIDE_PASSED);
+            }
+        }
+    }
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if track_ema
@@ -6386,6 +6546,7 @@ fn exec_hook_needed(
     want_skip_yield: bool,
     want_background_phase: bool,
     want_prof: bool,
+    want_beside: bool,
 ) -> bool {
     want_lpt
         || want_light_split
@@ -6394,6 +6555,7 @@ fn exec_hook_needed(
         || want_skip_yield
         || want_background_phase
         || want_prof
+        || want_beside
 }
 
 fn lpt_wave_allowed(want_lpt: bool, exec_ok: bool, run_phases_hooked: bool) -> bool {
@@ -6401,13 +6563,20 @@ fn lpt_wave_allowed(want_lpt: bool, exec_ok: bool, run_phases_hooked: bool) -> b
 }
 
 /// Installs byte-verified retail 1.0.2.1 LPT wave scheduling, priority boosts,
-/// and phase-split hooks. Each hook group pre-verifies its bytes before
+/// phase-split hooks, and (when `threads > BUILT`) selective async compute
+/// context lending (`beside`). Each hook group pre-verifies its bytes before
 /// patching any site and falls back cleanly if unavailable.
-fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: usize) {
+fn install_lpt_scheduler(blake3_hex: &str, s: &'static Subrender, base: usize, threads: usize) -> String {
     if !is_retail_1_0_2_1(blake3_hex, s.run_phases) {
         tracing::info!("subrender LPT/splits: skipping (build is not byte-verified retail 1.0.2.1)");
-        return;
+        return "async compute off (non-retail build)".into();
     }
+    let beside_may = if threads > BUILT {
+        beside::env_requested(s.beside.good_kinds, s.beside.all_kinds)
+    } else {
+        None
+    };
+    let want_beside = beside_may.is_some();
     let mode = lpt_mode();
     let want_lpt = mode != LptMode::Off;
     let want_light_split = lighting_split_enabled();
@@ -6427,10 +6596,11 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         want_skip_yield,
         want_background_phase,
         lighting_prof_enabled(),
+        want_beside,
     );
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
-        return;
+        return "async compute off (not requested)".into();
     }
 
     LPT_THREADS.store(threads as u32, Ordering::Relaxed);
@@ -6460,11 +6630,11 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     // Every group pre-verifies all expected bytes before patching any site and
     // is placed whole or not at all (`install_sites`).
     unsafe {
-        // 1. Exec wrapper (feeds live EMA, priority boosts, split TLS roles and recording activity).
+        // 1. Exec wrapper (feeds live EMA, priority boosts, split TLS roles, beside turn/return and recording activity).
         let exec_ok = match install_sites(base, &[(SITE_EXEC, call(lpt_exec_task as *const () as usize))]) {
             Ok(()) => true,
             Err(e) => {
-                tracing::warn!("subrender LPT: exec hook not placed, disabling LPT/boosts/splits: {e}");
+                tracing::warn!("subrender LPT: exec hook not placed, disabling LPT/boosts/splits/beside: {e}");
                 false
             }
         };
@@ -6512,12 +6682,47 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
             );
         }
 
-        if lpt_wave_ok {
-            match install_sites(base, &[(SITE_POP_LOCK, call(lpt_worker_lock_and_pick as *const () as usize))]) {
-                Ok(()) => CREDIT_HOOKS_READY.store(true, Ordering::Release),
+        let mut pop_lock_ok = false;
+        if lpt_wave_ok || (want_beside && exec_ok) {
+            match install_sites(base, &[(SITE_POP_LOCK, call(lpt_worker_lock_and_pick_entry as *const () as usize))]) {
+                Ok(()) => {
+                    pop_lock_ok = true;
+                    if lpt_wave_ok {
+                        CREDIT_HOOKS_READY.store(true, Ordering::Release);
+                    }
+                }
                 Err(e) => tracing::warn!("subrender LPT: worker pop-lock hook not placed: {e}"),
             }
         }
+
+        // 2b. Selective async compute context lending (`Beside`) when expanded
+        //     beyond `BUILT` workers. Falls back cleanly to `async_compute = 0`
+        //     if not requested, if hooks failed, or if any patch site mismatches.
+        let beside_status = if threads <= BUILT {
+            "async compute native (5 workers)".to_string()
+        } else if let Some(may) = beside_may {
+            if exec_ok && pop_lock_ok {
+                let first_kinds = may[0];
+                match beside::install(&s.beside, base, threads, may) {
+                    Ok(contexts) => {
+                        tracing::info!(
+                            contexts,
+                            kinds = format_args!("{first_kinds:#x}"),
+                            "subrender beside: lending {contexts} async compute contexts (LARP_BESIDE)"
+                        );
+                        format!("async compute beside: {contexts} contexts lent (kinds={first_kinds:#x})")
+                    }
+                    Err(why) => {
+                        tracing::warn!("subrender beside: not installed ({why}); falling back to async compute off");
+                        format!("async compute off ({why})")
+                    }
+                }
+            } else {
+                format!("async compute off (worker hooks missing: exec_ok={exec_ok} pop_lock_ok={pop_lock_ok})")
+            }
+        } else {
+            "async compute off (disabled by LARP_BESIDE / LARP_ASYNC_COMPUTE)".to_string()
+        };
 
         //    Waking a wave's workers after its sentinels: the wait hook
         //    makes the wakes the wave lock holds back, so without it none is
@@ -6668,11 +6873,13 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         }
 
         tracing::info!(
-            "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost} skip_yield={} defer_wake={}",
+            "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost} skip_yield={} defer_wake={} beside={}",
             CREDIT_HOOKS_READY.load(Ordering::Relaxed) && lpt_dynamic_pop_enabled(),
             SKIP_YIELD_ARMED.load(Ordering::Relaxed),
             DEFER_WAKE_READY.load(Ordering::Relaxed),
+            beside::get().is_some(),
         );
+        beside_status
     }
 }
 
@@ -6982,6 +7189,22 @@ fn asked(most: usize) -> Option<usize> {
     resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
+/// Installs the `frame_run_render_phases` detour into `RUN_PHASES` if not yet
+/// placed, so LPT wave scheduling, deferred wake, and Lighting/P11 splits work
+/// both at stock `BUILT` (`5`) workers and when expanded to `6..=8` workers.
+fn detour_run_phases(s: &Subrender, base: usize) -> Result<(), String> {
+    if RUN_PHASES.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+    // SAFETY: `s.run_phases` belongs to this exact build mapped at `base`, and
+    // no title code runs yet.
+    let end = unsafe { larp_loader::function_ends(base, &[s.run_phases as u32]) }[0]
+        .ok_or_else(|| format!("title+{:#x} is no function of the image", s.run_phases))?;
+    // SAFETY: as above.
+    unsafe { larp_loader::detour_found(base + s.run_phases, base + end as usize, run_phases as *const () as usize, &RUN_PHASES) }
+        .map_err(|e| format!("frame_run_render_phases at title+{:#x} not placed: {e}", s.run_phases))
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -6994,7 +7217,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
-        install_lpt_scheduler(blake3_hex, s, base, BUILT);
+        if let Err(e) = detour_run_phases(s, base) {
+            tracing::warn!("subrender LPT: {e}; wave LPT/splits unavailable at {BUILT} workers");
+        }
+        let status = install_lpt_scheduler(blake3_hex, s, base, BUILT);
+        tracing::info!("recording threads: {BUILT} (stock); {status}");
         return;
     };
     let added = &s.added[..threads - BUILT];
@@ -7031,9 +7258,20 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => {
-            install_lpt_scheduler(blake3_hex, s, base, threads);
+            let beside_status = install_lpt_scheduler(blake3_hex, s, base, threads);
+            if beside::get().is_none() {
+                let mut off = s.async_compute.old.to_vec();
+                *off.last_mut().expect("non-empty patch") = 0;
+                // SAFETY: verified in `place`; no title thread runs yet.
+                if let Err(e) = unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &off) } {
+                    tracing::warn!(
+                        "recording threads: async compute's switch at title+{:#x} not patched: {e}",
+                        s.async_compute.rva
+                    );
+                }
+            }
             tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; {beside_status}"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
@@ -7143,8 +7381,974 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    detour_run_phases(s, base)?;
+    // Verify `async_compute`'s switch bytes before raising the thread count,
+    // so `recording_threads` can safely fall back to `0` if `beside` is not installed.
+    unsafe {
+        verify_byte_checks(
+            base,
+            &[ByteCheck { name: "async compute's switch", rva: s.async_compute.rva, expected: s.async_compute.old }],
+        )
+    }?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+// ============================================================================
+// Selective Async Compute Context Lending (`LARP_BESIDE`)
+// Ported from `native/crates/hustler-pc/src/engine/beside.rs`.
+// ============================================================================
+mod beside {
+    use std::arch::x86_64::cmpxchg16b;
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    use larp_game::mips::CallSite;
+    use larp_game::subrender::{self, Site};
+
+    use super::{ByteCheck, P11_B_PHASE, PART_A2_PHASE, PART_B_PHASE, PART_C_PHASE, verify_byte_checks};
+
+    /// How many sender places: more than a frame has jobs.
+    const COUNT: usize = 256;
+    /// No queue chosen, in a place or in a mark.
+    const NONE: u8 = 0xFF;
+    /// Place state byte (at bit 32).
+    const TURN: u8 = 1;
+    const DONE: u8 = 2;
+    const DONE_EMPTY: u8 = DONE | TURN;
+    /// Async compute kind bits used by the lighting phase (`0x15B_4AA0`).
+    const LIGHTING_KINDS: u32 = 0x820C;
+    /// Retail `0x43C_42DC: call 0x4E9_B630` (`unlock(queue_mutex)`), required by the retry loop.
+    const UNLOCK_SITE: ByteCheck = ByteCheck {
+        name: "beside queue unlock",
+        rva: 0x43C_42DC,
+        expected: &[0xE8, 0x4F, 0x73, 0xAD, 0x00],
+    };
+
+    /// A job's place, as the engine lays it out.
+    #[repr(C, align(32))]
+    struct Place {
+        /// Low 64 bits: job number (32), state (8), queue (8), waiter (8).
+        /// High 64 bits: list pointer head (most recent first).
+        word: UnsafeCell<u128>,
+        first: UnsafeCell<usize>,
+        last: UnsafeCell<usize>,
+    }
+
+    // SAFETY: `word` is accessed atomically via 16-byte `cmpxchg16b`; `first` and
+    // `last` are written only by the recording thread before passing the turn or
+    // by the thread holding the turn.
+    unsafe impl Sync for Place {}
+
+    static PLACES: [Place; COUNT] = [const {
+        Place {
+            word: UnsafeCell::new(0),
+            first: UnsafeCell::new(0),
+            last: UnsafeCell::new(0),
+        }
+    }; COUNT];
+
+    struct Sender {
+        pick: extern "system" fn(usize) -> u8,
+        send: extern "system" fn(usize, u8, u8, usize, usize),
+        unused: extern "system" fn(usize, u8),
+    }
+
+    pub(super) struct Beside {
+        table: &'static subrender::Beside,
+        base: usize,
+        switch: usize,
+        kinds_at: usize,
+        sender_at: usize,
+        sender: Sender,
+        places: &'static [Place],
+        contexts: u32,
+        asked: AtomicU32,
+        free: Mutex<Vec<usize>>,
+        may: Vec<u32>,
+        turn: AtomicUsize,
+    }
+
+    static BESIDE: OnceLock<Beside> = OnceLock::new();
+    static STAYED: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn get() -> Option<&'static Beside> {
+        BESIDE.get()
+    }
+
+    /// Mirrors `larp_gpu::queues::async_compute()`: on by default unless
+    /// `LARP_ONE_QUEUE=1` or `LARP_ASYNC_COMPUTE=0|off|false|no`.
+    pub(super) fn host_async_compute_on(one_queue: Option<&str>, async_compute: Option<&str>) -> bool {
+        if one_queue.is_some_and(|v| v == "1") {
+            return false;
+        }
+        !async_compute.map(str::trim).is_some_and(|v| {
+            matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    }
+
+    /// Parses `LARP_BESIDE` (with fallback to `LARP_PC_BESIDE`):
+    /// - unset: `Some(vec![good])` when `host_async` is true, else `None`.
+    /// - `0`/`off`/`false`/`no`/empty: `None` (restores old `async_compute = 0`).
+    /// - `1`/`good`/`default`: `Some(vec![good])`.
+    /// - `on`/`all`: `Some(vec![all])`.
+    /// - hex bitmask or `+`-separated stretch sequence: masked with `all`.
+    pub(super) fn asked(said: Option<&str>, host_async: bool, good: u32, all: u32) -> Option<Vec<u32>> {
+        let Some(said) = said else {
+            return host_async.then(|| vec![good]);
+        };
+        let trimmed = said.trim();
+        if trimmed.is_empty()
+            || matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        {
+            return None;
+        }
+        if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "good" | "default") {
+            return Some(vec![good]);
+        }
+        let parse_one = |one: &str| {
+            let t = one.trim();
+            match t.to_ascii_lowercase().as_str() {
+                "on" | "all" => Some(all),
+                "good" | "default" => Some(good),
+                _ => {
+                    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+                    u32::from_str_radix(hex, 16).ok().map(|k| k & all)
+                }
+            }
+        };
+        trimmed.split('+').map(parse_one).collect()
+    }
+
+    pub(super) fn env_requested(good: u32, all: u32) -> Option<Vec<u32>> {
+        let env_val = std::env::var("LARP_BESIDE")
+            .ok()
+            .or_else(|| std::env::var("LARP_PC_BESIDE").ok());
+        let host_async = host_async_compute_on(
+            std::env::var("LARP_ONE_QUEUE").ok().as_deref(),
+            std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref(),
+        );
+        asked(env_val.as_deref(), host_async, good, all)
+    }
+
+    /// Spare second contexts left after the render thread's and one per recording thread.
+    pub(super) fn left(contexts: usize, threads: usize) -> u32 {
+        contexts.saturating_sub(1 + threads).min(threads) as u32
+    }
+
+    fn goes_to(base: usize, call: &CallSite) -> usize {
+        let to = i32::from_le_bytes(call.bytes[1..].try_into().expect("four bytes"));
+        (base + call.rva + 5).wrapping_add_signed(to as isize)
+    }
+
+    unsafe fn get_at<T: Copy>(at: usize) -> T {
+        // SAFETY: caller guarantees valid readable address.
+        unsafe { (at as *const T).read_volatile() }
+    }
+
+    unsafe fn put_at<T>(at: usize, value: T) {
+        // SAFETY: caller guarantees valid writable address.
+        unsafe { (at as *mut T).write_volatile(value) }
+    }
+
+    fn thread_block() -> usize {
+        let array: usize;
+        // SAFETY: reads the calling thread's TLS array pointer from `gs:[0x58]`.
+        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+        match larp_loader::title_tls_index() {
+            // SAFETY: valid TLS module slot in the thread's TLS array.
+            Some(slot) if array != 0 => unsafe { ((array + slot as usize * 8) as *const usize).read() },
+            _ => 0,
+        }
+    }
+
+    /// Context-lending eligibility plan for the front non-NULL segment `0..n`
+    /// of the worker ring.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Eligibility {
+        /// At least one task in `0..n` is eligible; `fallback` is the earliest
+        /// eligible index, `min_beside_j` is the oldest `beside` task by frame
+        /// task number, and `may_pass` indicates whether a later `beside` task
+        /// may take a context ahead of `min_beside_j`.
+        Ready { fallback: usize, min_beside_j: Option<usize>, may_pass: bool },
+        /// Every task in `0..n` needs a context, none is free, and a NULL
+        /// sentinel sits at index `sentinel`: rotate it to front to rest.
+        RestAt(usize),
+        /// Every task in `0..n` needs a context, none is free, and no sentinel
+        /// is queued yet (`n == count`): unlock, yield, and retry.
+        Wait,
+    }
+
+    /// Computes context-lending eligibility while reserving at least 1 context
+    /// for the oldest remaining `beside` job (smallest frame task number) so
+    /// hoisted `beside` jobs can never starve an earlier one.
+    pub(super) fn plan_eligibility(
+        needs: &[bool],
+        numbers: &[u32],
+        count: usize,
+        free: u32,
+        contexts: u32,
+        active_passed: u32,
+    ) -> Eligibility {
+        debug_assert_eq!(needs.len(), numbers.len());
+        let n = needs.len();
+        let min_beside_j = needs
+            .iter()
+            .enumerate()
+            .filter(|&(_, &need)| need)
+            .min_by_key(|&(j, _)| numbers[j])
+            .map(|(j, _)| j);
+        let may_pass = active_passed + 1 < contexts;
+        let fallback = (0..n).find(|&j| !needs[j] || (free > 0 && (may_pass || min_beside_j == Some(j))));
+        match fallback {
+            Some(fallback) => Eligibility::Ready { fallback, min_beside_j, may_pass },
+            None if n < count => Eligibility::RestAt(n),
+            None => Eligibility::Wait,
+        }
+    }
+
+    impl Beside {
+        pub(super) fn contexts(&self) -> u32 {
+            self.contexts
+        }
+
+        pub(super) fn free(&self) -> u32 {
+            self.free.lock().unwrap_or_else(PoisonError::into_inner).len() as u32
+        }
+
+        pub(super) fn on(&self) -> bool {
+            // SAFETY: the engine's async-compute enabled byte.
+            unsafe { get_at::<u8>(self.switch) & 1 != 0 }
+        }
+
+        pub(super) fn may(&self) -> u32 {
+            self.may[self.turn.load(Relaxed) % self.may.len()]
+        }
+
+        fn in_use(&self) -> u32 {
+            // SAFETY: engine's two kind masks (prepared and recorded frames).
+            unsafe { get_at::<u32>(self.kinds_at) | get_at::<u32>(self.kinds_at + 4) }
+        }
+
+        /// True while the engine's active kind masks include any bit used by
+        /// the lighting phase (`0x15B_4AA0`, kinds `0x820C`).
+        pub(super) fn lighting_uses_second_context(&self) -> bool {
+            self.on() && (self.in_use() & LIGHTING_KINDS) != 0
+        }
+
+        /// Canonical engine phase function RVA for `phase`, mapping VODKA's
+        /// injected Lighting and Phase 11 split phases back to their parent
+        /// phase function so `uses` classification stays exact.
+        ///
+        /// # Safety
+        /// `phase` is a live `RagePhase` record.
+        unsafe fn phase_function(&self, phase: usize) -> usize {
+            if phase == PART_A2_PHASE.addr() || phase == PART_B_PHASE.addr() || phase == PART_C_PHASE.addr() {
+                0x15B_4AA0
+            } else if phase == P11_B_PHASE.addr() {
+                0x125_8AD0
+            } else {
+                // SAFETY: caller guarantees `phase` is a live `RagePhase`.
+                unsafe { get_at::<usize>(phase + self.table.record) }.wrapping_sub(self.base)
+            }
+        }
+
+        /// Whether `phase` needs a second context for the active frame's kinds.
+        ///
+        /// # Safety
+        /// `phase` is a live `RagePhase` record.
+        pub(super) unsafe fn needs_phase(&self, phase: usize) -> bool {
+            // SAFETY: caller guarantees `phase` is a live `RagePhase`.
+            let job = unsafe { self.phase_function(phase) };
+            let uses = self.table.uses;
+            match uses.binary_search_by_key(&job, |u| u.0) {
+                Ok(k) => uses[k].1 & self.in_use() != 0,
+                Err(_) => self.table.drawing.binary_search(&job).is_err(),
+            }
+        }
+
+        /// Lends the worker at `seat` a spare second context.
+        ///
+        /// # Safety
+        /// `seat` is the calling worker's element of the worker table, with no
+        /// second context currently attached.
+        pub(super) unsafe fn lend(&self, seat: usize) -> bool {
+            let Some(second) = self.free.lock().unwrap_or_else(PoisonError::into_inner).pop() else {
+                return false;
+            };
+            let t = self.table;
+            // SAFETY: `seat` belongs to this worker; `second` is exclusively owned while popped.
+            unsafe {
+                let first = get_at::<usize>(seat + t.drawn_with);
+                put_at(first + t.pair, second);
+                put_at(second + t.pair, first);
+                put_at(second + t.mark, get_at::<u32>(first + t.mark));
+                put_at(seat + t.at, second);
+            }
+            true
+        }
+
+        /// Returns any second context lent to `seat`.
+        ///
+        /// # Safety
+        /// `seat` is the calling worker's element of the worker table and its
+        /// job is done.
+        pub(super) unsafe fn take_back(&self, seat: usize) {
+            let t = self.table;
+            // SAFETY: `seat` belongs to this worker; `second` is detached before pushing to `free`.
+            unsafe {
+                let second = get_at::<usize>(seat + t.at);
+                if second == 0 {
+                    return;
+                }
+                put_at(seat + t.at, 0usize);
+                put_at(get_at::<usize>(seat + t.drawn_with) + t.pair, 0usize);
+                put_at(second + t.pair, 0usize);
+                self.free.lock().unwrap_or_else(PoisonError::into_inner).push(second);
+            }
+        }
+
+        /// Marks job `number` as done without a second context (no compute lists).
+        ///
+        /// # Safety
+        /// The calling thread just finished recording `number` without a second
+        /// context, and nobody else speaks for it.
+        pub(super) unsafe fn nothing(&self, number: u32) {
+            // SAFETY: engine's sender pointer and `cmpxchg16b` checked at install.
+            unsafe {
+                let sender = get_at::<usize>(self.sender_at);
+                if self.on() && sender != 0 && has_turn(find(self.places, number)) {
+                    pass_on(&self.sender, self.places, sender, number, NONE);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "cmpxchg16b")]
+    unsafe fn load(word: *mut u128) -> u128 {
+        // SAFETY: 16-byte aligned `Place::word`.
+        unsafe { cmpxchg16b(word, 0, 0, SeqCst, SeqCst) }
+    }
+
+    fn free_word(number: u32, state: u8) -> u128 {
+        u128::from(number) | u128::from(state) << 32 | u128::from(NONE) << 40
+    }
+
+    fn free_all(places: &[Place]) {
+        for (number, place) in (0u32..).zip(places) {
+            // SAFETY: called at frame start / install before any job uses the ring.
+            unsafe {
+                place.word.get().write(free_word(number, if number == 0 { TURN } else { 0 }));
+                place.first.get().write(0);
+                place.last.get().write(0);
+            }
+        }
+    }
+
+    #[target_feature(enable = "cmpxchg16b")]
+    unsafe fn find(places: &[Place], number: u32) -> &Place {
+        let place = &places[number as usize % places.len()];
+        // SAFETY: aligned `Place::word`.
+        while unsafe { load(place.word.get()) } as u32 != number {
+            std::thread::yield_now();
+        }
+        place
+    }
+
+    #[target_feature(enable = "cmpxchg16b")]
+    unsafe fn pass_on(engine: &Sender, places: &[Place], sender: usize, mut number: u32, mut queue: u8) {
+        // SAFETY: mirrors the engine's sender layout and mark list transitions under turn ownership.
+        unsafe {
+            let first_queue = ((sender + 0x8) as *const u8).read();
+            let queues = ((sender + 0xC) as *const u32).read();
+            let marks = ((sender + 0x10) as *const *mut u32).read();
+            loop {
+                let place = &places[number as usize % places.len()];
+                let word = place.word.get();
+                let mut seen = load(word);
+                let mut sent = 0usize;
+                loop {
+                    let state = (seen >> 32) as u8;
+                    let list = (seen >> 64) as usize;
+                    if state != 0 {
+                        break;
+                    }
+                    if list != sent {
+                        if queue == NONE {
+                            queue = (engine.pick)(sender);
+                        }
+                        (engine.send)(sender, queue, 1, list, sent);
+                        sent = list;
+                    }
+                    let turn = (seen & 0x00FF_0000_FFFF_FFFF) | u128::from(queue) << 40 | u128::from(TURN) << 32;
+                    let found = cmpxchg16b(word, seen, turn, SeqCst, SeqCst);
+                    if found == seen {
+                        return;
+                    }
+                    seen = found;
+                }
+                let (state, list) = ((seen >> 32) as u8, (seen >> 64) as usize);
+                let mut to = if queue == NONE { (seen >> 40) as u8 } else { queue };
+                if list != sent {
+                    if to == NONE {
+                        to = (engine.pick)(sender);
+                    }
+                    (engine.send)(sender, to, u8::from(state == DONE), list, sent);
+                }
+                if to != NONE {
+                    let on_it = marks.add(usize::from(to.wrapping_sub(first_queue)));
+                    let mut mark = place.first.get().read();
+                    while mark != 0 {
+                        let queue_of = (mark + 0x30) as *mut u8;
+                        if queue_of.read() == NONE {
+                            queue_of.write(to);
+                            on_it.write(on_it.read().wrapping_add(1));
+                        }
+                        mark = ((mark + 0x38) as *const usize).read();
+                    }
+                    if on_it.read() == 0 {
+                        (engine.unused)(sender, to);
+                    }
+                }
+                place.first.get().write(0);
+                let mut mark = place.last.get().read();
+                while mark != 0 {
+                    let queue_of = (mark + 0x30) as *mut u8;
+                    let was = queue_of.read();
+                    let k = u32::from(was).wrapping_sub(u32::from(first_queue));
+                    if k < queues {
+                        let on_it = marks.add(k as usize);
+                        on_it.write(on_it.read().wrapping_sub(1));
+                        if on_it.read() == 0 {
+                            (engine.unused)(sender, was);
+                        }
+                    }
+                    let next = ((mark + 0x40) as *const usize).read();
+                    queue_of.write(NONE);
+                    ((mark + 0x38) as *mut [usize; 2]).write([0; 2]);
+                    mark = next;
+                }
+                place.last.get().write(0);
+                let free = free_word(number.wrapping_add(places.len() as u32), 0);
+                loop {
+                    let found = cmpxchg16b(word, seen, free, SeqCst, SeqCst);
+                    if found == seen {
+                        break;
+                    }
+                    seen = found;
+                }
+                number = number.wrapping_add(1);
+                queue = NONE;
+            }
+        }
+    }
+
+    #[target_feature(enable = "cmpxchg16b")]
+    unsafe fn has_turn(place: &Place) -> bool {
+        let word = place.word.get();
+        // SAFETY: aligned `Place::word`.
+        let mut seen = unsafe { load(word) };
+        loop {
+            if (seen >> 32) as u8 != 0 {
+                return true;
+            }
+            let found = unsafe { cmpxchg16b(word, seen, seen | u128::from(DONE_EMPTY) << 32, SeqCst, SeqCst) };
+            if found == seen {
+                return false;
+            }
+            seen = found;
+        }
+    }
+
+    extern "system" fn place_of(_sender: usize, number: u32) -> usize {
+        // SAFETY: `cmpxchg16b` verified at install.
+        unsafe { find(&PLACES, number) }.word.get() as usize
+    }
+
+    extern "system" fn turn_passed(sender: usize, number: u32, queue: u8) {
+        let b = BESIDE.get().expect("set before the call comes here");
+        // SAFETY: called by the engine on the thread holding the turn.
+        unsafe { pass_on(&b.sender, &PLACES, sender, number, queue) };
+    }
+
+    extern "system" fn frame_begins(_sender: usize) {
+        free_all(&PLACES);
+    }
+
+    fn handed_over(_: usize, _: usize) {
+        if let Some(b) = BESIDE.get() {
+            // SAFETY: engine's prepared-frame kind mask word.
+            unsafe { put_at(b.kinds_at, b.may()) };
+        }
+    }
+
+    extern "system" fn structures_beside() -> u8 {
+        let b = BESIDE.get().expect("set before the call comes here");
+        // SAFETY: engine's two zero-arg predicate functions.
+        let [structures, rays] = [goes_to(b.base, &b.table.structures), b.base + b.table.rays]
+            .map(|at| unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(at) }());
+        structures & rays
+    }
+
+    unsafe fn has_none(table: &subrender::Beside, block: usize) -> bool {
+        // SAFETY: caller passes a live title TLS block.
+        unsafe { get_at::<u8>(block + table.thread_flags) & table.records != 0 && get_at::<usize>(block + table.second) == 0 }
+    }
+
+    extern "system" fn general_beside() -> u8 {
+        let b = BESIDE.get().expect("set before the call comes here");
+        // SAFETY: engine's zero-arg predicate function.
+        let goes = unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(goes_to(b.base, &b.table.general[0])) }();
+        let block = thread_block();
+        // SAFETY: calling thread's own title TLS block.
+        if goes != 0 && block != 0 && unsafe { has_none(b.table, block) } {
+            STAYED.fetch_add(1, Relaxed);
+            return 0;
+        }
+        goes
+    }
+
+    extern "system" fn make(descriptor: usize) -> usize {
+        let Some(b) = BESIDE.get() else { return 0 };
+        if b.asked.fetch_add(1, Relaxed) >= b.contexts {
+            return 0;
+        }
+        // SAFETY: engine's second-context factory and fresh returned context.
+        unsafe {
+            let engines: extern "system" fn(usize) -> usize = std::mem::transmute(goes_to(b.base, &b.table.make));
+            let second = engines(descriptor);
+            if second == 0 {
+                tracing::warn!("subrender beside: no context created for async compute; disabling switch");
+                put_at(b.switch, 0u8);
+                return 0;
+            }
+            let first = get_at::<usize>(second + b.table.pair);
+            if first != 0 {
+                put_at(first + b.table.pair, 0usize);
+            }
+            put_at(second + b.table.pair, 0usize);
+            b.free.lock().unwrap_or_else(PoisonError::into_inner).push(second);
+        }
+        0
+    }
+
+    /// Pre-verifies every `Beside` patch/call site before modifying any byte,
+    /// then installs the 256-slot sender ring and context-lending hooks.
+    ///
+    /// # Safety
+    /// Retail `1.0.2.1` image is mapped at `base` and no title thread runs yet.
+    pub(super) unsafe fn install(
+        table: &'static subrender::Beside,
+        base: usize,
+        threads: usize,
+        may: Vec<u32>,
+    ) -> Result<u32, String> {
+        let contexts = left(table.contexts, threads);
+        if contexts == 0 {
+            return Err("no spare contexts are left".into());
+        }
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return Err("CPU lacks cmpxchg16b".into());
+        }
+        if may.is_empty() {
+            return Err("no kinds selected".into());
+        }
+
+        // Pre-verify every site before touching any instruction so a mismatch
+        // leaves the binary untouched for clean fallback to `async_compute = 0`.
+        let mut checks = vec![
+            UNLOCK_SITE,
+            ByteCheck { name: "beside place", rva: table.place.rva, expected: table.place.old },
+            ByteCheck { name: "beside pass_on", rva: table.pass_on.rva, expected: table.pass_on.old },
+            ByteCheck { name: "beside frame_begins", rva: table.frame_begins.rva, expected: table.frame_begins.old },
+            ByteCheck { name: "beside without", rva: table.without.rva, expected: table.without.old },
+            ByteCheck { name: "beside make", rva: table.make.rva, expected: &table.make.bytes },
+            ByteCheck { name: "beside structures", rva: table.structures.rva, expected: &table.structures.bytes },
+            ByteCheck { name: "beside handed", rva: table.handed.rva, expected: &table.handed.bytes },
+        ];
+        for site in table.general {
+            checks.push(ByteCheck { name: "beside general", rva: site.rva, expected: &site.bytes });
+        }
+        // SAFETY: mapped image at `base`.
+        unsafe { verify_byte_checks(base, &checks) }?;
+
+        free_all(&PLACES);
+
+        // SAFETY: verified retail functions at `base`.
+        let sender = unsafe {
+            Sender {
+                pick: std::mem::transmute::<usize, extern "system" fn(usize) -> u8>(base + table.pick),
+                send: std::mem::transmute::<usize, extern "system" fn(usize, u8, u8, usize, usize)>(base + table.send),
+                unused: std::mem::transmute::<usize, extern "system" fn(usize, u8)>(base + table.unused),
+            }
+        };
+        let patch = |site: &Site, new: &[u8]| {
+            // SAFETY: bytes pre-verified; no title thread runs yet.
+            unsafe { larp_loader::patch(base + site.rva, site.old, new) }.map_err(|e| format!("at +{:#x}: {e}", site.rva))
+        };
+        let replace = |site: &Site, ours: usize| {
+            let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+            jump.extend((ours as u64).to_le_bytes());
+            patch(site, &jump)
+        };
+        replace(&table.place, place_of as *const () as usize)?;
+        replace(&table.pass_on, turn_passed as *const () as usize)?;
+        replace(&table.frame_begins, frame_begins as *const () as usize)?;
+        let general = table.general.iter().map(|site| (site, general_beside as *const () as usize));
+        for (site, ours) in [(&table.make, make as *const () as usize), (&table.structures, structures_beside as *const () as usize)]
+            .into_iter()
+            .chain(general)
+        {
+            // SAFETY: bytes pre-verified; no title thread runs yet.
+            unsafe { larp_loader::call_site(base + site.rva, &site.bytes, ours) }
+                .map_err(|e| format!("at +{:#x}: {e}", site.rva))?;
+        }
+        // SAFETY: as above.
+        unsafe { larp_loader::call_after(base + table.handed.rva, &table.handed.bytes, handed_over, 0) }
+            .map_err(|e| format!("at +{:#x}: {e}", table.handed.rva))?;
+        // `nop word [rax + rax]`: a thread without a second context is fine.
+        patch(&table.without, &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00])?;
+
+        let _ = BESIDE.set(Beside {
+            table,
+            base,
+            switch: base + table.switch,
+            kinds_at: base + table.kinds,
+            sender_at: base + table.sender,
+            sender,
+            places: &PLACES,
+            contexts,
+            asked: AtomicU32::new(0),
+            free: Mutex::default(),
+            may,
+            turn: AtomicUsize::new(0),
+        });
+        Ok(contexts)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::RefCell;
+
+        use super::*;
+
+        thread_local! {
+            static DID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn did(what: String) {
+            DID.with_borrow_mut(|d| d.push(what));
+        }
+
+        extern "system" fn pick(_: usize) -> u8 {
+            did("pick".into());
+            7
+        }
+
+        extern "system" fn send(_: usize, queue: u8, all: u8, list: usize, until: usize) {
+            did(format!("send {list:#x}..{until:#x} on {queue}, all {all}"));
+        }
+
+        extern "system" fn unused(_: usize, queue: u8) {
+            did(format!("unused {queue}"));
+        }
+
+        const FAKE: Sender = Sender { pick, send, unused };
+
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct Fields {
+            used: usize,
+            first: u8,
+            queues: u32,
+            marks: *mut u32,
+        }
+
+        #[repr(C, align(16))]
+        #[allow(dead_code)]
+        struct Mark {
+            pad: [u8; 0x30],
+            queue: u8,
+            next_first: usize,
+            next_last: usize,
+        }
+
+        fn places<const N: usize>() -> [Place; N] {
+            let p = [const {
+                Place {
+                    word: UnsafeCell::new(0),
+                    first: UnsafeCell::new(0),
+                    last: UnsafeCell::new(0),
+                }
+            }; N];
+            free_all(&p);
+            p
+        }
+
+        fn word(place: &Place) -> u128 {
+            // SAFETY: owned by the test.
+            unsafe { place.word.get().read() }
+        }
+
+        fn fake(base: usize, contexts: Vec<usize>) -> &'static Beside {
+            let table = &larp_game::hooks::hooks(super::super::RETAIL_1_0_2_1_BLAKE3)
+                .unwrap()
+                .subrender
+                .unwrap()
+                .beside;
+            fn stays<T>(what: T) -> usize {
+                std::ptr::from_ref(Box::leak(Box::new(what))) as usize
+            }
+            let sender = stays(Fields {
+                used: 0,
+                first: 6,
+                queues: 4,
+                marks: Box::leak(Box::new([0u32; 4])).as_mut_ptr(),
+            });
+            Box::leak(Box::new(Beside {
+                table,
+                base,
+                switch: stays(1u8),
+                kinds_at: stays([table.good_kinds; 2]),
+                sender_at: stays(sender),
+                sender: FAKE,
+                places: Box::leak(Box::new(places::<COUNT>())),
+                contexts: contexts.len() as u32,
+                asked: AtomicU32::new(0),
+                free: Mutex::new(contexts),
+                may: vec![table.good_kinds],
+                turn: AtomicUsize::new(0),
+            }))
+        }
+
+        #[test]
+        fn beside_env_defaults_to_good_kinds_when_async_compute_is_on() {
+            const GOOD: u32 = 0x1843;
+            const ALL: u32 = 0xDE4F;
+            assert_eq!(fake(0, vec![]).table.good_kinds, GOOD);
+            assert!(host_async_compute_on(None, None));
+            assert!(host_async_compute_on(Some("0"), Some("1")));
+            assert!(!host_async_compute_on(Some("1"), None));
+            assert!(!host_async_compute_on(None, Some("0")));
+            assert!(!host_async_compute_on(None, Some(" off ")));
+
+            assert_eq!(asked(None, true, GOOD, ALL), Some(vec![GOOD]));
+            assert_eq!(asked(None, false, GOOD, ALL), None);
+            for off in ["0", " off ", "", "false", "NO", "maybe", "4+x"] {
+                assert_eq!(asked(Some(off), true, GOOD, ALL), None, "{off}");
+            }
+            assert_eq!(asked(Some("1"), false, GOOD, ALL), Some(vec![GOOD]));
+            assert_eq!(asked(Some("good"), false, GOOD, ALL), Some(vec![GOOD]));
+            assert_eq!(asked(Some("on"), false, GOOD, ALL), Some(vec![ALL]));
+            assert_eq!(asked(Some("0x40"), true, GOOD, ALL), Some(vec![0x40]));
+            assert_eq!(asked(Some("on+00+5e43"), true, GOOD, ALL), Some(vec![ALL, 0, 0x5E43 & ALL]));
+        }
+
+        #[test]
+        fn spare_contexts_match_engine_twelve_context_limit() {
+            assert_eq!((5..=8).map(|threads| left(12, threads)).collect::<Vec<_>>(), [5, 5, 4, 3]);
+            assert_eq!(left(12, 11), 0);
+            assert_eq!(left(5, 8), 0);
+        }
+
+        #[test]
+        fn all_general_work_calls_target_the_same_predicate() {
+            let b = fake(0x1000, vec![]);
+            assert_eq!(
+                b.table.general.iter().map(|site| goes_to(b.base, site)).collect::<std::collections::BTreeSet<_>>(),
+                [0x1000 + 0x522_DD70].into(),
+            );
+        }
+
+        #[test]
+        fn thread_without_second_context_detection() {
+            let table = fake(0, vec![]).table;
+            let mut block = vec![0u64; 0x260];
+            let at = block.as_mut_ptr() as usize;
+            // SAFETY: test's own buffer.
+            let with = |flags: u8, second: usize| unsafe {
+                put_at(at + table.thread_flags, flags);
+                put_at(at + table.second, second);
+                has_none(table, at)
+            };
+            assert_eq!(
+                [with(0, 0), with(1, 0), with(4, 0x1000), with(4, 0), with(2, 0), with(7, 0)],
+                [false, false, false, true, true, true],
+            );
+        }
+
+        #[test]
+        fn place_and_sender_layouts_match_engine() {
+            assert_eq!(std::mem::size_of::<Place>(), 32);
+            assert_eq!((std::mem::offset_of!(Place, first), std::mem::offset_of!(Place, last)), (0x10, 0x18));
+            assert_eq!(
+                (std::mem::offset_of!(Fields, first), std::mem::offset_of!(Fields, queues), std::mem::offset_of!(Fields, marks)),
+                (8, 12, 16),
+            );
+            assert_eq!(
+                (std::mem::offset_of!(Mark, queue), std::mem::offset_of!(Mark, next_first), std::mem::offset_of!(Mark, next_last)),
+                (0x30, 0x38, 0x40),
+            );
+            let p = places::<4>();
+            assert_eq!((word(&p[0]), word(&p[3])), (0xFF01_0000_0000, 0xFF00_0000_0003));
+        }
+
+        #[test]
+        fn out_of_order_jobs_send_in_frame_order_and_marks_stay_on_one_queue() {
+            DID.with_borrow_mut(Vec::clear);
+            let p = places::<8>();
+            let mut marks = [0u32; 4];
+            let sender = Fields { used: 0, first: 6, queues: 4, marks: marks.as_mut_ptr() };
+            let at = std::ptr::from_ref(&sender) as usize;
+            // SAFETY: test's own places and sender.
+            unsafe {
+                p[2].word.get().write(word(&p[2]) | u128::from(DONE) << 32 | 0xAAA0 << 64);
+                assert!(!has_turn(&p[1]));
+                assert_eq!((word(&p[1]) >> 32) as u8, DONE_EMPTY);
+                p[3].word.get().write(word(&p[3]) | 0xBBB0 << 64);
+                assert!(has_turn(&p[0]) && DID.with_borrow(Vec::is_empty));
+                pass_on(&FAKE, &p, at, 0, NONE);
+            }
+            assert_eq!(
+                DID.take(),
+                [
+                    "pick",
+                    "send 0xaaa0..0x0 on 7, all 1",
+                    "unused 7",
+                    "pick",
+                    "send 0xbbb0..0x0 on 7, all 1",
+                ]
+            );
+            for (k, number) in [(0, 8), (1, 9), (2, 10)] {
+                assert_eq!(word(&p[k]), free_word(number, 0));
+            }
+            // SAFETY: test's own places and sender.
+            unsafe { pass_on(&FAKE, &p, at, 3, 7) };
+            assert_eq!(DID.take(), ["unused 7"]);
+            assert_eq!((word(&p[3]), (word(&p[4]) >> 32) as u8), (free_word(11, 0), TURN));
+
+            // Marks stay on one queue until their last job finishes.
+            let p = places::<8>();
+            let mut marks = [0u32; 4];
+            let sender = Fields { used: 0, first: 6, queues: 4, marks: marks.as_mut_ptr() };
+            let at = std::ptr::from_ref(&sender) as usize;
+            let mut second = Mark { pad: [0; 0x30], queue: NONE, next_first: 0, next_last: 0 };
+            let mut first = Mark { pad: [0; 0x30], queue: NONE, next_first: std::ptr::from_mut(&mut second) as usize, next_last: 0 };
+            let (a, b) = (std::ptr::from_mut(&mut first) as usize, std::ptr::from_mut(&mut second) as usize);
+            // SAFETY: test's own marks and sender.
+            unsafe {
+                p[0].first.get().write(a);
+                put_at(b + 0x40, a);
+                pass_on(&FAKE, &p, at, 0, 8);
+                assert_eq!(sender.marks.cast::<[u32; 4]>().read(), [0, 0, 2, 0]);
+                assert!(DID.take().is_empty());
+                p[1].last.get().write(b);
+                pass_on(&FAKE, &p, at, 1, NONE);
+                assert_eq!(sender.marks.cast::<[u32; 4]>().read(), [0; 4]);
+                assert_eq!(DID.take(), ["unused 8"]);
+            }
+        }
+
+        #[test]
+        fn drawing_only_job_advances_turn_via_nothing_and_context_lends_as_pair() {
+            let room = |words: usize| Box::leak(vec![0u64; words].into_boxed_slice()).as_ptr() as usize;
+            let (first, second, seat) = (room(0x2500), room(0x2500), room(8));
+            let b = fake(0, vec![second]);
+            let t = b.table;
+            // SAFETY: owned buffers sized beyond `t.pair`.
+            unsafe {
+                put_at(seat + t.drawn_with, first);
+                put_at(first + t.mark, 0x3Eu32);
+                let pair = || (get_at::<usize>(seat + t.at), get_at::<usize>(first + t.pair), get_at::<usize>(second + t.pair));
+                b.take_back(seat);
+                assert_eq!((b.free(), pair()), (1, (0, 0, 0)));
+                assert!(b.lend(seat));
+                assert_eq!((b.free(), pair(), get_at::<u32>(second + t.mark)), (0, (second, second, first), 0x3E));
+                assert!(!b.lend(room(8)));
+                b.take_back(seat);
+                assert_eq!((b.free(), pair()), (1, (0, 0, 0)));
+
+                // Drawing-only job 1 finishes before 0, then 0 finishes -> turn advances to 2.
+                b.nothing(1);
+                assert_eq!(word(&b.places[1]) as u32, 1);
+                b.nothing(0);
+                assert_eq!((word(&b.places[0]) as u32, word(&b.places[1]) as u32), (COUNT as u32, COUNT as u32 + 1));
+                assert_eq!((word(&b.places[2]) >> 32) as u8, TURN);
+            }
+        }
+
+        #[test]
+        fn needs_phase_classifies_stock_and_split_phases() {
+            let b = fake(0x1_4000_0000, vec![]);
+            let t = b.table;
+            assert!(t.drawing.is_sorted() && t.uses.is_sorted_by_key(|u| u.0));
+            assert!(t.uses.iter().all(|u| u.1 != 0 && t.drawing.binary_search(&u.0).is_err()));
+
+            // Under default `good_kinds = 0x1843`:
+            // - Lighting (`0x15B_4AA0`, uses `0x820C`) and all its split parts need NO second context.
+            // - P11 (`0x125_8AD0`, uses `0x4600`) and `P11_B_PHASE` need NO second context (0x4600 & 0x1843 == 0).
+            // - RT BVH (`0x93_CD10`, uses `0x40`) and `0xC0_2530` (uses `0x3900`) DO need a second context.
+            // - Drawing-only (`0x4A_DB60`) needs NO second context.
+            // - Unknown function (`0x1234`) conservatively needs a second context.
+            // SAFETY: test's own words and static phase addresses.
+            unsafe {
+                put_at(b.kinds_at, [t.good_kinds, t.good_kinds]);
+                assert_eq!(t.good_kinds, 0x1843);
+                assert!(!b.lighting_uses_second_context());
+                let rec = |rva: usize| [0usize, 0x1_4000_0000 + rva];
+                assert!(!b.needs_phase(rec(0x4A_DB60).as_ptr() as usize));
+                assert!(!b.needs_phase(rec(0x15B_4AA0).as_ptr() as usize));
+                assert!(!b.needs_phase(PART_A2_PHASE.addr()));
+                assert!(!b.needs_phase(PART_B_PHASE.addr()));
+                assert!(!b.needs_phase(PART_C_PHASE.addr()));
+                assert!(!b.needs_phase(rec(0x125_8AD0).as_ptr() as usize));
+                assert!(!b.needs_phase(P11_B_PHASE.addr()));
+                assert!(b.needs_phase(rec(0x93_CD10).as_ptr() as usize));
+                assert!(b.needs_phase(rec(0xC0_2530).as_ptr() as usize));
+                assert!(b.needs_phase(rec(0x1234).as_ptr() as usize));
+
+                // Under `all_kinds = 0xDE4F`, lighting parts and P11 DO need a second context
+                // and `lighting_uses_second_context()` guards against splitting.
+                put_at(b.kinds_at, [t.all_kinds, t.all_kinds]);
+                assert!(b.lighting_uses_second_context());
+                assert!(b.needs_phase(PART_A2_PHASE.addr()));
+                assert!(b.needs_phase(PART_B_PHASE.addr()));
+                assert!(b.needs_phase(PART_C_PHASE.addr()));
+                assert!(b.needs_phase(rec(0x125_8AD0).as_ptr() as usize));
+                assert!(b.needs_phase(P11_B_PHASE.addr()));
+            }
+        }
+
+        #[test]
+        fn eligibility_reserves_last_context_for_oldest_beside_task_and_handles_exhaustion() {
+            // 3 contexts total, 2 already lent to hoisted beside tasks (`active_passed = 2`),
+            // 1 context free: slot 0 is a later beside task (num=30), slot 1 is the oldest
+            // beside task (num=10). Slot 0 must NOT steal the last context; slot 1 gets it.
+            assert_eq!(
+                plan_eligibility(&[true, true], &[30, 10], 4, 1, 3, 2),
+                Eligibility::Ready { fallback: 1, min_beside_j: Some(1), may_pass: false },
+            );
+            // With `active_passed = 1` (< contexts - 1 = 2), slot 0 may pass slot 1.
+            assert_eq!(
+                plan_eligibility(&[true, true], &[30, 10], 4, 1, 3, 1),
+                Eligibility::Ready { fallback: 0, min_beside_j: Some(1), may_pass: true },
+            );
+            // With 0 free contexts, skip beside tasks and pick the first non-beside task.
+            assert_eq!(
+                plan_eligibility(&[true, false, true], &[10, 11, 12], 5, 0, 3, 0),
+                Eligibility::Ready { fallback: 1, min_beside_j: Some(0), may_pass: true },
+            );
+            // All remaining tasks need a context and 0 are free, with a sentinel at index 2 (`n < count`).
+            assert_eq!(
+                plan_eligibility(&[true, true], &[10, 11], 4, 0, 3, 0),
+                Eligibility::RestAt(2),
+            );
+            // Same with no sentinel yet (`n == count`): unlock and wait.
+            assert_eq!(
+                plan_eligibility(&[true, true], &[10, 11], 2, 0, 3, 0),
+                Eligibility::Wait,
+            );
+        }
+    }
 }

@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = concat!(include_str!("transfer.hlsl"), r#"
 Texture2D<float4> plane : register(t0);
+Texture2D<float4> overlay : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
@@ -61,8 +62,7 @@ float4 correct_scene(Corner c) : SV_Target {
     }
     return col;
 }
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+float4 convert_ui(float4 col) {
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -78,15 +78,29 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
+float4 texel(Corner c) : SV_Target {
+    return convert_ui(plane.Sample(stretch, c.uv));
+}
+float4 composite(Corner c) : SV_Target {
+    // Exact 1:1 texel fetch of the scene back buffer + linear-sampled UI overlay,
+    // matching CopyResource + hardware premultiplied Src=ONE, Dst=INV_SRC_ALPHA blend
+    // in a single non-blended fullscreen pass.
+    float4 scene = plane.Load(int3(int2(c.at.xy), 0));
+    float4 ui = convert_ui(overlay.Sample(stretch, c.uv));
+    float inv_a = 1.0 - saturate(ui.a);
+    return float4(scene.rgb * inv_a + ui.rgb, scene.a * inv_a + ui.a);
+}
 "#);
 
-/// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+/// Views of planes, in a heap of ours used as a ring of 64 contiguous pairs:
+/// a view lasts until its list has run, and a present records one (or two for
+/// single-pass composite) for each plane it draws.
+const VIEWS: u32 = 128;
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format and pass kind
-/// (`None`: the host refused).
+/// signatures (1-SRV for single plane, 2-SRV for single-pass composite),
+/// and a pipeline for each back buffer format and pass kind (`None`: the
+/// host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -94,6 +108,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
+    composite_root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, PassKind, Option<ID3D12PipelineState>)>>,
 }
 
@@ -115,11 +130,10 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    fn make_root(device: &ID3D12Device, num_srvs: u32) -> windows::core::Result<ID3D12RootSignature> {
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: num_srvs,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -164,14 +178,22 @@ impl Pass {
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
         // SAFETY: the description points at the live parameter, range and
-        // sampler; the blob's bytes are used before it is dropped; plain
-        // heap creation and queries.
+        // sampler; the blob's bytes are used before it is dropped.
         unsafe {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            device.CreateRootSignature(0, bytes)
+        }
+    }
+
+    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let root = Self::make_root(device, 1)?;
+        let composite_root = Self::make_root(device, 2)?;
+        // SAFETY: plain heap creation and queries.
+        unsafe {
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -185,6 +207,7 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
+                composite_root,
                 made: Mutex::default(),
             })
         }
@@ -211,9 +234,14 @@ impl Pass {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         // The regular scene and UI shaders contain no correction math or branch.
-        let entry = if kind == PassKind::Corrected { s!("correct_scene") } else { s!("texel") };
+        let entry = match kind {
+            PassKind::Corrected => s!("correct_scene"),
+            PassKind::Composite => s!("composite"),
+            PassKind::Scene | PassKind::Overlay => s!("texel"),
+        };
         let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let blend = kind == PassKind::Overlay;
+        let root = if kind == PassKind::Composite { &self.composite_root } else { &self.root };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -233,7 +261,7 @@ impl Pass {
         // SAFETY: the description points at live data through the call.
         unsafe {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&self.root),
+                pRootSignature: std::mem::transmute_copy(root),
                 VS: code(&vs[..]),
                 PS: code(&ps[..]),
                 BlendState: blending,
@@ -260,6 +288,60 @@ enum PassKind {
     Scene,
     Overlay,
     Corrected,
+    Composite,
+}
+
+/// Whether `resource_format` can be viewed via an SRV of `swap_format` with
+/// identical raw channel values (no unintended sRGB decode or format mismatch).
+pub(crate) fn can_view_as_unorm(resource_format: DXGI_FORMAT, swap_format: DXGI_FORMAT) -> bool {
+    resource_format == swap_format
+        || matches!(
+            (resource_format, swap_format),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM)
+                | (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM)
+                | (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM)
+                | (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT)
+        )
+}
+
+/// Whether the single-pass `Composite` pipeline is available for `format`.
+pub(crate) fn composite_ready(host: &crate::host::Host, format: DXGI_FORMAT) -> bool {
+    pass(&host.device)
+        .and_then(|p| p.pipeline(&host.device, format, PassKind::Composite))
+        .is_some()
+}
+
+/// Records a single non-blended fullscreen triangle pass that composites
+/// `overlay` over `scene` directly into `back`, avoiding a full-resolution
+/// `CopyResource(&back, scene)` plus read-modify-write blend pass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_composite(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    scene: &ID3D12Resource,
+    scene_viewed: DXGI_FORMAT,
+    overlay: &ID3D12Resource,
+    overlay_viewed: DXGI_FORMAT,
+) -> bool {
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, PassKind::Composite) else { return false };
+    draw_composite(
+        pass,
+        &host.device,
+        list,
+        &pipeline,
+        host.rtv(0, Some(back), None),
+        size,
+        scene,
+        scene_viewed,
+        overlay,
+        overlay_viewed,
+        crate::hdr::hdr_active(),
+    );
+    true
 }
 
 impl Layer {
@@ -312,7 +394,7 @@ fn draw(
     layer: Layer,
     hdr: bool,
 ) {
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / 2)) * 2;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -379,6 +461,66 @@ fn draw(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_composite(
+    pass: &Pass,
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    pipeline: &ID3D12PipelineState,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    scene: &ID3D12Resource,
+    scene_viewed: DXGI_FORMAT,
+    overlay: &ID3D12Resource,
+    overlay_viewed: DXGI_FORMAT,
+    hdr: bool,
+) {
+    let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / 2)) * 2;
+    let srv = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: fmt,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + 1) * pass.step) as usize };
+    let gpu0 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    // SAFETY: an open list; two contiguous slots of our heap; live resources and
+    // process-lifetime pass objects.
+    unsafe {
+        device.CreateShaderResourceView(scene, Some(&srv(scene_viewed)), cpu0);
+        crate::shows::wrote(cpu0, Some(scene), "as a composite pass's view of the scene");
+        device.CreateShaderResourceView(overlay, Some(&srv(overlay_viewed)), cpu1);
+        crate::shows::wrote(cpu1, Some(overlay), "as a composite pass's view of the overlay");
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.composite_root);
+        list.SetPipelineState(pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu0);
+        let flags: u32 = if hdr { 2 } else { 0 };
+        let constants = [crate::hdr::paper_white().to_bits(), flags, 0.0f32.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[RECT {
+            left: 0,
+            top: 0,
+            right: size[0] as i32,
+            bottom: size[1] as i32,
+        }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn color_filter_and_overlay_shader_compiles() {
@@ -386,6 +528,146 @@ fn color_filter_and_overlay_shader_compiles() {
     crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
     crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
     crate::host::compile(SOURCE, s!("correct_scene"), s!("ps_5_1")).unwrap();
+    crate::host::compile(SOURCE, s!("composite"), s!("ps_5_1")).unwrap();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn composite_matches_copy_plus_overlay_in_sdr_and_hdr10() -> windows::core::Result<()> {
+    use crate::host::transition;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+    use windows::core::Interface;
+
+    assert!(can_view_as_unorm(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM));
+    assert!(can_view_as_unorm(DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM));
+    assert!(can_view_as_unorm(DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM));
+    assert!(!can_view_as_unorm(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM));
+
+    // SAFETY: isolated WARP device; all resources stay alive past fence completion.
+    unsafe {
+        let adapter = CreateDXGIFactory1::<IDXGIFactory4>()?.EnumWarpAdapter::<IDXGIAdapter>()?;
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+        let device = device.unwrap();
+        let pass = Pass::new(&device)?;
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+        let rtvs: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 1,
+            ..Default::default()
+        })?;
+        let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let make = || -> windows::core::Result<ID3D12Resource> {
+            let mut texture = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                rt,
+                None,
+                &mut texture,
+            )?;
+            Ok(texture.unwrap())
+        };
+        let mut signal = 0u64;
+        let mut run = |scene_val: [f32; 4], ui_val: [f32; 4], hdr: bool, single_pass: bool| -> windows::core::Result<[f32; 4]> {
+            allocator.Reset()?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
+            let scene = make()?;
+            let ui = make()?;
+            let back = make()?;
+            device.CreateRenderTargetView(&scene, None, rtv);
+            list.ClearRenderTargetView(rtv, &scene_val, None);
+            device.CreateRenderTargetView(&ui, None, rtv);
+            list.ClearRenderTargetView(rtv, &ui_val, None);
+            list.ResourceBarrier(&[transition(&ui, rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            if single_pass {
+                list.ResourceBarrier(&[transition(&scene, rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                device.CreateRenderTargetView(&back, None, rtv);
+                let pipeline = pass.pipeline(&device, format, PassKind::Composite).unwrap();
+                draw_composite(&pass, &device, &list, &pipeline, rtv, [1, 1], &scene, format, &ui, format, hdr);
+            } else {
+                list.ResourceBarrier(&[
+                    transition(&scene, rt, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&back, rt, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(&back, &scene);
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, rt)]);
+                device.CreateRenderTargetView(&back, None, rtv);
+                let pipeline = pass.pipeline(&device, format, PassKind::Overlay).unwrap();
+                draw(&pass, &device, &list, &pipeline, rtv, [1, 1], &ui, format, Layer::Overlay, hdr);
+            }
+            list.ResourceBarrier(&[transition(&back, rt, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0;
+            device.GetCopyableFootprints(&back.GetDesc(), 0, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
+            let mut readback: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..crate::poolheap::buffer_desc(bytes) },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut readback,
+            )?;
+            let readback = readback.unwrap();
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            signal += 1;
+            queue.Signal(&fence, signal)?;
+            fence.SetEventOnCompletion(signal, Default::default())?;
+            let mut data = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut data))?;
+            let result = *data.cast::<[f32; 4]>();
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+            Ok(result)
+        };
+        let cases = [
+            ([0.2, 0.4, 0.6, 1.0], [0.0, 0.0, 0.0, 0.0]),
+            ([0.8, 0.5, 0.25, 1.0], [0.3, 0.2, 0.1, 0.5]),
+            ([0.1, 0.9, 0.3, 0.75], [0.9, 0.8, 0.7, 1.0]),
+        ];
+        for hdr in [false, true] {
+            for (scene_val, ui_val) in cases {
+                let reference = run(scene_val, ui_val, hdr, false)?;
+                let composite = run(scene_val, ui_val, hdr, true)?;
+                for ch in 0..4 {
+                    assert!(
+                        (reference[ch] - composite[ch]).abs() < 1e-5,
+                        "hdr={hdr} scene={scene_val:?} ui={ui_val:?} ch={ch}: ref={reference:?} got={composite:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, windows))]

@@ -25,7 +25,7 @@ use super::pace::Pace;
 use super::pack::Pack;
 use super::pipelines::{Pipelines, kept_here};
 use super::prepare;
-use super::programs::Programs;
+use super::programs::{FRAME_WAIT, Programs};
 use super::recorder::Renderer;
 use super::sampler_places;
 use super::screen::{Asked, Screen};
@@ -113,7 +113,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if wait != WAIT {
         tracing::info!("PC renderer: a draw waits up to {} ms for its pipeline (LARP_PC_RENDER_WAIT), then it is left out", wait.as_millis());
     }
-    let programs = Programs::new(pipelines, Box::new(device::program), wait).noted_in(drawn);
+    let frame_wait = frame_wait_of(std::env::var("LARP_PC_RENDER_FRAME_WAIT").ok().as_deref());
+    if frame_wait != FRAME_WAIT {
+        tracing::info!(
+            "PC renderer: active gameplay frames wait up to {} ms total for missing pipelines (LARP_PC_RENDER_FRAME_WAIT)",
+            frame_wait.as_millis()
+        );
+    }
+    let programs = Programs::new(pipelines, Box::new(device::program), wait).with_frame_budget(Some(frame_wait)).noted_in(drawn);
     super::clock::start(&device);
     {
         let space = space.clone();
@@ -225,6 +232,11 @@ fn wait_of(asked: Option<&str>) -> Duration {
     asked.and_then(|v| v.trim().parse().ok()).map_or(WAIT, |ms| Duration::from_millis(ms).min(WAIT_MOST))
 }
 
+/// How long an active gameplay frame waits across all missing pipelines, by `LARP_PC_RENDER_FRAME_WAIT` (milliseconds).
+fn frame_wait_of(asked: Option<&str>) -> Duration {
+    asked.and_then(|v| v.trim().parse().ok()).map_or(FRAME_WAIT, |ms| Duration::from_millis(ms).min(WAIT_MOST))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +246,7 @@ mod tests {
         assert_eq!([None, Some(""), Some("on"), Some("-1")].map(wait_of), [WAIT; 4]);
         assert_eq!([Some("0"), Some(" 50 "), Some("5000")].map(wait_of), [Duration::ZERO, Duration::from_millis(50), WAIT]);
         assert_eq!(wait_of(Some("99999999")), WAIT_MOST);
+        assert_eq!([None, Some(""), Some("bad")].map(frame_wait_of), [FRAME_WAIT; 3]);
+        assert_eq!([Some("0"), Some("120"), Some("99999999")].map(frame_wait_of), [Duration::ZERO, Duration::from_millis(120), WAIT_MOST]);
     }
 }

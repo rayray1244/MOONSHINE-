@@ -14,7 +14,8 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::hash::Hasher;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Not;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -87,11 +88,17 @@ impl Inputs {
         Inputs { kind, flags, count, layout: 0, at }
     }
 
-    /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
-    /// be traced fast, not to be built fast.
+    /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and static
+    /// bottom-level structures are built once and traced every frame: promote both to `PREFER_FAST_TRACE`.
     pub(super) fn wanted(&self) -> u32 {
         let flags = self.flags & KNOWN & !PERFORM_UPDATE;
-        if self.kind == TOP && flags & FAST_BUILD != 0 { flags & !FAST_BUILD | FAST_TRACE } else { flags }
+        if self.kind == TOP {
+            if flags & FAST_BUILD != 0 { flags & !FAST_BUILD | FAST_TRACE } else { flags }
+        } else if flags & ALLOW_UPDATE == 0 {
+            (flags & !FAST_BUILD) | FAST_TRACE
+        } else {
+            flags
+        }
     }
 
     fn geometry_indices(&self) -> std::ops::Range<usize> {
@@ -305,8 +312,9 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
-    /// Sizes the engine asked for; memory it took and gave back; what there was none for.
+    /// Sizes the engine asked for; prebuild memo hits; memory it took and gave back; what there was none for.
     asked: AtomicU64,
+    memo_hits: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
@@ -340,7 +348,168 @@ pub(crate) struct Rays {
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    prebuild: Option<PrebuildMemo>,
     pub(super) counts: Counts,
+}
+
+const PREBUILD_CAPACITY: usize = 4096;
+const PREBUILD_MAX_GEOMETRIES: usize = 32;
+/// 2 header lanes + up to 32 geometries * 4 lanes each = 130 u64s on the stack (zero heap alloc on cache hit).
+const PREBUILD_MAX_WORDS: usize = 2 + 4 * PREBUILD_MAX_GEOMETRIES;
+
+fn pair(low: u32, high: u32) -> u64 {
+    u64::from(low) | (u64::from(high) << 32)
+}
+
+fn prebuild_key(
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    buf: &mut [u64; PREBUILD_MAX_WORDS],
+) -> Option<usize> {
+    if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY {
+        return None;
+    }
+    let mut len = 0usize;
+    buf[len] = pair(inputs.Type.0 as u32, inputs.Flags.0 as u32);
+    len += 1;
+    match inputs.Type {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL if geometries.is_empty() => {
+            // SAFETY: TOP_LEVEL inputs select InstanceDescs.
+            let present = unsafe { inputs.Anonymous.InstanceDescs != 0 };
+            buf[len] = pair(inputs.NumDescs, u32::from(present));
+            len += 1;
+        }
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+            if geometries.len() == inputs.NumDescs as usize && geometries.len() <= PREBUILD_MAX_GEOMETRIES =>
+        {
+            // SAFETY: BOTTOM_LEVEL array layout selects pGeometryDescs.
+            if !geometries.is_empty() && unsafe { inputs.Anonymous.pGeometryDescs } != geometries.as_ptr() {
+                return None;
+            }
+            buf[len] = u64::from(inputs.NumDescs);
+            len += 1;
+            for g in geometries {
+                match g.Type {
+                    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES => {
+                        // SAFETY: checked TRIANGLES discriminant above.
+                        let t = unsafe { g.Anonymous.Triangles };
+                        let presence = u32::from(t.Transform3x4 != 0)
+                            | (u32::from(t.IndexBuffer != 0) << 1)
+                            | (u32::from(t.VertexBuffer.StartAddress != 0) << 2);
+                        buf[len] = pair(g.Flags.0 as u32, presence);
+                        buf[len + 1] = pair(t.IndexFormat.0 as u32, t.VertexFormat.0 as u32);
+                        buf[len + 2] = pair(t.IndexCount, t.VertexCount);
+                        buf[len + 3] = t.VertexBuffer.StrideInBytes;
+                        len += 4;
+                    }
+                    D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS => {
+                        // SAFETY: checked AABBS discriminant above.
+                        let a = unsafe { g.Anonymous.AABBs };
+                        let presence = (1u32 << 31) | u32::from(a.AABBs.StartAddress != 0);
+                        buf[len] = pair(g.Flags.0 as u32, presence);
+                        buf[len + 1] = a.AABBCount;
+                        buf[len + 2] = a.AABBs.StrideInBytes;
+                        buf[len + 3] = 0;
+                        len += 4;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(len)
+}
+
+#[derive(Default)]
+struct PrebuildClock<S = RandomState> {
+    entries: HashMap<Arc<[u64]>, ([u64; 3], usize), S>,
+    slots: Vec<(Arc<[u64]>, bool)>,
+    hand: usize,
+}
+
+impl<S: BuildHasher> PrebuildClock<S> {
+    fn get(&mut self, key: &[u64]) -> Option<[u64; 3]> {
+        let &(sizes, slot) = self.entries.get(key)?;
+        self.slots[slot].1 = true;
+        Some(sizes)
+    }
+
+    fn insert(&mut self, key: &[u64], sizes: [u64; 3]) {
+        let key: Arc<[u64]> = key.into();
+        let slot = if self.slots.len() < PREBUILD_CAPACITY {
+            self.slots.push((key.clone(), true));
+            self.slots.len() - 1
+        } else {
+            while std::mem::take(&mut self.slots[self.hand].1) {
+                self.hand = (self.hand + 1) % PREBUILD_CAPACITY;
+            }
+            let victim = self.hand;
+            self.entries.remove(&self.slots[victim].0);
+            self.slots[victim] = (key.clone(), true);
+            self.hand = (victim + 1) % PREBUILD_CAPACITY;
+            victim
+        };
+        self.entries.insert(key, (sizes, slot));
+    }
+}
+
+/// Thread-safe per-device CLOCK memo for DXR prebuild size queries (`LARP_PC_RT_PREBUILD_MEMO=0` disables).
+struct PrebuildMemo {
+    cache: Mutex<Option<PrebuildClock>>,
+}
+
+impl PrebuildMemo {
+    fn configured() -> Option<Self> {
+        (!std::env::var("LARP_PC_RT_PREBUILD_MEMO").is_ok_and(|v| v.trim() == "0")).then(Self::new)
+    }
+
+    fn new() -> Self {
+        Self { cache: Mutex::new(Some(PrebuildClock::default())) }
+    }
+
+    fn query(
+        &self,
+        inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+        geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+        healthy: impl Fn() -> bool,
+        driver: impl FnOnce() -> [u64; 3],
+    ) -> ([u64; 3], bool) {
+        let mut buf = [0u64; PREBUILD_MAX_WORDS];
+        let Some(len) = prebuild_key(inputs, geometries, &mut buf).filter(|_| healthy()) else {
+            return (driver(), false);
+        };
+        let key = &buf[..len];
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(clock) = guard.as_mut() else {
+                drop(guard);
+                return (driver(), false);
+            };
+            if let Some(hit) = clock.get(key) {
+                return (hit, true);
+            }
+        }
+        // Never invoke the driver under the mutex.
+        let sizes = driver();
+        let ok = healthy();
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(clock) = guard.as_mut() else {
+            return (sizes, false);
+        };
+        if let Some(existing) = clock.get(key) {
+            if existing != sizes {
+                // Disagreement disables reuse on this device permanently.
+                let stale = guard.take();
+                drop(guard);
+                drop(stale);
+                tracing::error!(?existing, ?sizes, "PC renderer: RT prebuild sizes disagreed; disabling prebuild memo");
+            }
+        } else if ok && sizes[0] > 0 {
+            clock.insert(key, sizes);
+        }
+        (sizes, false)
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and mutexes.
@@ -356,6 +525,24 @@ pub(super) fn barrier_after_unpack(list: &ID3D12GraphicsCommandList7) {
         SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    }];
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
+    };
+    // SAFETY: a list of the caller's; the barrier lives for the call.
+    unsafe { list.Barrier(&[group]) };
+}
+
+/// Targeted Enhanced Barrier between `BuildRaytracingAccelerationStructure` and
+/// `CopyRaytracingAccelerationStructure(..., COMPACT)` for static file-backed BLAS compaction.
+pub(super) fn barrier_before_compact(list: &ID3D12GraphicsCommandList7) {
+    let b = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
     }];
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -382,6 +569,7 @@ pub(super) fn barrier_after_build(list: &ID3D12GraphicsCommandList7) {
                 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
                 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
                 | D3D12_BARRIER_ACCESS_COPY_SOURCE
                 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
         },
@@ -525,6 +713,7 @@ impl Rays {
             frame: AtomicU64::new(0),
             old: Mutex::default(),
             past: Mutex::default(),
+            prebuild: PrebuildMemo::configured(),
             counts: Counts::default(),
         })
     }
@@ -577,7 +766,18 @@ impl Rays {
         self.counts.asked.fetch_add(1, Relaxed);
         with_prebuild(geometries, |all| {
             let count = if of.kind == TOP { of.count } else { all.len() as u32 };
-            ask(&self.device, &inputs(of.kind, of.wanted(), count, ALIGN, all))
+            let desc = inputs(of.kind, of.wanted(), count, ALIGN, all);
+            if let Some(memo) = &self.prebuild {
+                // SAFETY: plain device health query on a live device.
+                let healthy = || unsafe { self.device.GetDeviceRemovedReason() }.is_ok();
+                let (sizes, hit) = memo.query(&desc, all, healthy, || ask(&self.device, &desc));
+                if hit {
+                    self.counts.memo_hits.fetch_add(1, Relaxed);
+                }
+                sizes
+            } else {
+                ask(&self.device, &desc)
+            }
         })
     }
 
@@ -802,7 +1002,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory",
+             {} sizes asked ({} cached), {} taken, {} given back, {} without memory",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -819,6 +1019,7 @@ impl Rays {
             kept >> 20,
             pool >> 20,
             n(&c.asked),
+            n(&c.memo_hits),
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused)
@@ -866,3 +1067,73 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
 #[cfg(test)]
 #[path = "rays_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod prebuild_tests {
+    use super::*;
+
+    #[test]
+    fn static_bottom_level_structures_promote_to_prefer_fast_trace() {
+        assert_eq!(Inputs::new(BOTTOM, FAST_BUILD, 1, 0).wanted(), FAST_TRACE);
+        assert_eq!(Inputs::new(BOTTOM, 0, 1, 0).wanted(), FAST_TRACE);
+        assert_eq!(Inputs::new(BOTTOM, FAST_BUILD | ALLOW_COMPACTION, 1, 0).wanted(), FAST_TRACE | ALLOW_COMPACTION);
+        // Dynamic (ALLOW_UPDATE) BLASes preserve their fast-build/update flags.
+        assert_eq!(Inputs::new(BOTTOM, ALLOW_UPDATE | FAST_BUILD, 1, 0).wanted(), ALLOW_UPDATE | FAST_BUILD);
+        assert_eq!(Inputs::new(BOTTOM, ALLOW_UPDATE, 1, 0).wanted(), ALLOW_UPDATE);
+        // TLAS still promotes FAST_BUILD -> FAST_TRACE.
+        assert_eq!(Inputs::new(TOP, FAST_BUILD, 100, 0).wanted(), FAST_TRACE);
+    }
+
+    #[test]
+    fn prebuild_memo_caches_triangles_aabbs_and_top_level_and_disables_on_mismatch() {
+        let memo = PrebuildMemo::new();
+        let tri = Geometry([1 << 32, 0, u64::from(NUMBERS_16) | (u64::from(FLOATS_3) << 32), u64::from(300u32) | (u64::from(200u32) << 32), 0x10, 0x20, 12]);
+        let g1 = [tri.for_card([0, ALIGN, ALIGN])];
+        let g2 = [tri.for_card([0, 4096, 8192])];
+        let in1 = inputs(BOTTOM, FAST_TRACE, 1, 0, &g1);
+        let in2 = inputs(BOTTOM, FAST_TRACE, 1, 0, &g2);
+        let mut calls = 0u32;
+        assert_eq!(memo.query(&in1, &g1, || true, || { calls += 1; [4096, 1024, 256] }), ([4096, 1024, 256], false));
+        // Different GPU addresses with identical presence hit the same entry without calling the driver.
+        assert_eq!(memo.query(&in2, &g2, || true, || { calls += 1; [0, 0, 0] }), ([4096, 1024, 256], true));
+        assert_eq!(calls, 1);
+
+        // AABB procedural geometry is keyed independently.
+        let aabb = [Geometry([1, 4, 0x100, 24, 0, 0, 0]).for_card([0, 0, ALIGN])];
+        let in_aabb = inputs(BOTTOM, FAST_TRACE, 1, 0, &aabb);
+        assert_eq!(memo.query(&in_aabb, &aabb, || true, || [2048, 512, 256]), ([2048, 512, 256], false));
+        assert_eq!(memo.query(&in_aabb, &aabb, || true, || panic!("expected aabb hit")), ([2048, 512, 256], true));
+
+        // Top-level instances cache by count + instance presence.
+        let top = inputs(TOP, FAST_TRACE, 64, ALIGN, &[]);
+        assert_eq!(memo.query(&top, &[], || true, || [8192, 4096, 256]), ([8192, 4096, 256], false));
+        assert_eq!(memo.query(&top, &[], || true, || panic!("expected top hit")), ([8192, 4096, 256], true));
+
+        // Unhealthy device bypasses cache without corrupting existing entries.
+        assert_eq!(memo.query(&top, &[], || false, || [999, 999, 999]), ([999, 999, 999], false));
+        assert_eq!(memo.query(&top, &[], || true, || panic!("must still hit")), ([8192, 4096, 256], true));
+
+        // Racing disagreement disables the memo permanently on this device.
+        let top2 = inputs(TOP, FAST_TRACE, 128, ALIGN, &[]);
+        let _ = memo.query(&top2, &[], || true, || {
+            let _ = memo.query(&top2, &[], || true, || [1024, 512, 256]);
+            [2048, 512, 256]
+        });
+        assert!(memo.cache.lock().unwrap().is_none());
+        assert_eq!(memo.query(&top, &[], || true, || [777, 777, 777]), ([777, 777, 777], false));
+    }
+
+    #[test]
+    fn prebuild_clock_bounds_capacity_with_second_chance() {
+        let mut clock: PrebuildClock = PrebuildClock::default();
+        for i in 0..=PREBUILD_CAPACITY as u64 {
+            clock.insert(&[i], [i + 1, 256, 256]);
+        }
+        assert_eq!(clock.get(&[0]), None);
+        assert_eq!(clock.get(&[1]), Some([2, 256, 256]));
+        clock.insert(&[PREBUILD_CAPACITY as u64 + 1], [99, 256, 256]);
+        assert_eq!(clock.get(&[1]), Some([2, 256, 256]));
+        assert_eq!(clock.get(&[2]), None);
+        assert_eq!((clock.slots.len(), clock.entries.len()), (PREBUILD_CAPACITY, PREBUILD_CAPACITY));
+    }
+}

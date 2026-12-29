@@ -145,6 +145,8 @@ pub struct Plan {
     pub slot_entries: Vec<(u8, u32)>,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
+    /// The root SRV parameter for `t245, space1` (`LARP_HEAP_AT_ROOT=words`) pointing directly to `views.tables.va`.
+    pub words_root: Option<u32>,
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,

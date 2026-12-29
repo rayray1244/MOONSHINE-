@@ -1054,6 +1054,20 @@ fn constants(f: &Frame) -> abi::Constants {
     }
 }
 
+/// Optional `kBufferTypeBackbuffer` tag carrying the active backbuffer extent
+/// (null resource pointer per Streamline 2.14.16 ProgrammingGuideDLSS_G.md §5.2)
+/// so `dlfgPresent.cpp:sanitizeResourceExtent` never receives a `0 x 0` extent.
+fn backbuffer_tag(size: [u32; 2]) -> Option<abi::ResourceTag> {
+    (!size.contains(&0)).then(|| {
+        abi::ResourceTag::new(
+            std::ptr::null_mut(),
+            abi::BUFFER_BACKBUFFER,
+            abi::VALID_UNTIL_PRESENT,
+            abi::Extent::sized(size),
+        )
+    })
+}
+
 /// Before the host presents a title frame of `size` through Streamline's
 /// swap chain: the frame's constants and tags (with `frame`, the inputs of
 /// its upscaler dispatch; without, tags emptied: a menu or a load), and the
@@ -1127,14 +1141,24 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let mut distortion = f.distortion.map(|(t, _)| abi::Resource::texture(t.as_raw(), INPUT_STATE));
             let field = distortion.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
             let extent = f.distortion.map_or(size, |(_, extent)| extent);
-            let tags = [
+            let mut tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
                 hudless_tag,
+                abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
                 abi::ResourceTag::new(field, abi::BUFFER_DISTORTION, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(extent)),
             ];
+            let mut tag_count = 3usize;
+            if let Some(bb) = backbuffer_tag(size) {
+                tags[tag_count] = bb;
+                tag_count += 1;
+            }
             // Clear a previous field exactly once before presenting an unwarped frame.
-            let tags = &tags[..if given.field || distortion.is_some() { 4 } else { 3 }];
+            if given.field || distortion.is_some() {
+                tags[tag_count] = abi::ResourceTag::new(field, abi::BUFFER_DISTORTION, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(extent));
+                tag_count += 1;
+            }
+            let tags = &tags[..tag_count];
             // SAFETY: tags of live textures in the state they are in at the
             // present, which follows the lists that wrote them on the queue.
             let tagged = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -1181,9 +1205,9 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         _ => {
             if given.on() || given.field {
                 // What was tagged may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_DISTORTION]
+                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER, abi::BUFFER_DISTORTION]
                     .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-                let count = if given.field { 4 } else { 3 };
+                let count = if given.field { 5 } else { 4 };
                 // SAFETY: null tags.
                 if unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) } == abi::RESULT_OK {
                     given.field = false;
@@ -1757,5 +1781,17 @@ mod tests {
         assert_eq!(projection(0.1, f32::NAN, 1.0, 1.5, true), IDENTITY);
         assert_eq!(projection(f32::NAN, 1000.0, 1.0, 1.5, true), IDENTITY);
         assert_ne!(projection(0.1, f32::INFINITY, 1.0, 1.5, true), IDENTITY);
+    }
+
+    #[test]
+    fn backbuffer_extent_tag_requires_non_zero_dimensions() {
+        assert!(backbuffer_tag([0, 0]).is_none());
+        assert!(backbuffer_tag([3840, 0]).is_none());
+        assert!(backbuffer_tag([0, 2160]).is_none());
+        let tag = backbuffer_tag([3840, 2160]).expect("valid backbuffer tag");
+        assert!(tag.resource.is_null());
+        assert_eq!(tag.kind, abi::BUFFER_BACKBUFFER);
+        assert_eq!(tag.lifecycle, abi::VALID_UNTIL_PRESENT);
+        assert_eq!(tag.extent, abi::Extent::sized([3840, 2160]));
     }
 }

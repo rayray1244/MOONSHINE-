@@ -33,6 +33,11 @@ pub(crate) const UNORDERED: u32 = 4;
 const PC_FLAGS: u32 = 0xf;
 /// Frames after which no list uses a texture that was let go.
 const FRAMES: u64 = 6;
+/// Frames without a lookup/use after which an unreferenced committed drawn
+/// texture may be evicted under VRAM pressure (`card::short()`), preventing
+/// stale menu/photo/previous-resolution RTs from pushing 12 GB cards into WDDM
+/// shared-memory paging.
+const IDLE_FRAMES: u64 = 240;
 /// Of so many MiB made or given up in one frame the log hears.
 const MANY: u64 = 64;
 /// When so many bytes wait for their frames to pass, they go before the engine makes others ([`Textures::make_room`]).
@@ -153,6 +158,8 @@ pub(crate) struct Tex {
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    /// Frame epoch (`Textures::frame`) when this texture was last looked up or used.
+    pub(crate) last_used: AtomicU64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -457,6 +464,9 @@ pub(crate) struct Counts {
     pub(crate) in_place: AtomicU64,
     pub(crate) rows: AtomicU64,
     pub(crate) row_bytes: AtomicU64,
+    /// Idle drawn textures evicted under VRAM pressure (`card::short()`), and their bytes.
+    pub(crate) reclaimed: AtomicU64,
+    pub(crate) reclaimed_bytes: AtomicU64,
     /// Bytes given up so far.
     given_up: AtomicU64,
     /// Bytes made and given up until the frame before.
@@ -538,8 +548,11 @@ impl Textures {
 
     /// Makes a texture for a description.
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
-        if card::short() && self.waiting.load(Relaxed) != 0 {
-            self.free_passed(self.frame.load(Relaxed));
+        if card::short() {
+            if self.waiting.load(Relaxed) != 0 {
+                self.free_passed(self.frame.load(Relaxed));
+            }
+            self.reclaim_idle();
         }
         let (format, mut casts, flags) = self.plan(&title);
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
@@ -615,7 +628,20 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0 })
+        Ok(Tex {
+            resource,
+            id,
+            title: Shape { mips, ..title },
+            format: used,
+            casts,
+            flags,
+            planes,
+            twins,
+            bytes: all,
+            in_place: None,
+            laid: 0,
+            last_used: AtomicU64::new(self.frame.load(Relaxed)),
+        })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -658,8 +684,9 @@ impl Textures {
         let shape = Shape::of(words);
         let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
         let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
-        if known.is_some() {
-            return known;
+        if let Some(t) = known {
+            self.touch(&t);
+            return Some(t);
         }
         match self.make(shape) {
             Ok(mut t) => {
@@ -671,6 +698,7 @@ impl Textures {
                     let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(first) = there(&all) {
                         // (Nobody has seen this one.)
+                        self.touch(&first);
                         self.counts.given_up.fetch_add(t.bytes, Relaxed);
                         return Some(first);
                     }
@@ -723,7 +751,8 @@ impl Textures {
                 }
             }
         }
-        if let Some(id) = self.get(object).map(|t| t.id) {
+        let id = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).map(|t| t.id);
+        if let Some(id) = id {
             self.released(object, id);
         }
     }
@@ -745,6 +774,7 @@ impl Textures {
         if !these.is_empty() {
             let mut all = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
             for t in these {
+                self.touch(&t);
                 // (The last that was written goes last: two may lie in the same memory.)
                 all.retain(|o| o.id != t.id);
                 all.push(t);
@@ -832,10 +862,83 @@ impl Textures {
         );
     }
 
+    /// Records a frame-epoch touch without dirtying the cache line on repeated lookups in the same frame.
+    #[inline]
+    fn touch(&self, t: &Tex) {
+        let now = self.frame.load(Relaxed);
+        if t.last_used.load(Relaxed) != now {
+            t.last_used.store(now, Relaxed);
+        }
+    }
+
+    /// Whether a map entry is eligible for idle VRAM reclamation at `cutoff = now - IDLE_FRAMES`:
+    /// must be a committed drawn RT/depth/UAV without CPU `in_place` backing, untouched for at
+    /// least [`IDLE_FRAMES`] frames, and uniquely owned by `by_object` (no in-flight command list,
+    /// live persistent descriptor view, or pending readback holds an `Arc<Tex>`).
+    #[inline]
+    fn evictable(t: &Arc<Tex>, cutoff: u64) -> bool {
+        t.title.drawn()
+            && t.in_place.is_none()
+            && t.last_used.load(Relaxed) <= cutoff
+            && Arc::strong_count(t) == 1
+    }
+
+    /// Evicts stale committed drawn textures untouched for at least [`IDLE_FRAMES`] frames that
+    /// are no longer referenced outside `by_object` (`Arc::strong_count == 1`).
+    ///
+    /// Invoked under VRAM pressure (`card::short()`) from [`Self::make`] and [`Self::frame`].
+    /// Checking `Arc::strong_count == 1` under `by_object`'s write lock guarantees no in-flight
+    /// GPU work or persistent descriptor holds a reference, and dropping the evicted `Arc<Tex>`s
+    /// outside the lock releases VRAM immediately. If the title later draws into an evicted
+    /// object again, [`Self::of`] transparently recreates it on demand.
+    pub(crate) fn reclaim_idle(&self) -> (usize, u64) {
+        let now = self.frame.load(Relaxed);
+        if now < IDLE_FRAMES {
+            return (0, 0);
+        }
+        let cutoff = now - IDLE_FRAMES;
+        let has_stale = {
+            let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+            all.values().any(|t| Self::evictable(t, cutoff))
+        };
+        if !has_stale {
+            return (0, 0);
+        }
+        let mut evicted: Vec<Arc<Tex>> = Vec::new();
+        {
+            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            all.retain(|_, t| {
+                if Self::evictable(t, cutoff) {
+                    evicted.push(t.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if evicted.is_empty() {
+            return (0, 0);
+        }
+        let count = evicted.len();
+        let bytes: u64 = evicted.iter().map(|t| t.bytes).sum();
+        // Release committed D3D12 resources strictly outside the lock.
+        drop(evicted);
+        self.counts.reclaimed.fetch_add(count as u64, Relaxed);
+        self.counts.reclaimed_bytes.fetch_add(bytes, Relaxed);
+        self.counts.given_up.fetch_add(bytes, Relaxed);
+        tracing::info!(
+            "PC renderer: VRAM safety valve reclaimed {count} idle drawn texture(s) ({} MiB) untouched for >= {IDLE_FRAMES} frames",
+            bytes >> 20
+        );
+        (count, bytes)
+    }
+
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+        let t = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()?;
+        self.touch(&t);
+        Some(t)
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.
@@ -853,7 +956,11 @@ impl Textures {
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        self.tell_of_many(self.free_passed(now));
+        let mut freed = self.free_passed(now);
+        if card::short() {
+            freed += self.reclaim_idle().1;
+        }
+        self.tell_of_many(freed);
     }
 
     /// An allocation can see the new frame before the thread that ended it has taken these out.
@@ -895,12 +1002,14 @@ impl Textures {
         let c = &self.counts;
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
         format!(
-            "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} idle reclaimed ({} MiB), {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              reads, for which {} copies carried {} MiB",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
             c.released.load(Relaxed),
+            c.reclaimed.load(Relaxed),
+            c.reclaimed_bytes.load(Relaxed) >> 20,
             c.failed.load(Relaxed),
             c.twins.load(Relaxed),
             c.taken_over.load(Relaxed),
@@ -1151,5 +1260,91 @@ mod tests {
 
     fn cases_first() -> [u32; 14] {
         words(3, 256, 256, 1, 1, 10, 1, TARGET | UNORDERED)
+    }
+
+    #[test]
+    fn idle_drawn_textures_reclaim_under_pressure_while_active_and_held_survive() {
+        struct ResetShort;
+        impl Drop for ResetShort {
+            fn drop(&mut self) {
+                card::PRETEND_SHORT.set(false);
+            }
+        }
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let _short_guard = ResetShort;
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let rt = words(3, 256, 256, 1, 1, 28, 1, TARGET);
+        let plain = words(3, 256, 256, 1, 1, 28, 1, 0);
+
+        // 1. Stale unreferenced drawn RT (`0x1000`): untouched after creation.
+        let stale_tex = all.of(0x1000, &rt).unwrap();
+        let stale_bytes = stale_tex.bytes;
+        let stale_id = stale_tex.id;
+        let stale_weak = Arc::downgrade(&stale_tex);
+        drop(stale_tex);
+
+        // 2. Held drawn RT (`0x2000`): simulates an in-flight command list or live descriptor slot.
+        let held_tex = all.of(0x2000, &rt).unwrap();
+        let held_bytes = held_tex.bytes;
+        let held_weak = Arc::downgrade(&held_tex);
+
+        // 3. Recently-used drawn RT (`0x3000`): touched at frame 200.
+        let active_tex = all.of(0x3000, &rt).unwrap();
+        let active_bytes = active_tex.bytes;
+        let active_weak = Arc::downgrade(&active_tex);
+        drop(active_tex);
+
+        // 4. Non-drawn texture (`0x4000`): never evicted by idle RT reclamation.
+        let non_drawn = all.of(0x4000, &plain).unwrap();
+        let non_drawn_weak = Arc::downgrade(&non_drawn);
+        drop(non_drawn);
+
+        // Advance to frame 200 and touch `0x3000` via lookup (`last_used` bumps to 200).
+        all.frame.store(200, Relaxed);
+        let touched = all.get(0x3000).unwrap();
+        assert_eq!(touched.last_used.load(Relaxed), 200);
+        drop(touched);
+
+        // At frame `IDLE_FRAMES` WITHOUT memory pressure (`card::short() == false`), nothing is evicted.
+        all.frame.store(IDLE_FRAMES, Relaxed);
+        all.make(Shape::of(&rt)).unwrap();
+        assert_eq!(stale_weak.strong_count(), 1);
+        assert_eq!(all.counts.reclaimed.load(Relaxed), 0);
+
+        // Under memory pressure (`card::short() == true`), `make()` reclaims ONLY `0x1000`:
+        // - `0x2000` survives because caller holds an `Arc<Tex>` (refcount-safe!),
+        // - `0x3000` survives because it was touched 40 frames ago (< IDLE_FRAMES),
+        // - `0x4000` survives because it is not a drawn RT/depth/UAV.
+        card::PRETEND_SHORT.set(true);
+        all.make(Shape::of(&rt)).unwrap();
+        assert_eq!(stale_weak.strong_count(), 0, "stale unreferenced drawn RT must be evicted");
+        assert!(all.get(0x1000).is_none());
+        assert_eq!(held_weak.strong_count(), 2, "in-flight / descriptor-held RT must NOT be evicted");
+        assert_eq!(active_weak.strong_count(), 1, "recently touched RT must survive");
+        assert_eq!(non_drawn_weak.strong_count(), 1, "non-drawn texture must survive");
+        assert_eq!(all.counts.reclaimed.load(Relaxed), 1);
+        assert_eq!(all.counts.reclaimed_bytes.load(Relaxed), stale_bytes);
+
+        // Once the in-flight/view `Arc<Tex>` for `0x2000` is released, end-of-frame pressure reclaims it.
+        drop(held_tex);
+        assert_eq!(held_weak.strong_count(), 1);
+        all.frame();
+        assert_eq!(held_weak.strong_count(), 0, "previously held RT must reclaim once refcount drops to 1");
+        assert_eq!(all.counts.reclaimed.load(Relaxed), 2);
+        assert_eq!(all.counts.reclaimed_bytes.load(Relaxed), stale_bytes + held_bytes);
+
+        // Advance past `200 + IDLE_FRAMES`: `0x3000` ages out and reclaims via `reclaim_idle()`.
+        all.frame.store(200 + IDLE_FRAMES, Relaxed);
+        let (reclaimed_n, reclaimed_b) = all.reclaim_idle();
+        assert_eq!((reclaimed_n, reclaimed_b), (1, active_bytes));
+        assert_eq!(active_weak.strong_count(), 0);
+        assert_eq!(non_drawn_weak.strong_count(), 1);
+
+        // Evicted object `0x1000` transparently recreates on demand when drawn into again.
+        let reborn = all.of(0x1000, &rt).unwrap();
+        assert_ne!(reborn.id, stale_id);
+        assert_eq!(reborn.last_used.load(Relaxed), 200 + IDLE_FRAMES);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

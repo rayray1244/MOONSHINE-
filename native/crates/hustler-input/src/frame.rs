@@ -219,6 +219,8 @@ pub(crate) fn next() -> Keys {
         script.advance(Instant::now(), made, world);
     }
     xinput::read(&mut reader.pads);
+    crate::pad::set_other_pad_connected(reader.pads.iter().any(Option::is_some));
+    crate::seat::sample(|| focused && !out && mouselook::pad_gameplay());
     let now = reader.began.elapsed().as_micros() as u64;
     let pads = reader.pads(playstation::mode(), focused, now, playstation::pads_into);
     rumble::route(&reader.motors);
@@ -260,6 +262,12 @@ fn for_game(reader: &mut Reader, window: Option<windows_sys::Win32::Foundation::
     // selected physical axes, before any keyboard or mouse axes replace them.
     let physical = window.and(reader.pads[0]);
     let shaped = |pad| crate::sticks::shaped(pad, physical, scripted, crate::mouselook::pad_gameplay);
+    if window.is_some() && !out && crate::imu::gyro_steering_enabled() && mouselook::pad_gameplay() {
+        let steer = crate::imu::vehicle_steer(vehicle::controller_seat());
+        if steer != 0.0 {
+            pad.left_x = (pad.left_x + steer).clamp(-1.0, 1.0);
+        }
+    }
 
     if window.is_some() && !out && let Some(warp) = crate::warp_callbacks() {
         let base = crate::HOST.get().map_or(0, |host| host.image.base());

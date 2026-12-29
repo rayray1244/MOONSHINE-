@@ -22,6 +22,8 @@ pub const FIRST_STRUCTURE: u8 = 248;
 pub const POOL: u8 = 254;
 /// Registers t252 to t255 of space 1: the views all programs share ([`super::plan::SYSTEM_VIEWS`]).
 pub const FIRST_SYSTEM: u8 = 252;
+/// Register `t245, space1`: root SRV directly over the tables buffer (`LARP_HEAP_AT_ROOT=words`).
+pub const WORDS_ROOT: u8 = 245;
 /// The byte shifts of raw views one word has room for ([`Source::RawShifts`]: two bits each).
 const SHIFTS: u8 = 16;
 /// The kinds of sources a word can have, as the data numbers them: 0 the title's root constants, 2 a table, from 6 on values made for
@@ -102,6 +104,8 @@ pub struct Bindings {
     pub root_uavs: Vec<u8>,
     /// It reads one of t252 to t255, space 1.
     pub system: bool,
+    /// It reads `t245, space 1` as a root SRV directly over the tables buffer (`LARP_HEAP_AT_ROOT=words`).
+    pub words_root: bool,
     pub cbvs: Vec<Constants>,
     pub raw_srvs: Vec<RawBuffer>,
     pub structures: Vec<Structure>,
@@ -185,7 +189,13 @@ impl Bindings {
             .map(|&[t, slot, entry, max_bytes]| Ok(RawBuffer { register: byte(t, "a register")?, slot: byte(slot, "a table")?, entry, max_bytes }))
             .collect::<Result<Vec<_>, String>>()?;
         let root_cbvs = without_taken_out(root_cbvs, cbvs.iter().map(|c| c.register), u8::MAX, "b")?;
-        let root_srvs = without_taken_out(root_srvs, raw_srvs.iter().map(|s| s.register).chain(structures.iter().map(|s| s.register)), FIRST_SYSTEM - 1, "t")?;
+        let words_root = root_srvs.contains(&WORDS_ROOT);
+        let root_srvs = without_taken_out(
+            root_srvs,
+            raw_srvs.iter().map(|s| s.register).chain(structures.iter().map(|s| s.register)).chain(words_root.then_some(WORDS_ROOT)),
+            FIRST_SYSTEM - 1,
+            "t",
+        )?;
         let looked_up = structures.iter().filter(|s| s.places).map(|s| s.register);
         let pool = structures.iter().any(|s| s.places).then_some(POOL);
         let root_uavs = without_taken_out(root_uavs, looked_up.chain(pool), u8::MAX, "u")?;
@@ -239,7 +249,7 @@ impl Bindings {
         let slot_entries = entries(slot_views.iter().map(|&[slot, entry]| {
             if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
         }))?;
-        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
+        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, words_root, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
     }
 }
 

@@ -421,11 +421,18 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
 pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
     translation(container, Variant::QuadUnpromoted)
 }
+/// The translation of a mesh or pixel program as half of a pair whose values go through memory
+/// (`larp_shader::emit::translate_through_memory`), from the cache when there is one: an entry of
+/// its own, beside the program's translation.
+pub(crate) fn host_shader_through_memory(container: &[u8]) -> Result<HostShader, String> {
+    translation(container, Variant::Memory)
+}
 
 fn translate_uncached(c: &[u8], variant: Variant, strips: Strips) -> Result<HostShader, String> {
     let translate = || match variant {
         Variant::Base | Variant::BaseUnpromoted => emit::translate(c),
         Variant::Quad | Variant::QuadUnpromoted => emit::translate_quad_masked(c),
+        Variant::Memory => emit::translate_through_memory(c),
     };
     emit::with_postfx_strips(strips, || match variant {
         Variant::BaseUnpromoted | Variant::QuadUnpromoted => emit::with_promote_cbvs_disabled(translate),
@@ -440,6 +447,8 @@ enum Variant {
     Quad,
     BaseUnpromoted,
     QuadUnpromoted,
+    /// Mesh or pixel half of a pair whose values go through memory (`crate::meshmemory`).
+    Memory,
 }
 
 fn variant_id(variant: Variant) -> &'static str {
@@ -448,6 +457,7 @@ fn variant_id(variant: Variant) -> &'static str {
         Variant::Quad => "shader-quad-mask.dxil",
         Variant::BaseUnpromoted => "shader-replace-base.dxil",
         Variant::QuadUnpromoted => "shader-quad-mask-lean.dxil",
+        Variant::Memory => "shader-through-memory.dxil",
     }
 }
 
@@ -489,7 +499,7 @@ fn basis(state: &BuildState, table: Option<&Manifest>, container: &[u8], variant
     let covered = match variant {
         Variant::Base => Covered::Base,
         Variant::Quad => Covered::Quad,
-        Variant::BaseUnpromoted | Variant::QuadUnpromoted => return KeyBasis::Source,
+        Variant::BaseUnpromoted | Variant::QuadUnpromoted | Variant::Memory => return KeyBasis::Source,
     };
     match table.and_then(|m| m.expected(profile, blake3::hash(container).as_bytes(), covered)) {
         Some(Expected::Digest(digest)) => KeyBasis::Output {
@@ -1988,14 +1998,28 @@ mod tests {
     }
 
     #[test]
-    fn source_basis_for_unpromoted_variants() {
+    fn source_basis_for_unpromoted_and_memory_variants() {
         let (s, t) = matched_fixture();
-        for variant in [Variant::BaseUnpromoted, Variant::QuadUnpromoted] {
+        for variant in [Variant::BaseUnpromoted, Variant::QuadUnpromoted, Variant::Memory] {
             assert_eq!(
                 basis(&s, Some(&t), b"container", variant, Strips::default()),
                 KeyBasis::Source
             );
         }
+        let ids = [
+            variant_id(Variant::Base),
+            variant_id(Variant::Quad),
+            variant_id(Variant::BaseUnpromoted),
+            variant_id(Variant::QuadUnpromoted),
+            variant_id(Variant::Memory),
+        ];
+        for (i, a) in ids.iter().enumerate() {
+            for b in &ids[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        let mem_key = cache_key(variant_id(Variant::Memory), &[3; 32], true, false, &[7; 32], b"container");
+        assert_ne!(mem_key, Fixture::key());
     }
 
     fn out(signature: [u8; 16], digest: u64, variant: Variant) -> CacheKey {

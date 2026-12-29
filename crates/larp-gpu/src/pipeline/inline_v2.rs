@@ -808,7 +808,7 @@ mod tests {
             if include_str!("../pipeline.rs").contains("\r\n") {
                 "132debd2d2b73f6eed995268295d82ad271b02f9d297ac87bd41eb5322460754"
             } else {
-                "2ebcfeb20d3a289478bd2821699bcedeba3cfb8d6bbb940eb7219c3ad381c42b"
+                "2cc0bde0520dfe2775e38820c0dc0dd119740fc4cd1c27616bb0c0ec4efabc0b"
             }
         );
     }

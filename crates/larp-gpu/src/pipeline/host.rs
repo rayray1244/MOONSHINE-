@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
-use super::{Shader, Translated};
+use super::{Form, Shader, Translated};
 use super::inline_v2::diagnostics as tracing;
 
 pub(crate) use super::make::{QuadVariant, quad_variant};
@@ -609,6 +609,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// Which of its program's translations the stage runs (`Form::Quad`: `Shader::quad_translated`,
+    /// `Form::Memory`: `Shader::memory_translated`).
+    pub(crate) form: Form,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
@@ -839,7 +842,7 @@ impl Plan {
 
     fn of_with(t: &Translated, end_hit_records: bool) -> Plan {
         use larp_shader::RootType;
-        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, SLOT_WORDS, USER_VIEW_BIAS, sites};
         let host = &t.host;
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
@@ -932,7 +935,7 @@ impl Plan {
             inline,
             needs_inline_v2,
             promoted_slots: OnceLock::new(),
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || host.root_srvs.contains(&SLOT_WORDS),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -976,9 +979,11 @@ impl Stage {
     }
 
     pub(crate) fn translated(&self) -> &Translated {
-        if self.lean {
-            self.shader.unpromoted_translated(self.quad)
-        } else if self.quad {
+        if self.form == Form::Memory {
+            self.shader.translated_as(Form::Memory)
+        } else if self.lean {
+            self.shader.unpromoted_translated(self.form == Form::Quad)
+        } else if self.form == Form::Quad {
             self.shader.quad_translated()
         } else if self.fallback {
             self.shader.unreplaced_translated()
@@ -1220,6 +1225,9 @@ pub(crate) struct BuiltPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Its mesh program hands on enough for the form whose values go through memory to be worth it
+    /// (`super::memory_pipeline`).
+    pub(crate) memory: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1461,11 +1469,16 @@ impl ParamMasks {
     }
 
     fn srv(&mut self, param: u32, slot: u8, stores: bool) {
-        use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
-        // SLOT_TABLES is a read-only scratch table even in a writing
-        // pipeline. System root descriptors are always data-volatile.
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_RING, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_WORDS, sites};
+        // SLOT_TABLES and SLOT_WORDS are read-only scratch tables even in a writing
+        // pipeline. System root descriptors (and SLOT_RING, written by the paired
+        // mesh stage in the same draw) are always data-volatile.
         let rtas = sites::is_rtas_slot(slot);
-        if slot == SLOT_TABLES || rtas || (!stores && !matches!(slot, SLOT_MEMORY | SLOT_SHIFTS | SLOT_STRIDES)) {
+        if slot == SLOT_TABLES
+            || slot == SLOT_WORDS
+            || rtas
+            || (!stores && !matches!(slot, SLOT_MEMORY | SLOT_SHIFTS | SLOT_STRIDES | SLOT_RING))
+        {
             self.mark(param, rtas);
         }
     }
@@ -1676,10 +1689,11 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline
 }
 
 impl HostPipeline {
-    /// A host pipeline for vertex and pixel shaders with the graphics
-    /// state `g`, or for one compute shader. With `quad`, the quad mask
-    /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    /// A host pipeline for vertex, mesh and pixel shaders with the graphics
+    /// state `g`, or for one compute shader. With `Form::Quad`, the quad mask
+    /// variant of the graphics one (`super::quad_pipeline`); with `Form::Memory`,
+    /// the mesh+pixel form whose values go through memory (`super::memory_pipeline`).
+    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, form: Form) -> Option<HostPipeline> {
         let reason = lean_for(shaders, lean_shader_list());
         if reason == Some(Lean::SunTile) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
@@ -1700,15 +1714,18 @@ impl HostPipeline {
         }
         // Either reason keeps the whole pipeline on unpromoted, uninlined stages.
         let guarded = reason.is_some();
+        if form == Form::Memory && guarded {
+            return None;
+        }
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
-        let build = || BuiltPipeline::build(shaders, g, quad, false, lean);
+        let build = || BuiltPipeline::build(shaders, g, form, false, lean);
         let inline_only = !guarded && matches!(shaders, [cs] if cs.stage == "compute"
             && (super::inline_cs::enabled() || super::inline_v2::compute())
             && cs.translated().is_some_and(|t| !t.host.has_promotions() && t.plan().inline.is_some()));
-        let candidate = if !guarded && !quad && super::inline_v2::graphics()
+        let candidate = if !guarded && form == Form::Plain && super::inline_v2::graphics()
             && g.is_some_and(|g| g.topology.0 != RECTANGLES)
         {
-            super::inline_v2::try_pair(shaders, |selected| BuiltPipeline::build(selected, g, false, false, lean))
+            super::inline_v2::try_pair(shaders, |selected| BuiltPipeline::build(selected, g, Form::Plain, false, lean))
         } else { None };
         let built = match candidate {
             Some(p) => p,
@@ -1794,7 +1811,7 @@ impl HostPipeline {
     pub(super) fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
-        quad: bool,
+        form: Form,
         fallback: bool,
         lean: LeanStages,
     ) -> Option<HostPipeline> {
@@ -1802,6 +1819,7 @@ impl HostPipeline {
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
+        let quad = form == Form::Quad;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -1818,35 +1836,43 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
-        if quad && compute.is_some() {
-            return refuse("a quad mask variant of a compute pipeline", shaders);
+        if form != Form::Plain && compute.is_some() {
+            return refuse("a variant of a compute pipeline", shaders);
+        }
+        // Whether its mesh program hands on enough, and neither program is replaced, for the form
+        // whose values go through memory to be made (`crate::meshmemory`).
+        let worth_memory = matches!((mesh, find("pixel")), (Some(ms), Some(ps)) if ms.worth_memory(ps));
+        if form == Form::Memory && !worth_memory {
+            return None;
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
+        // Each stage, and which of its program's translations it runs.
         let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, Form::Plain)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, if quad { Form::Plain } else { form }),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, Form::Plain),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, form)));
+            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, Form::Plain)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
-            if lean {
-                s.unpromoted_translated(quad)
-            } else if quad {
+        fn translation(s: &Shader, form: Form, fallback: bool, lean: bool) -> Option<&Translated> {
+            if form == Form::Memory {
+                s.translated_as(Form::Memory)
+            } else if lean {
+                s.unpromoted_translated(form == Form::Quad)
+            } else if form == Form::Quad {
                 s.quad_translated()
             } else if fallback && s.translated().is_some_and(|t| t.replaced) {
                 s.unreplaced_translated()
@@ -1855,21 +1881,26 @@ impl HostPipeline {
             }
         }
         let mut can_fallback = false;
-        for (i, &(s, _, masked)) in stages.iter().enumerate() {
-            let selected = translation(s, masked, fallback, lean.of(i))?;
-            can_fallback |= lean.can_fallback(fallback, i, masked, selected.replaced);
+        for (i, &(s, _, stage_form)) in stages.iter().enumerate() {
+            let selected = translation(s, stage_form, fallback, lean.of(i))?;
+            can_fallback |= lean.can_fallback(fallback, i, stage_form != Form::Plain, selected.replaced);
         }
         let mut dxils: Vec<Option<Arc<[u8]>>> = stages
             .iter()
             .enumerate()
-            .map(|(i, &(s, _, quad))| s.dxil_bytes_for(quad, fallback, lean.of(i)))
+            .map(|(i, &(s, _, stage_form))| match stage_form {
+                Form::Memory => s.dxil_bytes_as(Form::Memory, fallback),
+                _ => s.dxil_bytes_for(stage_form == Form::Quad, fallback, lean.of(i)),
+            })
             .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
-        if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
-            let original = translation(ms, false, fallback, lean.of(0))?;
+        // (Not a pair whose values go through memory: its pixel program reads them from memory, not from
+        // the mesh program's outputs.)
+        if let Some(ms) = mesh.filter(|_| dxils.len() == 2 && stages.iter().all(|&(_, _, f)| f != Form::Memory)) {
+            let original = translation(ms, Form::Plain, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
                 let linked = larp_shader::emit::link_mesh(
                     &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean.of(0),
@@ -1882,8 +1913,9 @@ impl HostPipeline {
                             return refuse("linked mesh binding ABI changed", shaders);
                         }
                         dxils[0] = Some(Arc::from(bytes));
-                        let (ps, _, masked) = stages[1];
-                        let pixel = translation(ps, masked, fallback, lean.of(1))?;
+                        let (ps, _, ps_form) = stages[1];
+                        let masked = ps_form == Form::Quad;
+                        let pixel = translation(ps, ps_form, fallback, lean.of(1))?;
                         if !pixel.replaced && !ps.container.is_empty() {
                             let mut compact = larp_shader::emit::link_pixel(&ps.container, masked, lean.of(1))
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed")).ok()?;
@@ -1908,7 +1940,7 @@ impl HostPipeline {
         let any_stage_stores = stages
             .iter()
             .enumerate()
-            .any(|(i, &(s, _, quad))| translation(s, quad, fallback, lean.of(i)).is_none_or(|t| t.stores));
+            .any(|(i, &(s, _, stage_form))| translation(s, stage_form, fallback, lean.of(i)).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -1923,8 +1955,8 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().enumerate().all(|(i, &(s, _, q))| {
-                    translation(s, q, fallback, lean.of(i)).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().enumerate().all(|(i, &(s, _, f))| {
+                    translation(s, f, fallback, lean.of(i)).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
@@ -1938,12 +1970,12 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for (i, &(shader, visibility, quad)) in stages.iter().enumerate() {
+        for (i, &(shader, visibility, stage_form)) in stages.iter().enumerate() {
             let stage_lean = lean.of(i);
-            let translated = translation(shader, quad, fallback, stage_lean)?;
+            let translated = translation(shader, stage_form, fallback, stage_lean)?;
             let t = &translated.host;
             let stage_fallback =
-                fallback && !quad && !stage_lean && shader.translated().is_some_and(|t| t.replaced);
+                fallback && stage_form == Form::Plain && !stage_lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -1963,7 +1995,8 @@ impl HostPipeline {
                 heap_structures: !stage_fallback
                     && !stage_lean
                     && crate::shader_replace::heap_structures(&shader.hash),
-                quad,
+                quad: stage_form == Form::Quad,
+                form: stage_form,
                 fallback: stage_fallback,
                 lean: stage_lean,
                 plan: translated.plan(),
@@ -1983,7 +2016,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            let takes_world = crate::full_pt::takes_world(&shader.hash);
+            let takes_world = stage_form != Form::Memory && crate::full_pt::takes_world(&shader.hash);
             if takes_world {
                 crate::full_pt::prepare();
                 tracing::info!(hash = %shader.hash, stage_fallback, stage_lean, replaced = translated.replaced,
@@ -2030,9 +2063,11 @@ impl HostPipeline {
                     // views, at their bytes in the host copy
                     // (`crate::draw`), and ours (the tables of strides and
                     // of raw view shifts, the directory of title memory by
-                    // address and its fault notes, ray tracing's).
+                    // address and its fault notes, ray tracing's, `SLOT_WORDS`,
+                    // and `SLOT_RING`).
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
+                            || slot == larp_shader::emit::SLOT_RING
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
@@ -2102,9 +2137,12 @@ impl HostPipeline {
                     let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                     } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
-                        if is_shared_sys_srv(slot) {
-                            // CPU-written asynchronously while GPU executes.
+                        if is_shared_sys_srv(slot) || slot == larp_shader::emit::SLOT_RING {
+                            // CPU-written asynchronously while GPU executes, or GPU-written
+                            // by the paired mesh stage in the same draw (`SLOT_RING`).
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                        } else if slot == larp_shader::emit::SLOT_WORDS {
+                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         } else if larp_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         } else {
@@ -2353,8 +2391,8 @@ impl HostPipeline {
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
-            && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean.of(0)) else {
+            && stages.first().is_some_and(|&(vs_shader, _, vs_form)| {
+                let Some(vs_t) = translation(vs_shader, vs_form, fallback, lean.of(0)) else {
                     return false;
                 };
                 let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
@@ -2364,25 +2402,35 @@ impl HostPipeline {
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
         let root_dwords = root_param_dwords(&params);
-        let can_reduce = bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
+        // (The form through memory has one translation: with no room for it the pipeline keeps its plain one.)
+        if form == Form::Memory && root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+            tracing::debug!(
+                ?shaders,
+                root_dwords,
+                "mesh values through memory: no room in the root signature, the plain form stays"
+            );
+            return None;
+        }
+        let can_reduce =
+            form != Form::Memory && bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
             if lean != LeanStages::All && larp_shader::emit::root_budget_guard() {
                 let pair = mesh.is_none() && compute.is_none() && find("pixel").is_some();
-                let promoted: Vec<_> = stages.iter().map(|&(s, _, masked)| {
-                    translation(s, masked, fallback, false).is_some_and(|t| t.host.has_promotions())
+                let promoted: Vec<_> = stages.iter().map(|&(s, _, stage_form)| {
+                    translation(s, stage_form, fallback, false).is_some_and(|t| t.host.has_promotions())
                 }).collect();
                 if let Some(next) = lean.retry(root_dwords, true, pair, &promoted, |i| {
-                    let (s, _, masked) = stages[i];
-                    s.dxil_bytes_for(masked, fallback, true).is_some()
+                    let (s, _, stage_form) = stages[i];
+                    s.dxil_bytes_for(stage_form == Form::Quad, fallback, true).is_some()
                 }) {
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
                         tracing::warn!(?shaders, root_dwords, ?next, "host root signature: retrying over-budget layout");
                     });
-                    return Self::build(shaders, g, quad, fallback, next);
+                    return Self::build(shaders, g, form, fallback, next);
                 }
                 if pair && can_fallback {
-                    return Self::build(shaders, g, quad, true, LeanStages::None);
+                    return Self::build(shaders, g, form, true, LeanStages::None);
                 }
             }
             return refuse("root signature still exceeds 64 DWORDs", shaders);
@@ -2395,7 +2443,7 @@ impl HostPipeline {
                     ?shaders,
                     "host root signature: refused with a shader replacement, retrying with the translation"
                 );
-                return Self::build(shaders, g, quad, true, LeanStages::None);
+                return Self::build(shaders, g, form, true, LeanStages::None);
             }
             Err(e) if retry_lean(can_reduce, &e) => {
                 tracing::warn!(
@@ -2406,7 +2454,7 @@ impl HostPipeline {
                     samplers = samplers.len(),
                     "host root signature: retrying invalid layout without promotions"
                 );
-                return Self::build(shaders, g, quad, fallback, LeanStages::All);
+                return Self::build(shaders, g, form, fallback, LeanStages::All);
             }
             Err(e) => {
                 tracing::warn!(
@@ -2430,10 +2478,10 @@ impl HostPipeline {
             host.log_messages();
             if can_fallback {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: retrying without shader replacements");
-                Self::build(shaders, g, quad, true, LeanStages::None)
+                Self::build(shaders, g, form, true, LeanStages::None)
             } else if retry_lean(can_reduce, &error) {
                 tracing::warn!(%error, ?shaders, kind, root_dwords, quad, "host pipeline: retrying without promotions");
-                Self::build(shaders, g, quad, fallback, LeanStages::All)
+                Self::build(shaders, g, form, fallback, LeanStages::All)
             } else {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: refused");
                 None
@@ -2510,6 +2558,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                memory: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
             });
@@ -2577,6 +2626,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                memory: worth_memory && form == Form::Plain,
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
             });
@@ -2730,6 +2780,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            memory: false,
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             state: {
@@ -3278,6 +3329,7 @@ pub(super) mod tests {
             walks_listed: false,
             heap_structures: false,
             quad: false,
+            form: Form::Plain,
             fallback: false,
             lean: false,
             plan,
@@ -3448,6 +3500,21 @@ pub(super) mod tests {
         let mut writer = binding_stage(true);
         writer.root_srvs = vec![(larp_shader::emit::sites::SLOT_RTAS + 1, 16)];
         assert_eq!(derive_static_param_masks(&[read, writer]), (always | (1 << 16), (1 << 4) | (1 << 16)));
+    }
+
+    #[test]
+    fn static_param_masks_treat_slot_words_static_and_slot_ring_volatile() {
+        use larp_shader::emit::{SLOT_RING, SLOT_WORDS};
+        for stores in [false, true] {
+            let mut masks = ParamMasks::default();
+            masks.srv(2, SLOT_WORDS, stores);
+            masks.srv(3, SLOT_RING, stores);
+            assert_eq!(
+                (masks.data, masks.rtas),
+                (1 << 2, 0),
+                "SLOT_WORDS must stay static-while-set and SLOT_RING must stay volatile (stores={stores})"
+            );
+        }
     }
 
     #[test]

@@ -62,6 +62,20 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '0.25x': '0.25×',
+  '0.5x': '0.5×',
+  '0.75x': '0.75×',
+  '1.0x': '1.0×',
+  '1.25x': '1.25×',
+  '1.5x': '1.5×',
+  '1.75x': '1.75×',
+  '2.0x': '2.0×',
+  '2.5x': '2.5×',
+  '3.0x': '3.0×',
+  '3.5x': '3.5×',
+  '4.0x': '4.0×',
+  'edge left fn': 'Edge left Fn',
+  'edge right fn': 'Edge right Fn',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -314,8 +328,15 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   // Each trigger's own strength and Always on stiffness.
   const ownTriggers = ['controller_trigger_aim', 'controller_trigger_shoot', 'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness']
-  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'controller_trigger_strength', ...ownTriggers, 'controller_light_bar', 'controller_light_bar_color', 'controller_light_bar_jason', 'controller_light_bar_lucia', 'controller_wanted_stars'].includes(key)) {
-    return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
+  const nativeHidOnly = [
+    'dsTriggers', 'dsTriggerStrength', 'dsLightbar',
+    'controller_connection', 'controller_trigger_strength', ...ownTriggers,
+    'controller_speaker', 'controller_speaker_volume', 'controller_mute_button', 'controller_speaker_phone', 'controller_cop_scanner',
+    'controller_light_bar', 'controller_light_bar_color', 'controller_led_brightness', 'controller_light_bar_jason', 'controller_light_bar_lucia', 'controller_wanted_stars',
+    'controller_gyro_aim', 'controller_gyro_sensitivity', 'controller_gyro_invert_y', 'controller_gyro_ratchet', 'controller_gyro_steering',
+  ]
+  if (state.config.launch.dsInput === 'sdl' && nativeHidOnly.includes(key)) {
+    return { disabled: true, offHint: t('SDL mode disables adaptive triggers, speaker, light bar, and gyro. USB haptics still work.') }
   }
   // The runtime paces with VSync whenever LARP_VSYNC is set, so the tearing
   // flag never applies while it is on (#4933). Show that precedence instead
@@ -760,7 +781,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
     desc = t('Other controllers pause while a PlayStation controller is connected.')
   }
   if (field.key === 'dsInput' && val === 'sdl') {
-    desc = t('SDL mode disables adaptive triggers and light bar. USB haptics still work.')
+    desc = t('SDL mode disables adaptive triggers, speaker, light bar, and gyro. USB haptics still work.')
     // Runtime checks cover the executable folder only. A custom LARP_SDL_PATH
     // can still work, and a missing license alone does not prevent SDL loading.
     const sdl = state.runtimesChecked && state.packages.find(pkg => pkg.id === 'sdl')

@@ -96,6 +96,7 @@ mod finals;
 pub mod cardzones;
 /// The graphics pipe drained between listed mesh programs' dispatches.
 mod meshdrain;
+pub(crate) mod meshmemory;
 mod fillclose;
 mod formatviews;
 mod hairtables;

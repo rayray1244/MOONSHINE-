@@ -4276,14 +4276,20 @@ impl<'a> Lower<'a> {
                                         s.lds_dwords += 8 * n_waves;
                                         exchange_bank_stride = Some(4 * n_waves);
                                         exchange_bank_pairs = 2;
+                                    } else if !LOCAL_WAVES.get()
+                                        && group > 32
+                                        && s.lds_dwords + 4 * n_waves + extra <= 8000
+                                    {
+                                        // 2 dedicated exchange slots per wave even when ping-pong is off,
+                                        // enabling 2-slot `exchange_halves_2` batching (2x fewer barriers).
+                                        s.lds_dwords += 4 * n_waves;
+                                        exchange_bank_pairs = 2;
                                     } else {
                                         s.lds_dwords += 2 * n_waves;
                                     }
                                 }
                                 let explicit_batch = super::by_hash::current_lowering().batch;
-                                let auto_batch = !explicit_batch
-                                    && Self::ping_pong_exchange_enabled()
-                                    && !LOCAL_WAVES.get();
+                                let auto_batch = !explicit_batch && !LOCAL_WAVES.get();
                                 if (explicit_batch || auto_batch) && group > 32 {
                                     let raw_most = p
                                         .blocks
@@ -4295,10 +4301,12 @@ impl<'a> Lower<'a> {
                                     if most > 1 {
                                         let batch_dw = most * group.div_ceil(64);
                                         let extra = 2 * group.div_ceil(32) + 1;
-                                        if explicit_batch || s.lds_dwords + 2 * batch_dw + extra <= 4096 {
+                                        let want_batch_pp =
+                                            Self::ping_pong_exchange_enabled() && !LOCAL_WAVES.get();
+                                        let need_dw = if want_batch_pp { 2 * batch_dw } else { batch_dw };
+                                        if explicit_batch || s.lds_dwords + need_dw + extra <= 4096 {
                                             batch_slots = Some((s.lds_dwords, most));
-                                            if Self::ping_pong_exchange_enabled()
-                                                && !LOCAL_WAVES.get()
+                                            if want_batch_pp
                                                 && s.lds_dwords + 2 * batch_dw + extra <= 8000
                                             {
                                                 s.lds_dwords += 2 * batch_dw;
@@ -6910,23 +6918,141 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, is_nan, nan, r)
     }
 
-    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
+    fn to_native_half(&mut self, bits: V, abs: bool, neg: bool) -> V {
         let c = self.cur;
         let i16 = self.s.m.int(16);
         let half = self.s.half();
-        let [a, b] = [a, b].map(|bits| {
-            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
-            self.s.m.cast(c, Cast::Bitcast, bits, half)
-        });
+        let truncated = self.s.m.cast(c, Cast::Trunc, bits, i16);
+        let mut h = self.s.m.cast(c, Cast::Bitcast, truncated, half);
+        if abs {
+            h = self.s.op(c, "unary.f16", Attr::ReadNone, half, 6, &[h]);
+        }
+        if neg {
+            let neg_zero = self.s.m.f16(0x8000);
+            h = self.s.m.bin(c, Bin::Sub, neg_zero, h);
+        }
+        h
+    }
+
+    fn from_native_half(&mut self, mut h: V, clamp: bool) -> V {
+        let c = self.cur;
+        let i16 = self.s.m.int(16);
+        let half = self.s.half();
+        if clamp {
+            h = self.s.op(c, "unary.f16", Attr::ReadNone, half, 7, &[h]);
+        }
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
+    }
+
+    fn native_half_bin(
+        &mut self,
+        op: &str,
+        a: V,
+        b: V,
+        abs_mask: u8,
+        neg_mask: u8,
+        clamp: bool,
+    ) -> V {
+        let c = self.cur;
+        let half = self.s.half();
+        let a = self.to_native_half(a, abs_mask & 1 != 0, neg_mask & 1 != 0);
+        let b = self.to_native_half(b, abs_mask & 2 != 0, neg_mask & 2 != 0);
         let result = match op {
             "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
             "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
             "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
             "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            "max_f16" => self.s.op(c, "binary.f16", Attr::ReadNone, half, 35, &[a, b]),
+            "min_f16" => self.s.op(c, "binary.f16", Attr::ReadNone, half, 36, &[a, b]),
             _ => unreachable!("a native half binary operation"),
         };
-        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
-        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
+        self.from_native_half(result, clamp)
+    }
+
+    fn native_half_tri(
+        &mut self,
+        op: &str,
+        a: V,
+        b: V,
+        acc: V,
+        abs_mask: u8,
+        neg_mask: u8,
+        clamp: bool,
+    ) -> V {
+        let c = self.cur;
+        let half = self.s.half();
+        let a = self.to_native_half(a, abs_mask & 1 != 0, neg_mask & 1 != 0);
+        let b = self.to_native_half(b, abs_mask & 2 != 0, neg_mask & 2 != 0);
+        let acc = self.to_native_half(acc, abs_mask & 4 != 0, neg_mask & 4 != 0);
+        let result = match op {
+            "fma_f16" | "fmac_f16" | "mad_f16" | "mac_f16" => {
+                self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &[a, b, acc])
+            }
+            "max3_f16" => {
+                let t = self.s.op(c, "binary.f16", Attr::ReadNone, half, 35, &[a, b]);
+                self.s.op(c, "binary.f16", Attr::ReadNone, half, 35, &[t, acc])
+            }
+            "min3_f16" => {
+                let t = self.s.op(c, "binary.f16", Attr::ReadNone, half, 36, &[a, b]);
+                self.s.op(c, "binary.f16", Attr::ReadNone, half, 36, &[t, acc])
+            }
+            "med3_f16" => {
+                let lo = self.s.op(c, "binary.f16", Attr::ReadNone, half, 36, &[a, b]);
+                let hi = self.s.op(c, "binary.f16", Attr::ReadNone, half, 35, &[a, b]);
+                let t = self.s.op(c, "binary.f16", Attr::ReadNone, half, 36, &[hi, acc]);
+                let median = self.s.op(c, "binary.f16", Attr::ReadNone, half, 35, &[lo, t]);
+                if self.fast_fp() {
+                    median
+                } else {
+                    let least = self.s.op(c, "binary.f16", Attr::ReadNone, half, 36, &[lo, acc]);
+                    let nan_a = self.s.m.cmp(c, pred::UNO, a, a);
+                    let nan_b = self.s.m.cmp(c, pred::UNO, b, b);
+                    let nan_c = self.s.m.cmp(c, pred::UNO, acc, acc);
+                    let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+                    let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_c);
+                    self.s.m.select(c, nan, least, median)
+                }
+            }
+            _ => unreachable!("a native half ternary operation"),
+        };
+        self.from_native_half(result, clamp)
+    }
+
+    fn native_half_unary(&mut self, name: &str, a: V, abs: bool, neg: bool, clamp: bool) -> V {
+        let c = self.cur;
+        let half = self.s.half();
+        let a = self.to_native_half(a, abs, neg);
+        let result = match name {
+            "v_rcp_f16" => {
+                let one = self.s.m.f16(0x3C00);
+                self.s.m.bin(c, Bin::SDiv, one, a)
+            }
+            "v_fract_f16" => {
+                // Any f16 in (-2^-11, 0) may yield 1.0h on some GPUs; clamp >= 1.0h to 0x3BFF
+                // (`1 - 2^-11`) while preserving NaN (`OGE` is false on NaN).
+                let r = self.s.op(c, "unary.f16", Attr::ReadNone, half, 22, &[a]);
+                let one = self.s.m.f16(0x3C00);
+                let below_one = self.s.m.f16(0x3BFF);
+                let over = self.s.m.cmp(c, pred::OGE, r, one);
+                self.s.m.select(c, over, below_one, r)
+            }
+            _ => {
+                let op = match name {
+                    "v_sqrt_f16" => 24,
+                    "v_rsq_f16" => 25,
+                    "v_log_f16" => 23,
+                    "v_exp_f16" => 21,
+                    "v_trunc_f16" => 29,
+                    "v_floor_f16" => 27,
+                    "v_ceil_f16" => 28,
+                    "v_rndne_f16" => 26,
+                    _ => unreachable!("a native half unary operation"),
+                };
+                self.s.op(c, "unary.f16", Attr::ReadNone, half, op, &[a])
+            }
+        };
+        self.from_native_half(result, clamp)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
@@ -7777,11 +7903,14 @@ impl<'a> Lower<'a> {
         let st0 = self.s.m.store_id(at, ptr, mine);
         let raw_sync = self.group_sync(at);
         let one = self.s.m.i32(1);
-        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
+        let other_half = self.s.m.bin(at, Bin::Xor, half, one);
+        let other_idx = self.s.m.bin(at, Bin::Add, pair, other_half);
+        let p_other = self.s.m.element(at, lds, other_idx);
+        let other = self.s.m.load(at, p_other);
+        let zero = self.s.m.i32(0);
+        let is_lo = self.s.m.cmp(at, pred::EQ, half, zero);
+        let lo = self.s.m.select(at, is_lo, mine, other);
+        let hi = self.s.m.select(at, is_lo, other, mine);
         // the slots are written again only after every thread read them (removed when ping-ponged)
         let trailing = self.group_sync(at);
         if self.exchange_bank_stride.is_some()
@@ -7803,9 +7932,10 @@ impl<'a> Lower<'a> {
 
     /// Exchanges two dwords (`mine0`, `mine1`) between the two host halves of a
     /// console wave behind a single group barrier (cutting `v_readfirstlane_b32`
-    /// and `active_f64_sum` from 4 barriers to 1 with ping-pong enabled).
+    /// and `active_f64_sum` from 4 barriers to 2 without ping-pong, or 1 with
+    /// ping-pong enabled).
     fn exchange_halves_2(&mut self, at: usize, mine0: V, mine1: V) -> ((V, V), (V, V)) {
-        if self.exchange_bank_stride.is_none() || self.local {
+        if self.exchange_bank_pairs < 2 || self.local {
             return (self.exchange_halves(at, mine0), self.exchange_halves(at, mine1));
         }
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
@@ -7831,20 +7961,24 @@ impl<'a> Lower<'a> {
         let st1 = self.s.m.store_id(at, ptr1, mine1);
         let raw_sync = self.group_sync(at);
         let one = self.s.m.i32(1);
-        let three = self.s.m.i32(3);
-        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let k2 = self.s.m.bin(at, Bin::Add, pair, two);
-        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let p2 = self.s.m.element(at, lds, k2);
-        let p3 = self.s.m.element(at, lds, k3);
-        let lo0 = self.s.m.load(at, p0);
-        let hi0 = self.s.m.load(at, p1);
-        let lo1 = self.s.m.load(at, p2);
-        let hi1 = self.s.m.load(at, p3);
+        let other_half = self.s.m.bin(at, Bin::Xor, half, one);
+        let other_half2 = self.s.m.bin(at, Bin::Add, other_half, two);
+        let other_idx0 = self.s.m.bin(at, Bin::Add, pair, other_half);
+        let other_idx1 = self.s.m.bin(at, Bin::Add, pair, other_half2);
+        let p_other0 = self.s.m.element(at, lds, other_idx0);
+        let p_other1 = self.s.m.element(at, lds, other_idx1);
+        let other0 = self.s.m.load(at, p_other0);
+        let other1 = self.s.m.load(at, p_other1);
+        let zero = self.s.m.i32(0);
+        let is_lo = self.s.m.cmp(at, pred::EQ, half, zero);
+        let lo0 = self.s.m.select(at, is_lo, mine0, other0);
+        let hi0 = self.s.m.select(at, is_lo, other0, mine0);
+        let lo1 = self.s.m.select(at, is_lo, mine1, other1);
+        let hi1 = self.s.m.select(at, is_lo, other1, mine1);
         let trailing = self.group_sync(at);
-        if let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing) {
+        if self.exchange_bank_stride.is_some()
+            && let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing)
+        {
             self.exchange_trailing_syncs.insert(trail_id);
             self.exchange_sites.push(super::bitcode::ExchangeSite {
                 block: at,
@@ -10306,10 +10440,14 @@ impl<'a> Lower<'a> {
                     let na = self
                         .s
                         .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[a]);
-                    let nb = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
-                    let ones = self.s.m.bin(c, Bin::Add, na, nb);
+                    let ones = if self.s.m.int_k(b) == Some((32, 0)) {
+                        na
+                    } else {
+                        let nb = self
+                            .s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
+                        self.s.m.bin(c, Bin::Add, na, nb)
+                    };
                     let r = if name == "s_bcnt0_i32_b64" {
                         let width = self.s.m.i32(64);
                         self.s.m.bin(c, Bin::Sub, width, ones)
@@ -12656,12 +12794,25 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        // Texture UAVs: compute and pixel stages (elsewhere a UAV needs a
-        // feature the code does not declare), not rasterizer-ordered ones,
-        // and with the title's root UAVs at most eight registers.
-        let root_descriptors = self.x.native.layout.iter().filter(|e| e.root == RootType::Descriptor).count();
+        // Texture/buffer UAVs: compute and pixel stages (elsewhere a UAV needs
+        // a feature the code does not declare), not rasterizer-ordered ones.
+        // Only root UAVs consume UAV register slots (root CBVs and SRVs do not).
+        let root_uavs = self
+            .x
+            .native
+            .layout
+            .iter()
+            .filter(|e| {
+                e.root == RootType::Descriptor
+                    && self.x.native.used.iter().any(|u| {
+                        u.root == RootType::Descriptor
+                            && u.user_data == e.user_data
+                            && u.kind == ResourceType::Uav
+                    })
+            })
+            .count();
         let uavs = if abi::promote_table_uavs() && matches!(stage, HwStage::Cs | HwStage::Ps) && !self.s.ordered_views {
-            abi::MOST_UAVS.saturating_sub(root_descriptors)
+            abi::MOST_UAVS.saturating_sub(root_uavs)
         } else {
             0
         };
@@ -12692,11 +12843,12 @@ impl<'a> Lower<'a> {
                 candidate.weight = candidate.weight.saturating_mul(abi::stage_weight(stage, candidate.kind));
             }
         }
+        let bundle = abi::effective_bundle(stage, abi::bundle_mode(), &candidates, budget);
         let plan = abi::plan(
             &candidates,
             abi::Limits {
                 budget,
-                bundle: abi::bundle_mode(),
+                bundle,
                 raw_views: if bounded { 0 } else { abi::RAW_VIEWS },
                 raw_tables: allow_raw,
                 allow_bundle_raw: matches!(stage, HwStage::Ps | HwStage::Cs),
@@ -16253,6 +16405,12 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         if name == "v_cvt_f32_f16" {
+            if native_fp16_enabled() {
+                let a = self.half_src(inst, 0)?;
+                let h = self.to_native_half(a, v.abs & 1 != 0, v.neg & 1 != 0);
+                let f = self.s.m.cast(c, Cast::FpExt, h, f32t);
+                return self.write_f(inst, f, guard);
+            }
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
@@ -16275,22 +16433,75 @@ impl<'a> Lower<'a> {
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
-            let f = self.fsrc(inst, 0)?;
+            let mut f = self.fsrc(inst, 0)?;
+            if native_fp16_enabled() && self.mode16 == Some(0) && v.omod == 0 && self.fast_fp() {
+                if v.clamp {
+                    f = self.unary(7, f);
+                }
+                let half = self.s.half();
+                let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+                let h = self.from_native_half(h, false);
+                return self.write_half(inst, h, guard);
+            }
             return float_result(self, f);
         }
-        // The f32 FMad path rounds twice. Keep that rounding for f16
-        // multiply-adds, where a native half FMad can cross a tie the other way.
-        if native_fp16_enabled()
-            && self.mode16 == Some(0)
-            && v.omod == 0
-            && !v.clamp
-            && v.abs == 0
-            && v.neg == 0
-            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
-        {
-            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
-            let result = self.native_half_bin(&name[2..], a, b);
-            return self.write_half(inst, result, guard);
+        // Native SM 6.2+ IEEE binary16 hardware ops (`half`, `dx.op.*.f16`):
+        // single-rounding IEEE-754 binary16 FMA/add/sub/mul/min/max/min3/max3/med3/
+        // rcp/sqrt/rsq/log/exp/fract/trunc/floor/ceil/rndne with full abs/neg/clamp
+        // support (enabling Blackwell HFMA2/HADD2/HMUL2/MUFU.FP16).
+        if native_fp16_enabled() && self.mode16 == Some(0) && v.omod == 0 {
+            let native_minmax = self.fast_fp() || host_float_bits() & 1 != 0;
+            if matches!(
+                name,
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16"
+            ) || (native_minmax && matches!(name, "v_min_f16" | "v_max_f16"))
+            {
+                let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                let result = self.native_half_bin(&name[2..], a, b, v.abs, v.neg, v.clamp);
+                return self.write_half(inst, result, guard);
+            }
+            if matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16")
+                || (native_minmax && matches!(name, "v_max3_f16" | "v_min3_f16" | "v_med3_f16"))
+            {
+                let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                let (acc, abs_mask, neg_mask) = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                    let x = if v.opsel >> 3 & 1 != 0 {
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, x, k16)
+                    } else {
+                        x
+                    };
+                    let m = self.s.m.i32(0xFFFF);
+                    (self.s.m.bin(c, Bin::And, x, m), v.abs & 3, v.neg & 3)
+                } else {
+                    (self.half_src(inst, 2)?, v.abs, v.neg)
+                };
+                let result =
+                    self.native_half_tri(&name[2..], a, b, acc, abs_mask, neg_mask, v.clamp);
+                return self.write_half(inst, result, guard);
+            }
+            if matches!(
+                name,
+                "v_rcp_f16"
+                    | "v_sqrt_f16"
+                    | "v_rsq_f16"
+                    | "v_log_f16"
+                    | "v_exp_f16"
+                    | "v_fract_f16"
+                    | "v_trunc_f16"
+                    | "v_floor_f16"
+                    | "v_ceil_f16"
+                    | "v_rndne_f16"
+            ) {
+                let a = self.half_src(inst, 0)?;
+                let result =
+                    self.native_half_unary(name, a, v.abs & 1 != 0, v.neg & 1 != 0, v.clamp);
+                return self.write_half(inst, result, guard);
+            }
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -16585,12 +16796,11 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let native_minmax = self.fast_fp() || host_float_bits() & 1 != 0;
         let native = native_fp16_enabled()
             && self.mode16 == Some(0)
-            && !v.clamp
-            && v.neg == 0
-            && v.neg_hi == 0
-            && matches!(op, "add_f16" | "mul_f16");
+            && (matches!(op, "add_f16" | "mul_f16" | "fma_f16")
+                || (native_minmax && matches!(op, "min_f16" | "max_f16")));
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
@@ -16610,7 +16820,12 @@ impl<'a> Lower<'a> {
                 }
             }
             let r = if native {
-                self.native_half_bin(op, xs[0], xs[1])
+                let neg = if high { v.neg_hi } else { v.neg };
+                if op == "fma_f16" {
+                    self.native_half_tri(op, xs[0], xs[1], xs[2], 0, neg, v.clamp)
+                } else {
+                    self.native_half_bin(op, xs[0], xs[1], 0, neg, v.clamp)
+                }
             } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
@@ -17045,6 +17260,30 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                let native_wave32 = self.exchange.is_none()
+                    && (super::host_uses_wave32()
+                        || (!self.x.native.wave64 && self.s.wave_size == Some(32)));
+                if native_wave32 {
+                    if name == "v_mbcnt_hi_u32_b32" {
+                        // On native Wave32 (`lane < 32`), no bits exist in the high 32-lane mask: 0 + b = b.
+                        return Ok(b);
+                    }
+                    if self.s.m.int_k(a) == Some((32, u32::MAX.into())) {
+                        return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                            lane
+                        } else {
+                            self.s.m.bin(c, Bin::Add, lane, b)
+                        });
+                    }
+                    let one = k(self, 1);
+                    let m = self.s.m.bin(c, Bin::Shl, one, lane);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let x = self.s.m.bin(c, Bin::And, a, m);
+                    let n = self
+                        .s
+                        .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                    return Ok(self.s.m.bin(c, Bin::Add, n, b));
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -23001,5 +23240,627 @@ mod s_buffer_load_tests {
             loads.iter().all(|l| l.mask != 15),
             "wrapping address must not emit a single mask=15 load: {loads:?}"
         );
+    }
+
+    fn inspect_dxil_ops(dxil: &[u8]) -> (HashMap<String, usize>, usize, u64) {
+        // Parse SFI0 feature flags from the DXBC container header.
+        let part_count = u32::from_le_bytes(dxil[28..32].try_into().unwrap()) as usize;
+        let mut sfi0 = 0u64;
+        for i in 0..part_count {
+            let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().unwrap()) as usize;
+            if &dxil[off..off + 4] == b"SFI0" {
+                sfi0 = u64::from_le_bytes(dxil[off + 8..off + 16].try_into().unwrap());
+            }
+        }
+        let start = dxil
+            .windows(4)
+            .position(|w| w == b"BC\xc0\xde")
+            .expect("BC magic in DXIL");
+        let bc = &dxil[start + 4..];
+        struct Bits<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Bits<'_> {
+            fn read(&mut self, n: usize) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let byte = self.data[self.pos / 8];
+                    let bit = (byte >> (self.pos % 8)) & 1;
+                    v |= u64::from(bit) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, width: usize) -> u64 {
+                let mask = (1u64 << (width - 1)) - 1;
+                let mut v = 0u64;
+                let mut shift = 0;
+                loop {
+                    let chunk = self.read(width);
+                    v |= (chunk & mask) << shift;
+                    if chunk >> (width - 1) == 0 {
+                        return v;
+                    }
+                    shift += width - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        let mut b = Bits { data: bc, pos: 0 };
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        let mut void_ty: Option<u64> = None;
+        let mut type_count = 0u64;
+        let mut func_ret_ty: HashMap<u64, u64> = HashMap::new();
+        let mut val_count = 0u32;
+        let mut func_void: HashMap<u32, bool> = HashMap::new();
+        let mut symtab: HashMap<u32, String> = HashMap::new();
+        let mut call_counts: HashMap<String, usize> = HashMap::new();
+        let mut lds_loads = 0usize;
+        let mut inst_id = 0u32;
+
+        while b.pos < bc.len() * 8 {
+            let abbrev_w = stack.last().map_or(2, |&(_, w)| w);
+            let abbrev = b.read(abbrev_w);
+            match abbrev {
+                0 => {
+                    b.align32();
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let block_id = b.vbr(8);
+                    let new_w = b.vbr(4) as usize;
+                    b.align32();
+                    let _words = b.read(32);
+                    if block_id == 12 {
+                        inst_id = val_count;
+                    }
+                    stack.push((block_id, new_w));
+                }
+                3 => {
+                    let code = b.vbr(6);
+                    let n = b.vbr(6) as usize;
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ops.push(b.vbr(6));
+                    }
+                    let cur = stack.last().map_or(0, |&(id, _)| id);
+                    match (cur, code) {
+                        (17, 1) => {}
+                        (17, 19) => {}
+                        (17, 2) => {
+                            void_ty = Some(type_count);
+                            type_count += 1;
+                        }
+                        (17, 21) => {
+                            func_ret_ty.insert(type_count, ops[1]);
+                            type_count += 1;
+                        }
+                        (17, _) => {
+                            type_count += 1;
+                        }
+                        (8, 7) => {
+                            val_count += 1;
+                        }
+                        (8, 8) => {
+                            let is_void = func_ret_ty.get(&ops[0]).copied() == void_ty;
+                            func_void.insert(val_count, is_void);
+                            val_count += 1;
+                        }
+                        (11, 3 | 4 | 6 | 7) => {
+                            val_count += 1;
+                        }
+                        (14, 1) => {
+                            let id = ops[0] as u32;
+                            let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                            symtab.insert(id, name);
+                        }
+                        (12, 20) => {
+                            lds_loads += 1;
+                            inst_id += 1;
+                        }
+                        (12, 34) => {
+                            let callee = inst_id - ops[3] as u32;
+                            if let Some(name) = symtab.get(&callee) {
+                                *call_counts.entry(name.clone()).or_default() += 1;
+                            }
+                            if !func_void.get(&callee).copied().unwrap_or(false) {
+                                inst_id += 1;
+                            }
+                        }
+                        (12, 2 | 3 | 16 | 26 | 28 | 29 | 38 | 43 | 46) => {
+                            inst_id += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => unreachable!("unabbreviated bitcode only"),
+            }
+        }
+        (call_counts, lds_loads, sfi0)
+    }
+
+    fn emit_gfx10_cs(words: &[u32], wave64: bool, threads: [u32; 3], vgprs: u16) -> super::super::HostShader {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                slot: 1,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (6 << 1) | 0x80,
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let shader = super::super::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit");
+        #[cfg(windows)]
+        if let Some(path) = super::super::validator::Validator::default_path() {
+            let mut v = super::super::validator::Validator::load(Some(&path)).expect("load dxil.dll");
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    #[test]
+    fn native_fp16_gfx10_full_pipeline_emits_half_ops_and_validates() {
+        struct ResetFp16(Option<bool>);
+        impl Drop for ResetFp16 {
+            fn drop(&mut self) {
+                super::TEST_NATIVE_FP16.set(self.0);
+            }
+        }
+        let _fp16_guard = ResetFp16(super::TEST_NATIVE_FP16.get());
+        super::TEST_NATIVE_FP16.set(Some(true));
+
+        let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op << 25) | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+        };
+        let vop1 = |op: u32, vdst: u8, src0: u16| -> u32 {
+            0x7E00_0000 | (vdst as u32) << 17 | (op << 9) | (src0 as u32 & 0x1FF)
+        };
+        let vop3 = |op: u32, vdst: u8, s0: u16, s1: u16, s2: u16, abs: u8, neg: u8, clamp: bool| -> [u32; 2] {
+            [
+                0xD400_0000 | (op << 16) | (u32::from(clamp) << 15) | ((abs as u32 & 7) << 8) | vdst as u32,
+                ((neg as u32 & 7) << 29) | ((s2 as u32 & 0x1FF) << 18) | ((s1 as u32 & 0x1FF) << 9) | (s0 as u32 & 0x1FF),
+            ]
+        };
+        let vop3p = |op: u32, vdst: u8, s0: u16, s1: u16, s2: u16, neg: u8, neg_hi: u8, clamp: bool| -> [u32; 2] {
+            let opsel_hi: u32 = 7;
+            [
+                0xCC00_0000 | (op << 16) | (u32::from(clamp) << 15) | ((opsel_hi & 4) << 12) | ((neg_hi as u32 & 7) << 8) | vdst as u32,
+                ((neg as u32 & 7) << 29) | ((opsel_hi & 3) << 27) | ((s2 as u32 & 0x1FF) << 18) | ((s1 as u32 & 0x1FF) << 9) | (s0 as u32 & 0x1FF),
+            ]
+        };
+
+        let mut words = vec![
+            // Build UAV descriptor in s[8:11] from root descriptor s[4:5].
+            s_mov_b32(8, 4),
+            s_mov_b32(9, 5),
+            s_mov_b32(10, 128),
+            s_mov_b32(11, 128),
+            // Seed VGPRs v1, v2, v3 from root constants s0, s1, s2 (so values are dynamic).
+            v_mov_b32(1, 0),
+            v_mov_b32(2, 1),
+            v_mov_b32(3, 2),
+            // v4 = v_add_f16(v1, v2), v4 = v_mul_f16(v4, v3), v4 = v_fmac_f16(v1, v2)
+            vop2(0x32, 4, 2, 256 + 1),
+            vop2(0x35, 4, 3, 256 + 4),
+            vop2(0x36, 4, 2, 256 + 1),
+        ];
+        // v4 = v_fma_f16(|v4|, -v2, v3) clamp
+        words.extend(vop3(0x34b, 4, 256 + 4, 256 + 2, 256 + 3, 1, 2, true));
+        // v4 = v_min_f16(v4, v1), v4 = v_max_f16(v4, v2), v4 = v_rcp_f16(v4)
+        words.push(vop2(0x3a, 4, 1, 256 + 4));
+        words.push(vop2(0x39, 4, 2, 256 + 4));
+        words.push(vop1(0x54, 4, 256 + 4));
+        // v5 = v_pk_fma_f16(-v4, v2, v3) with neg_hi on src1 and clamp
+        words.extend(vop3p(0x00e, 5, 256 + 4, 256 + 2, 256 + 3, 1, 2, true));
+        // v5 = v_pk_min_f16(v5, v1), v5 = v_pk_max_f16(v5, v2)
+        words.extend(vop3p(0x011, 5, 256 + 5, 256 + 1, 0, 0, 0, false));
+        words.extend(vop3p(0x012, 5, 256 + 5, 256 + 2, 0, 0, 0, false));
+        words.extend(buffer_store_dword(5, 8, 0));
+        words.push(S_ENDPGM);
+
+        let shader = emit_gfx10_cs(&words, false, [32, 1, 1], 8);
+        let (calls, _, sfi0) = inspect_dxil_ops(&shader.dxil);
+        assert_ne!(sfi0 & 0x4_0000, 0, "SFI0 must declare NATIVE_LOW_PRECISION (0x4_0000)");
+        assert!(calls.get("dx.op.tertiary.f16").copied().unwrap_or(0) >= 3, "expected native FMad f16 ops: {calls:?}");
+        assert!(calls.get("dx.op.binary.f16").copied().unwrap_or(0) >= 4, "expected native FMin/FMax f16 ops: {calls:?}");
+        assert!(calls.get("dx.op.unary.f16").copied().unwrap_or(0) >= 3, "expected native FAbs/Saturate f16 ops: {calls:?}");
+    }
+
+    #[test]
+    fn wave64_to_wave32_readlane_batches_with_single_lds_load_and_validates() {
+        struct ResetWave(Option<bool>);
+        impl Drop for ResetWave {
+            fn drop(&mut self) {
+                super::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave_guard = ResetWave(super::TEST_HOST_WAVE32.get());
+        super::TEST_HOST_WAVE32.set(Some(true));
+
+        let v_add_u32 = |vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (0x25 << 25) | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+        };
+        let v_readlane_b32 = |sdst: u8, vsrc: u8, lane_inline: u8| -> [u32; 2] {
+            [
+                0xD400_0000 | (0x360 << 16) | sdst as u32,
+                ((128 + lane_inline as u32) << 9) | (256 + vsrc as u32),
+            ]
+        };
+
+        let mut words = vec![
+            s_mov_b32(8, 4),
+            s_mov_b32(9, 5),
+            s_mov_b32(10, 128),
+            s_mov_b32(11, 128),
+            // Four distinct lane-dependent VGPRs (v0 is thread id).
+            v_add_u32(1, 0, 0),
+            v_add_u32(2, 0, 1),
+            v_add_u32(3, 0, 2),
+            v_add_u32(4, 0, 3),
+        ];
+        // Four consecutive v_readlane_b32 reads of lane 0 -> must auto-batch into 1 exchange!
+        words.extend(v_readlane_b32(16, 1, 0));
+        words.extend(v_readlane_b32(17, 2, 0));
+        words.extend(v_readlane_b32(18, 3, 0));
+        words.extend(v_readlane_b32(19, 4, 0));
+        words.push(s_xor_b32(16, 16, 17));
+        words.push(s_xor_b32(16, 16, 18));
+        words.push(s_xor_b32(16, 16, 19));
+        words.push(v_mov_b32(5, 16));
+        words.extend(buffer_store_dword(5, 8, 0));
+        words.push(S_ENDPGM);
+
+        let shader = emit_gfx10_cs(&words, true, [64, 1, 1], 8);
+        let (calls, lds_loads, _) = inspect_dxil_ops(&shader.dxil);
+        let barriers = calls.get("dx.op.barrier").copied().unwrap_or(0);
+        assert!(barriers <= 2, "4 batched v_readlane_b32 must use <= 2 barriers (not 8): {calls:?}");
+        assert_eq!(lds_loads, 4, "single-load exchange_halves must issue 1 LDS load per value (not 2): loads={lds_loads}");
+    }
+
+    #[test]
+    fn native_wave32_mbcnt_and_bcnt1_drop_high_half_and_validate() {
+        struct ResetWave(Option<bool>);
+        impl Drop for ResetWave {
+            fn drop(&mut self) {
+                super::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave_guard = ResetWave(super::TEST_HOST_WAVE32.get());
+        super::TEST_HOST_WAVE32.set(Some(true));
+
+        let vop3_2 = |op: u32, vdst: u8, s0: u16, s1: u16| -> [u32; 2] {
+            [
+                0xD400_0000 | (op << 16) | vdst as u32,
+                ((s1 as u32 & 0x1FF) << 9) | (s0 as u32 & 0x1FF),
+            ]
+        };
+        let v_cmp_ne_u32 = |vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (0xC5 << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        };
+        let s_bcnt1_i32_b64 = |sdst: u8, ssrc0: u8| -> u32 {
+            0xBE80_0000 | (sdst as u32) << 16 | 0x10 << 8 | ssrc0 as u32
+        };
+        let v_add_u32 = |vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (0x25 << 25) | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+        };
+
+        let mut words = vec![
+            s_mov_b32(8, 4),
+            s_mov_b32(9, 5),
+            s_mov_b32(10, 128),
+            s_mov_b32(11, 128),
+            // vcc = wave ballot (v0 != 0); s16 = s_bcnt1_i32_b64(vcc) -> dx.op.waveAllOp(135)!
+            s_mov_b32(107, 128),
+            v_cmp_ne_u32(0, 128),
+            s_bcnt1_i32_b64(16, 106),
+        ];
+        // v1 = v_mbcnt_lo_u32_b32(vcc_lo, 0) -> dx.op.wavePrefixOp(136); v2 = v_mbcnt_hi_u32_b32(s1, v1) -> folds to v1!
+        words.extend(vop3_2(0x365, 1, 106, 128));
+        words.extend(vop3_2(0x366, 2, 1, 256 + 1));
+        words.push(v_add_u32(2, 2, 16));
+        words.extend(buffer_store_dword(2, 8, 0));
+        words.push(S_ENDPGM);
+
+        let shader = emit_gfx10_cs(&words, false, [32, 1, 1], 6);
+        let (calls, _, _) = inspect_dxil_ops(&shader.dxil);
+        assert_eq!(calls.get("dx.op.unaryBits.i32").copied().unwrap_or(0), 0, "native Wave32 s_bcnt1(vcc) + v_mbcnt_lo(vcc) + v_mbcnt_hi must fold away all unaryBits.i32: {calls:?}");
+        assert_eq!(calls.get("dx.op.waveAllOp").copied().unwrap_or(0), 1, "s_bcnt1_i32_b64(vcc) must fold to dx.op.waveAllOp(135): {calls:?}");
+        assert_eq!(calls.get("dx.op.wavePrefixOp").copied().unwrap_or(0), 1, "v_mbcnt_lo_u32_b32(vcc_lo, 0) must fold to dx.op.wavePrefixOp(136): {calls:?}");
+    }
+
+    #[test]
+    fn native_fp16_expanded_unary_ternary_and_cvt_validate_with_dxil() {
+        struct ResetFp16(Option<bool>);
+        impl Drop for ResetFp16 {
+            fn drop(&mut self) {
+                super::TEST_NATIVE_FP16.set(self.0);
+            }
+        }
+        let _fp16_guard = ResetFp16(super::TEST_NATIVE_FP16.get());
+        super::TEST_NATIVE_FP16.set(Some(true));
+
+        let vop1 = |op: u32, vdst: u8, src0: u16| -> u32 {
+            0x7E00_0000 | (vdst as u32) << 17 | (op << 9) | (src0 as u32 & 0x1FF)
+        };
+        let vop3 = |op: u32, vdst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
+            [
+                0xD400_0000 | (op << 16) | vdst as u32,
+                ((s2 as u32 & 0x1FF) << 18) | ((s1 as u32 & 0x1FF) << 9) | (s0 as u32 & 0x1FF),
+            ]
+        };
+
+        let mut words = vec![
+            s_mov_b32(8, 4),
+            s_mov_b32(9, 5),
+            s_mov_b32(10, 128),
+            s_mov_b32(11, 128),
+            // Seed dynamic f32 inputs in v1, v2, v3 from root constants s0, s1, s2.
+            v_mov_b32(1, 0),
+            v_mov_b32(2, 1),
+            v_mov_b32(3, 2),
+            // Direct Cast::FpTrunc via v_cvt_f16_f32 into v1, v2, v3.
+            vop1(0x00a, 1, 256 + 1),
+            vop1(0x00a, 2, 256 + 2),
+            vop1(0x00a, 3, 256 + 3),
+        ];
+        // Native f16 ternary min3/max3/med3.
+        words.extend(vop3(0x351, 4, 256 + 1, 256 + 2, 256 + 3)); // v_min3_f16
+        words.extend(vop3(0x354, 4, 256 + 4, 256 + 2, 256 + 3)); // v_max3_f16
+        words.extend(vop3(0x357, 4, 256 + 4, 256 + 1, 256 + 3)); // v_med3_f16
+        // All 9 newly expanded native f16 unary ops (sqrt, rsq, log, exp, fract, trunc, floor, ceil, rndne).
+        for op in [0x055, 0x056, 0x057, 0x058, 0x05f, 0x05d, 0x05b, 0x05c, 0x05e] {
+            words.push(vop1(op, 4, 256 + 4));
+        }
+        // Direct Cast::FpExt via v_cvt_f32_f16 back to f32.
+        words.push(vop1(0x00b, 5, 256 + 4));
+        words.extend(buffer_store_dword(5, 8, 0));
+        words.push(S_ENDPGM);
+
+        let shader = emit_gfx10_cs(&words, false, [32, 1, 1], 8);
+        let (calls, _, sfi0) = inspect_dxil_ops(&shader.dxil);
+        assert_ne!(sfi0 & 0x4_0000, 0, "SFI0 must declare NATIVE_LOW_PRECISION (0x4_0000)");
+        assert_eq!(
+            calls.get("dx.op.legacyF32ToF16").copied().unwrap_or(0),
+            0,
+            "v_cvt_f16_f32 under LARP_FP16_FULL must use Cast::FpTrunc, not legacyF32ToF16: {calls:?}"
+        );
+        assert_eq!(
+            calls.get("dx.op.legacyF16ToF32").copied().unwrap_or(0),
+            0,
+            "v_cvt_f32_f16 under LARP_FP16_FULL must use Cast::FpExt, not legacyF16ToF32: {calls:?}"
+        );
+        assert!(
+            calls.get("dx.op.binary.f16").copied().unwrap_or(0) >= 8,
+            "v_min3/max3/med3_f16 must emit native binary.f16 ops: {calls:?}"
+        );
+        assert!(
+            calls.get("dx.op.unary.f16").copied().unwrap_or(0) >= 9,
+            "all 9 expanded f16 unary ops must emit native unary.f16 ops: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn gfx10_writelane_readlane_sgpr_spill_bank_eliminates_wave_shuffles_and_validates() {
+        let v_writelane_b32 = |vdst: u8, ssrc: u8, lane_inline: u8| -> [u32; 2] {
+            [
+                0xD400_0000 | (0x361 << 16) | vdst as u32,
+                ((128 + lane_inline as u32) << 9) | (ssrc as u32 & 0x1FF),
+            ]
+        };
+        let v_readlane_b32 = |sdst: u8, vsrc: u8, lane_inline: u8| -> [u32; 2] {
+            [
+                0xD400_0000 | (0x360 << 16) | sdst as u32,
+                ((128 + lane_inline as u32) << 9) | (256 + vsrc as u32),
+            ]
+        };
+
+        let mut words = vec![
+            s_mov_b32(8, 4),
+            s_mov_b32(9, 5),
+            s_mov_b32(10, 128),
+            s_mov_b32(11, 128),
+        ];
+        // Spill 4 SGPRs (s0..s3) into VGPR v4 lanes 0..3 using v_writelane_b32.
+        for lane in 0..4u8 {
+            words.extend(v_writelane_b32(4, lane, lane));
+        }
+        // Reload all 4 SGPRs via v_readlane_b32 and combine them.
+        words.extend(v_readlane_b32(16, 4, 0));
+        words.extend(v_readlane_b32(17, 4, 1));
+        words.extend(v_readlane_b32(18, 4, 2));
+        words.extend(v_readlane_b32(19, 4, 3));
+        words.push(s_xor_b32(16, 16, 17));
+        words.push(s_xor_b32(16, 16, 18));
+        words.push(s_xor_b32(16, 16, 19));
+        words.push(v_mov_b32(5, 16));
+        words.extend(buffer_store_dword(5, 8, 0));
+        words.push(S_ENDPGM);
+
+        let shader = emit_gfx10_cs(&words, false, [32, 1, 1], 8);
+        let (calls, _, sfi0) = inspect_dxil_ops(&shader.dxil);
+        assert_eq!(
+            calls.get("dx.op.waveReadLaneAt.i32").copied().unwrap_or(0),
+            0,
+            "SGPR spill/reload via v_writelane_b32 + v_readlane_b32 must fold away all waveReadLaneAt: {calls:?}"
+        );
+        assert_eq!(
+            calls.get("dx.op.waveGetLaneIndex").copied().unwrap_or(0),
+            0,
+            "dead v_writelane_b32 lane index checks must be eliminated by DCE: {calls:?}"
+        );
+        assert_eq!(sfi0 & 0x4000, 0, "SFI0 WAVE_OPS bit must clear when all spill shuffles fold away");
+    }
+
+    #[test]
+    fn root_cbvs_do_not_reduce_16_table_uav_cap_and_64_uavs_validate() {
+        // 1. End-to-end GFX10 CS through `plan_unified`: 8 root CBV descriptors + 10 raw table UAVs.
+        //    Under the old `8 - root_descriptors` bug, `uavs` was 0 and ZERO table UAVs promoted!
+        //    With `MOST_UAVS = 16` subtracting only root UAVs, all 10 table UAVs promote,
+        //    `SFI0` sets `UAVS_64` (0x8), and `dxil.dll` validates the resulting DXIL.
+        let mut layout = vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let mut used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            slot: 0,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+        }];
+        for k in 0..8u8 {
+            let ud = 2 + k * 2;
+            layout.push(RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: u32::from(k),
+                user_data: ud,
+                slot: 1 + k,
+            });
+            used.push(UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Descriptor,
+                slot: 1 + k,
+                table_offset_dwords: 0,
+                lower_bound: u32::from(k),
+                stride: 0,
+                dwords: 4,
+                user_data: ud,
+            });
+        }
+        // s0 is the 32-bit table base; zero s1 so s[0:1] is a 64-bit table pointer.
+        let mut words = vec![s_mov_b32(1, 128)];
+        for entry in 0..10u32 {
+            let mut load = s_load_dwordx4(24, 0);
+            load[1] |= entry * 32;
+            words.extend(load);
+            words.extend(buffer_store_dword(0, 24, 0));
+        }
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (18 << 1) | 0x80,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let shader = super::super::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit");
+        assert_eq!(
+            shader.promoted_table_uavs.len(),
+            10,
+            "8 root CBV descriptors must NOT subtract from the 16-UAV table cap: {:?}",
+            shader.promoted_table_uavs
+        );
+        let (_, _, cs_sfi0) = inspect_dxil_ops(&shader.dxil);
+        assert_ne!(cs_sfi0 & 0x8, 0, "SFI0 must declare UAVS_64 (0x8) for 10 promoted table UAVs");
+        #[cfg(windows)]
+        if let Some(path) = super::super::validator::Validator::default_path() {
+            let mut v = super::super::validator::Validator::load(Some(&path)).expect("load dxil.dll");
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation of 10 promoted raw table UAVs");
+        }
+
+        // 2. Also verify 12 promoted texture table UAVs validate cleanly with UAVS_64.
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        let b = s.entry;
+        let (i32t, void) = (s.t.i32, s.t.void);
+        let k0 = s.m.i32(0);
+        let undef_i = s.m.undef(i32t);
+        let one_f = s.m.f32(1.0f32.to_bits());
+        let mask = s.m.i8(0xF);
+        for reg in 0..12u8 {
+            let h = s.table_uav_handle(reg, (2, 0x409));
+            s.op(
+                b,
+                "textureStore.f32",
+                super::Attr::NoUnwind,
+                void,
+                67,
+                &[h, k0, k0, undef_i, one_f, one_f, one_f, one_f, mask],
+            );
+        }
+        s.m.terminate(b, super::Term::Ret);
+        let mut blob = s.finish();
+        let (_, _, sfi0) = inspect_dxil_ops(&blob);
+        assert_ne!(sfi0 & 0x8, 0, "SFI0 must set UAVS_64 (0x8) when >8 promoted table UAVs are declared");
+        #[cfg(windows)]
+        if let Some(path) = super::super::validator::Validator::default_path() {
+            let mut v = super::super::validator::Validator::load(Some(&path)).expect("load dxil.dll");
+            v.validate(&mut blob).expect("DXIL validation of 12 promoted texture table UAVs with UAVS_64");
+        }
     }
 }

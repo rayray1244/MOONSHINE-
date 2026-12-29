@@ -108,6 +108,7 @@ fn check_selection(body: &[u32], lds_bytes: u32, loop_barrier: bool) -> HostShad
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            ring: false,
         })
         .expect("split lowering");
         assert_eq!(split.loop_barriers, loop_barrier);
@@ -341,6 +342,7 @@ fn multiple_returning_lds_counter_atomics_take_lane_pairs() {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            ring: false,
         })
         .expect("split lowering");
         assert!(!split.loop_barriers);
@@ -362,6 +364,7 @@ fn multiple_returning_lds_counter_atomics_take_lane_pairs() {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            ring: false,
         })
         .expect("wave64 lowering");
         assert!(!wave64.split_lds_atomics);
