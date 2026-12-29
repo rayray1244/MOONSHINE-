@@ -7,8 +7,8 @@
   </p>
   <p>
     <code>Fat-LTO + AVX2/FMA/BMI2 (x86-64-v3)</code> ·
-    <code>73 Promoted SM 6.6 Wave32 Shaders</code> ·
-    <code>164 Active HLSL Replacements</code> ·
+    <code>72 Promoted SM 6.6 Wave32 Shaders</code> ·
+    <code>163 Active HLSL Replacements</code> ·
     <code>PS5 Pro DualSense (USB + BT)</code> ·
     <code>Normal + Turbo Native D3D12</code> ·
     <code>0% Visual Downgrade</code>
@@ -22,6 +22,17 @@
 ## English
 
 **MOONSHINE** is an open-source, standalone GTA VI PC runtime, launcher, and private RP platform focused on **maximum Native 4K GPU throughput, zero-stutter frame pacing, Turbo Native PC Renderer performance, and full PS5 Pro DualSense immersion with 0% visual downgrade** (no draw-distance cuts, no shadow/LOD stripping, no RT/reflection compromises).
+
+### What's New in MOONSHINE v0.11.1 (Hotfix)
+
+- **Critical Native PC Renderer World Lighting, Shadows & GI Fix (`hustler-pc`)**
+  - Fixed `recorder.rs` `all_slot_tables` stripping arena short-words (`HEAP_VIEW_SLOT`) on `t252` replacement shaders, which caused `ByteAddressBuffer` CBV reads in sun-shadow (`eae3498e`), RT GI probe, and reflection shaders to return `0` (resulting in pitch-black roads, buildings, and vehicles while characters remained lit). Restores 100% crisp sunlit asphalt, rain-wet night streets, full GI, and zero-copy ready-table binding.
+  - **Retired Broken `7e39ed4b99383eeb.pixel.hlsl`** (`84` float-to-uint G-buffer albedo truncations causing black sparkly asphalt / dark wet surfaces) in both Normal and Native renderers (`72` promoted SM 6.6 Wave32 shaders · `163` active HLSL replacements · `509` clean release files).
+  - **Native `SUN_TILES` (`2f03a2df`, `9991e29f`) & `NVIDIA_ALONE` (`57724872`) Guards**: prevents 16×16 dark sun-tile artifacts and refreshes Native `render.pack` automatically via the `sun-heap` pack tag.
+- **Launcher Auto-Updater, Theme & Overlay Fixes**
+  - **Locked-DLL Auto-Update Fix (`D3D12Core.dll: os error 5`)**: skips unchanged runtime DLLs and stages locked files via atomic rename so 1-click GitHub Releases updates always succeed cleanly.
+  - **Legacy Purple-Theme Migration**: automatically migrates older purple theme configs to clean **Dark** or **Light** themes.
+  - **Full `MOONSHINE 0.11.1` In-Game Overlay Rebrand**: F2 / F10 overlays now display `MOONSHINE 0.11.1` with the crescent moon emblem across both Normal and Native renderers.
 
 ### What's New in MOONSHINE v0.11.0
 
@@ -88,6 +99,17 @@ cargo build --release --locked --target x86_64-pc-windows-msvc `
 ## Русский
 
 **MOONSHINE** — открытый автономный рантайм, лаунчер и RP-платформа для GTA VI на ПК с акцентом на **максимальную скорость в нативном 4K, ускоренный Native ПК-рендер, идеальную плавность без микрофризов и полную поддержку DualSense с PS5 Pro без потери графики** (100% lossless — без обрезки дальности, теней, LOD, отражений и RT).
+
+### Что нового в MOONSHINE v0.11.1 (Хотфикс)
+
+- **Критическое исправление освещения мира, теней и GI в Native ПК-рендере (`hustler-pc`)**
+  - Исправлен баг в `recorder.rs` (`all_slot_tables`), который сбрасывал arena short-words (`HEAP_VIEW_SLOT`) у `t252`-замен, из-за чего шейдеры солнечных теней (`eae3498e`), RT GI-зондов и отражений читали нули из CBV-буферов (мир, дороги и машины становились полностью чёрными при освещённых персонажах). Полностью возвращены чёткий дневной асфальт, мокрые ночные улицы, GI, тени и zero-copy таблицы дескрипторов.
+  - **Выпилен сломанный шейдер `7e39ed4b99383eeb.pixel.hlsl`** (`84` ошибочных усечения `float → uint` в G-буфере альбедо, дававших чёрный асфальт и тёмные мокрые поверхности) с авто-блокировкой в Обычном и Native рендерах (`72` promoted SM 6.6 Wave32 шейдера · `163` активных HLSL-замены · `509` чистых файлов).
+  - **Защита `SUN_TILES` (`2f03a2df`, `9991e29f`) и `NVIDIA_ALONE` (`57724872`) в Native**: исключает тёмные квадраты 16×16 на солнечном свете и автоматически обновляет `render.pack` через тег `sun-heap`.
+- **Исправления автообновления, тем и оверлея**
+  - **Фикс автообновления (`D3D12Core.dll: os error 5`)**: неизменённые DLL пропускаются, а занятые обновляются через безопасное переименование — обновления в 1 клик с GitHub больше не падают.
+  - **Авто-миграция старой фиолетовой темы** из прошлых конфигов в чистую **Чёрную** или **Белую** тему.
+  - **Полный ребрендинг игрового оверлея (F2 / F10)**: теперь отображается `MOONSHINE 0.11.1` со значком полумесяца в обоих рендерах.
 
 ### Что нового в MOONSHINE v0.11.0
 

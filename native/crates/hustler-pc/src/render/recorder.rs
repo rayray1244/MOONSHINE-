@@ -123,13 +123,12 @@ struct WordsKey {
     numbers: usize,
     halves: usize,
     packed: bool,
-    all_numbers: bool,
 }
 
 impl WordsKey {
-    fn new(packed: bool, all_numbers: bool, numbers: &[(u8, u32)], halves: &[(u8, u32)]) -> Self {
+    fn new(packed: bool, numbers: &[(u8, u32)], halves: &[(u8, u32)]) -> Self {
         let group = |entries: &[(u8, u32)]| if entries.is_empty() { 0 } else { entries.as_ptr() as usize };
-        Self { numbers: group(numbers), halves: group(halves), packed, all_numbers }
+        Self { numbers: group(numbers), halves: group(halves), packed }
     }
 }
 
@@ -2301,15 +2300,21 @@ impl Recorder {
                 }
             }
         }
+        // `all_slot_tables` (`EVERY_ENTRY` from `shader_replace::apply`) marks `t252` tables whose
+        // streaming file textures must be brought in on compute, NOT CBVs read via `ConstantBuffer<>`.
+        // Hand-written `t252` HLSL replacements read CBVs as `ByteAddressBuffer` through the bit-31
+        // arena short-word (`HEAP_VIEW_SLOT = 606_783`); forcing `all_numbers` into the CBV-slot
+        // branch strips `c.short` and hands a `D3D12_CONSTANT_BUFFER_VIEW_DESC` slot to raw SRV
+        // loads, returning 0 on every CBV read (zero sun shadows, zero probe atlas, zero GI).
         let special = if run != NONE {
-            all_numbers || !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
+            !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
         } else {
-            all_numbers || !halves.is_empty() || !numbers.is_empty()
+            !halves.is_empty() || !numbers.is_empty()
         };
         if run != NONE && !special {
             return Some(Views::table(run, packed));
         }
-        let key = WordsKey::new(packed, all_numbers, numbers, halves);
+        let key = WordsKey::new(packed, numbers, halves);
         if let Some(&(_, at)) = self.tables[n][i].words.iter().find(|w| w.0 == key) {
             return Some(at);
         }
@@ -2340,7 +2345,7 @@ impl Recorder {
                     let mut decoded = None;
                     let c = self.cell_for_slot(n, i, e, |v| decoded = Some(v));
                     let half = take_entry(&mut halves, e);
-                    let number = all_numbers || take_entry(&mut numbers, e);
+                    let number = take_entry(&mut numbers, e);
                     *to = if half {
                         let twin = self.ring_slots(1);
                         if c.record != 0 && r.views.twin(twin, c.record) {

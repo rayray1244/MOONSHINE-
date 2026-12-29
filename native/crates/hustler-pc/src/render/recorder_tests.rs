@@ -137,12 +137,11 @@ fn root_words_match_each_parameter_only_in_the_current_signature_and_list() {
 fn table_word_keys_and_cursors_follow_each_special_group() {
     let numbers = [(1, 0), (1, 3), (2, 1)];
     let halves = [(1, 0), (1, 2)];
-    let first = WordsKey::new(false, false, &numbers[..2], &[]);
-    assert_ne!(first, WordsKey::new(false, false, &numbers[2..], &[]));
-    assert_ne!(first, WordsKey::new(true, false, &numbers[..2], &[]));
-    assert_ne!(first, WordsKey::new(false, true, &numbers[..2], &[]));
-    assert_ne!(first, WordsKey::new(false, false, &numbers[..2], &halves));
-    assert_eq!(WordsKey::new(false, false, &[], &[]), WordsKey::new(false, false, &numbers[..0], &halves[2..]));
+    let first = WordsKey::new(false, &numbers[..2], &[]);
+    assert_ne!(first, WordsKey::new(false, &numbers[2..], &[]));
+    assert_ne!(first, WordsKey::new(true, &numbers[..2], &[]));
+    assert_ne!(first, WordsKey::new(false, &numbers[..2], &halves));
+    assert_eq!(WordsKey::new(false, &[], &[]), WordsKey::new(false, &numbers[..0], &halves[2..]));
 
     let (mut n, mut h) = (&numbers[..2], &halves[..]);
     let both: [_; 5] = std::array::from_fn(|e| (take_entry(&mut n, e as u32), take_entry(&mut h, e as u32)));
@@ -699,6 +698,12 @@ fn ready_table_words_change_with_the_numbered_entries() {
     assert_eq!(first, lookup(TABLE_A));
     assert_eq!(d.rec.tally.ready_copied, 2);
     assert_eq!(d.rec.tally.table_words, 6);
+    // `all_slot_tables` (t252 replacements) must keep arena short words and use the zero-copy ready-table path.
+    let all_plan = Plan { slot_entries: Vec::new(), all_slot_tables: vec![TABLE_A], system: None, words_root: None, stages: Vec::new(), dwords: 0 };
+    // SAFETY: layout, plan, and views remain live.
+    let zero_copy = unsafe { d.rec.words(0, 0, TABLE_A, false, &all_plan, &[]).expect("all_slot_tables words") };
+    assert_eq!(zero_copy, Views::table(20, false));
+    assert_eq!(d.rec.tally.ready_copied, 2);
     d.quiet();
 }
 
