@@ -288,6 +288,17 @@ export function detectActivePreset(theme: Theme): PresetId {
   return found ? found.id : 'obsidian'
 }
 
+/** Migrate legacy multi-theme configs (e.g. old purple 'ember'/Sunset) to MOONSHINE's 2 themes: Dark ('obsidian') or Light ('paper'). */
+export function normalizeMoonshineTheme(theme: Theme): Theme {
+  if (theme.preset === 'obsidian' || theme.preset === 'paper') {
+    return theme
+  }
+  if (theme.preset === 'chalk') {
+    return buildThemeForPreset('paper')
+  }
+  return buildThemeForPreset('obsidian')
+}
+
 export function hasCustomTokenOverrides(theme: Theme): boolean {
   const active = detectActivePreset(theme)
   if (active === 'ink') return false

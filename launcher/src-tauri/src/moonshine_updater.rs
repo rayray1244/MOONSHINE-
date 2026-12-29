@@ -442,10 +442,15 @@ pub(crate) fn verify_release_checksum(
     Ok(())
 }
 
-fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+fn write_file_atomic(dest: &Path, bytes: &[u8], allow_old_swap: bool) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Creating directory {}", parent.display()))?;
+    }
+    // Skip rewriting byte-identical non-core files (e.g. D3D12\D3D12Core.dll held open by
+    // WebView2/DXGI when Agility SDK hasn't changed between releases).
+    if allow_old_swap && dest.exists() && fs::read(dest).is_ok_and(|cur| cur == bytes) {
+        return Ok(());
     }
     let mut tmp_os = dest.as_os_str().to_os_string();
     tmp_os.push(".moonshine-tmp");
@@ -454,8 +459,21 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     if dest.exists()
         && let Err(err) = fs::remove_file(dest)
     {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("Replacing {}", dest.display()));
+        if allow_old_swap {
+            // Windows permits renaming a loaded DLL aside even when remove_file returns
+            // ERROR_ACCESS_DENIED (os error 5).
+            let mut old_os = dest.as_os_str().to_os_string();
+            old_os.push(".moonshine-old");
+            let old = PathBuf::from(old_os);
+            let _ = fs::remove_file(&old);
+            if fs::rename(dest, &old).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return Err(err).with_context(|| format!("Replacing {}", dest.display()));
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("Replacing {}", dest.display()));
+        }
     }
     if let Err(err) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
@@ -616,7 +634,7 @@ pub(crate) fn extract_release_zip(
             continue;
         }
 
-        write_file_atomic(&install_dir.join(&rel), &bytes)?;
+        write_file_atomic(&install_dir.join(&rel), &bytes, !is_core_executable(&rel))?;
         extracted += 1;
     }
     ensure!(extracted > 0, "The downloaded archive contained no updatable MOONSHINE files");
@@ -969,5 +987,27 @@ mod tests {
         // Because moonshine.exe is overwritten first, native/hustler.exe stayed untouched!
         assert_eq!(fs::read(&native_path).unwrap(), b"OLD_NATIVE");
         assert!(!dir.path().join("moonshine.exe.moonshine-tmp").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skips_identical_or_renames_loaded_dll_during_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dll_path = dir.path().join("D3D12/D3D12Core.dll");
+        fs::create_dir_all(dll_path.parent().unwrap()).unwrap();
+        fs::write(&dll_path, b"SAME_AGILITY_DLL").unwrap();
+
+        // Simulate Windows loaded-DLL sharing (FILE_SHARE_READ | FILE_SHARE_DELETE, no write).
+        let _loaded = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001 | 0x0000_0004)
+            .open(&dll_path)
+            .unwrap();
+
+        // Byte-identical DLL succeeds without touching the loaded file.
+        write_file_atomic(&dll_path, b"SAME_AGILITY_DLL", true).unwrap();
+        assert_eq!(fs::read(&dll_path).unwrap(), b"SAME_AGILITY_DLL");
     }
 }

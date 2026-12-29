@@ -57,6 +57,7 @@ import {
   CORE_TOKEN_KEYS,
   applyThemeToDocument,
   buildThemeForPreset,
+  normalizeMoonshineTheme,
   isValidHex,
   resolveEffectiveTokens,
 } from './palette'
@@ -717,6 +718,9 @@ async function main(): Promise<void> {
   const deliverStartupStatus = await listenForProcessStatus(handleProcessStatus)
   state.boot = await invoke<Bootstrap>('bootstrap')
   state.config = state.boot.config.linux ? structuredClone(state.boot.config) : state.boot.config
+  if (typeof normalizeMoonshineTheme === 'function') {
+    state.config.theme = normalizeMoonshineTheme(state.config.theme)
+  }
   state.config.rememberWindowState ??= true
   state.firstRunPending = state.boot.firstRun
   if (state.firstRunPending) state.tab = 'Play'
