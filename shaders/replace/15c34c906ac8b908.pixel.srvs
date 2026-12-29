@@ -1,0 +1,8 @@
+# Native root SRVs for 15c34c906ac8b908 (shift <ud_dword>, then <t_reg> <table_slot> <entry> <max_bytes>)
+# Shift word sits in free ud[0].x (dword 0), keeping user_data at 12 DW
+# and total PS root signature at 32 DW (12 ud + 10 CBVs + 8 root SRVs + 1 .tsrvs bundle + 1 .tuavs bundle).
+shift 0
+128 0 22 608
+129 1 2 56
+130 0 24 1760
+131 0 21 16

@@ -1,0 +1,21 @@
+# Native descriptor-table SRVs for 15c34c906ac8b908 (<t_reg> <table_slot> <entry> <shape>)
+# 18 contiguous entries (t0..t17 space2) bundled into 1 root-sig DW.
+# Raw table SRVs t0..t1 (< 16) pack 2-bit shifts at bits [31:28] of ud[0].x (zero overlap with root SRVs [7:0]).
+0 0 25 raw
+1 1 1 raw
+2 0 19 buf
+3 0 80 tex3d
+4 0 105 tex3du
+5 0 85 tex2d
+6 0 138 tex2d
+7 1 8 tex2darray
+8 0 62 tex3d
+9 0 71 tex2d
+10 0 63 tex2d
+11 0 66 tex3d
+12 0 70 tex2d
+13 0 96 tex2d
+14 1 5 tex3d
+15 0 137 tex2darray
+16 1 6 tex2d
+17 1 10 tex2d

@@ -401,6 +401,43 @@ impl ToastItem {
     }
 }
 
+/// Maximum simultaneous pending unlock toasts queued before save-load burst coalescing kicks in.
+/// Normal gameplay unlocks (1-2 at once) always display in full; loading an existing save with
+/// 20+ historical achievements still records 100% of unlocks to `achievements.json` while keeping
+/// the visual toast queue concise (upgrading queued slots to preserve rare / highest-G unlocks).
+const MAX_BURST_TOASTS: usize = 2;
+
+fn burst_cap_enabled() -> bool {
+    !std::env::var("LARP_ACHIEVEMENT_SYNC_QUIET")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+fn detect_default_russian_locale() -> bool {
+    for key in ["LARP_LOCALE", "LARP_LANGUAGE", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            let v = val.trim().to_ascii_lowercase();
+            if !v.is_empty() {
+                return v.starts_with("ru");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // Primary language ID 0x19 == LANG_RUSSIAN.
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        return (lang_id & 0x03FF) == 0x19;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[derive(Default)]
 struct HubState {
     data_dir: Option<PathBuf>,
@@ -468,7 +505,9 @@ impl AchievementHub {
                 guard.data = data;
             }
             Err(_) => {
-                guard.data = StoreData::default();
+                let mut fresh = StoreData::default();
+                fresh.toast.russian = detect_default_russian_locale();
+                guard.data = fresh;
                 let _ = guard.data.save_atomic(&file_path);
             }
         }
@@ -581,7 +620,20 @@ impl AchievementHub {
             guard.notified_ids.insert(id);
             if guard.data.toast.enabled {
                 if let Some(resolved) = guard.overrides.resolve(id) {
-                    guard.toast_queue.push_back(ToastItem::from_resolved(&resolved));
+                    let item = ToastItem::from_resolved(&resolved);
+                    if !burst_cap_enabled() || guard.toast_queue.len() < MAX_BURST_TOASTS {
+                        guard.toast_queue.push_back(item);
+                    } else if let Some((min_idx, min_item)) = guard
+                        .toast_queue
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, q)| (q.rare, q.gamerscore))
+                    {
+                        // Save-load sync burst: keep queue bounded while upgrading to rare / higher-G unlocks.
+                        if (item.rare, item.gamerscore) > (min_item.rare, min_item.gamerscore) {
+                            guard.toast_queue[min_idx] = item;
+                        }
+                    }
                 }
             }
         }
@@ -1158,6 +1210,26 @@ mod tests {
         assert_eq!(reloaded.pop_next_toast(), Some(test_rare));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_sync_burst_caps_toast_queue_and_preserves_rarest_unlocks() {
+        let hub = AchievementHub::new();
+        // Simulate loading an existing save that fires 8 historical unlocks back-to-back.
+        for id in [1u8, 2, 3, 19, 32, 34, 13, 45] {
+            assert!(hub.record_progress(id, 100, 1, 1));
+        }
+        // All 8 unlocks must be recorded faithfully in the store.
+        assert_eq!(hub.unlocked_count(), 8);
+        // Toast queue stays capped at MAX_BURST_TOASTS and keeps the 2 highest-G rare trophies (#13=100G, #34=50G).
+        assert_eq!(hub.pending_toast_count(), MAX_BURST_TOASTS);
+        let first = hub.pop_next_toast().expect("first burst toast");
+        let second = hub.pop_next_toast().expect("second burst toast");
+        assert!(hub.pop_next_toast().is_none());
+        let mut gs = [first.gamerscore, second.gamerscore];
+        gs.sort_unstable();
+        assert_eq!(gs, [50, 100]);
+        assert!(first.rare && second.rare);
     }
 
     #[test]

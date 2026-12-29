@@ -534,8 +534,8 @@ mod tests {
         let mut config = Config::default();
         config.paths.shader_replace.clear();
         assert!(!RELEASE_SHADERS.is_empty());
-        assert!(SHIPPED_SHADERS.contains(&"64ea0f3428db6a24.pixel.dxil"));
-        assert!(!RELEASE_SHADERS.contains(&"64ea0f3428db6a24.pixel.dxil"));
+        assert!(SHIPPED_SHADERS.contains(&"6539386abadf88c7.pixel.dxil"));
+        assert!(!RELEASE_SHADERS.contains(&"6539386abadf88c7.pixel.dxil"));
         assert!(RELEASE_SHADERS.contains(&"6697dff15287e544.compute.dxil"));
         for name in RELEASE_SHADERS {
             fs::write(dir.join(name), b"fixture").unwrap();

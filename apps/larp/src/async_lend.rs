@@ -51,6 +51,7 @@ pub(crate) const LIGHTING_KINDS_SURGICAL_K4: u32 = LIGHTING_KINDS_FULL & !KIND_0
 
 /// Phase function RVAs for P42 (`0xCE_F7E0`) and surgical `KIND_04` consumers.
 pub(crate) const P42_FN_RVA: usize = 0xCE_F7E0;
+#[allow(dead_code)]
 pub(crate) const P42_FIXED_KINDS: u32 = 0x2300;
 const P01_LIGHTING_FN_RVA: usize = 0x15B_4AA0;
 const P1B_FN_RVA: usize = 0x6B_6700;
@@ -296,6 +297,7 @@ pub(crate) fn is_surgical_k4_active() -> bool {
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn k4_frame_active() -> bool {
     K4_FRAME_ACTIVE.load(Acquire)
 }

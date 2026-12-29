@@ -12,7 +12,7 @@ const RETIRED: &[&str] = &[
     // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
     // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
     // flicker, and tree model swapping on NVIDIA).
-    "64ea0f3428db6a24.pixel",
+    // (64ea0f3428db6a24.pixel returned in MOONSHINE v0.14.0 as a promoted SM 6.6 #2811 shader.)
     "6539386abadf88c7.pixel",
     "43fc2af1f70920f1.pixel",
     "e732a8b4bea4c0dd.vertex",

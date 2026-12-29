@@ -1,0 +1,5 @@
+# Native descriptor-table UAVs for 15c34c906ac8b908 (<u_reg> <table_slot> <entry> <shape>)
+# 3 contiguous entries (u0..u2 space2) bundled into 1 root-sig DW, eliminating t252 indirection.
+0 1 12 tex2du
+1 1 13 tex3du
+2 1 14 tex2du

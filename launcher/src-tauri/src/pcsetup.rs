@@ -30,14 +30,16 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The v0.13.0 shader pack with 81 promoted lossless SM 6.6 replacements (172 active HLSLs:
-// cloud/sky tile-list class-stride + RTX 50 [branch] fixes across CS_Gather_Classified_{0,2,4,18},
-// 9-bit wide-tile + bit-31 shadow fix across 21 shaders, MOONSHINE Wave 1-6 lossless SM 6.6
-// shaders + Tequila v0.8.2 GPL-3.0 promoted pack, with faulty 7e39ed4b99383eeb.pixel retired).
+// The v0.14.0 shader pack with 90 promoted lossless SM 6.6 replacements (181 active HLSLs:
+// MOONSHINE Wave 7 SM 6.6 pixel shaders across world G-buffer, foliage, vehicle livery, peds,
+// volumetric spotlights, tiled PBR emissive/translucency & linear depth, cloud/sky tile-list
+// class-stride + RTX 50 [branch] fixes across CS_Gather_Classified_{0,2,4,18}, 9-bit wide-tile
+// + bit-31 shadow fix across 21 shaders, MOONSHINE Wave 1-6 + Tequila v0.8.2 GPL-3.0 pack,
+// with faulty 7e39ed4b99383eeb.pixel retired).
 // Pin one digest over the sorted release manifest (name, NUL, binary SHA-256), including
 // the guarded variant. Regenerate with bundled_shader_fingerprint when shipping changed
 // replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "fcc57a40d106d20172ec4cba742f8b1bd0d23edb3aec759fb9b5ad0b2017c9f5";
+const SHADER_PACK_SHA256: &str = "c019a95971883035320eb6b479cc7b25d3069900539a42869225d5d851102839";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)

@@ -64,6 +64,7 @@ pub(super) enum Mark {
     Words { at: [f32; 2], size: [f32; 2], text: String, how: How },
     /// Numbers side by side, the last at the right, each as a column as high as it is large: one of `top` fills the room. Each of `lines` is a
     /// line across.
+    #[allow(dead_code)]
     Columns { at: [f32; 2], size: [f32; 2], numbers: Vec<f32>, top: f32, lines: Vec<f32>, colour: fn(f32) -> Colour },
 }
 

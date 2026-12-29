@@ -1,0 +1,26 @@
+# Native descriptor-table SRVs for 398971d1222d8f95 (<t_reg> <table_slot> <entry> <shape>)
+# 22 contiguous entries (t0..t21 space2) bundled into 1 root-sig DW, eliminating t252 completely.
+# Raw table SRVs t0..t14 pack 2-bit shifts at bits [31:2] of ud[0].x (shift 0, 0 root SRVs -> zero overlap).
+shift 0
+0 1 2 raw
+1 1 3 raw
+2 0 1 raw
+3 0 24 raw
+4 0 55 raw
+5 0 86 raw
+6 0 2 raw
+7 0 22 raw
+8 0 89 raw
+9 0 50 raw
+10 1 5 raw
+11 0 82 raw
+12 1 0 raw
+13 1 6 raw
+14 1 1 raw
+15 1 8 tex2d
+16 0 93 tex2d
+17 0 114 tex2d
+18 0 121 tex2d
+19 0 136 tex2d
+20 0 150 tex2d
+21 1 9 tex3d

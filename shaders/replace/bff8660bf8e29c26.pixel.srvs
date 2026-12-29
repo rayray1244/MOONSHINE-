@@ -1,0 +1,4 @@
+# Native root SRV for bff8660bf8e29c26 (shift <ud_dword>, then <t_reg> <table_slot> <entry> <max_bytes>)
+# Shift word sits in free ud[0].x (dword 0), keeping user_data compact and avoiding collision with ud[3].z (dw 14).
+shift 0
+128 1 1 16

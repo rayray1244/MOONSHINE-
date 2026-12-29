@@ -219,6 +219,14 @@ macro_rules! promotion_contract {
             None,
         ])
     };
+    ($stem:literal, cbvs_only) => {
+        ($stem, [
+            Some(include_str!(concat!("../../../shaders/replace/", $stem, ".cbvs"))),
+            None,
+            None,
+            None,
+        ])
+    };
 }
 
 const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
@@ -227,6 +235,8 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("0a4eca09cad151c0.compute"),
     promotion_contract!("117143a278e9a631.compute"),
     promotion_contract!("11bbed94ee7a3243.compute", no_srvs_tuavs),
+    promotion_contract!("15c34c906ac8b908.pixel"),
+    promotion_contract!("1702071f810bed34.pixel", no_tuavs),
     promotion_contract!("19acd330dacc8f32.pixel", no_srvs_tuavs),
     promotion_contract!("1cd9bc634417a981.pixel", no_tuavs),
     promotion_contract!("26cf79a814c4a7c8.compute"),
@@ -241,18 +251,23 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("34992f2b65a789a5.compute"),
     promotion_contract!("34fb51b8a0312e82.compute"),
     promotion_contract!("3711fdad456538a1.pixel", no_tuavs),
+    promotion_contract!("398971d1222d8f95.pixel", no_srvs_tuavs),
     promotion_contract!("43e24028d4a1faef.pixel", no_tuavs),
     promotion_contract!("456f02b52910aabc.pixel", no_tuavs),
     promotion_contract!("47ec43235084505f.pixel", no_tuavs),
     promotion_contract!("481d8caa494c661c.compute"),
     promotion_contract!("488b12f581b37bfc.compute"),
     promotion_contract!("48e74d16cbfa45e3.pixel", no_tuavs),
+    promotion_contract!("4b3d2c8f7a15e7a1.pixel", no_tuavs),
+    promotion_contract!("4e1ca5001eccbd27.pixel", cbvs_only),
     promotion_contract!("577248728544d74b.compute"),
     promotion_contract!("5cf00dc39042edaf.compute"),
     promotion_contract!("5d31643ffcd84085.compute"),
     promotion_contract!("5e197ce95da2d6ad.compute"),
+    promotion_contract!("612df2975f0911b8.pixel", no_tuavs),
     promotion_contract!("6318f669e4f17d65.pixel", no_tuavs),
     promotion_contract!("63381c3250b287fa.compute"),
+    promotion_contract!("64ea0f3428db6a24.pixel", no_tuavs),
     promotion_contract!("65de113e23fa4fdd.compute"),
     promotion_contract!("6697dff15287e544.compute"),
     promotion_contract!("6d7fe7745ab9c6d8.compute"),
@@ -261,6 +276,7 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("731a39171b568298.compute"),
     promotion_contract!("756fa3f4e4b4e935.compute"),
     promotion_contract!("776d835da5ffa646.compute"),
+    promotion_contract!("7bdefdfde461f6e3.pixel", no_tuavs),
     promotion_contract!("7c1419b5888b6d38.compute"),
     promotion_contract!("7c649c422f6208e4.pixel", no_tuavs),
     promotion_contract!("804b342cb4b9d1e9.compute"),
@@ -287,6 +303,7 @@ const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("bba90b2f0ff2eada.compute"),
     promotion_contract!("bc6ca78d5425c179.compute"),
     promotion_contract!("be6ce5d849d51127.compute"),
+    promotion_contract!("bff8660bf8e29c26.pixel", no_tuavs),
     promotion_contract!("c33149466b5352ed.compute"),
     promotion_contract!("c7feccae4e01e454.compute"),
     promotion_contract!("c94c4c7b5775cc2b.pixel", no_tuavs),
@@ -2543,7 +2560,11 @@ mod tests {
             }
             file.tuavs = tuavs.map(super::tuavs_of).transpose().unwrap().unwrap_or_default();
             assert!(file.validate_contract().is_ok());
-            file.tsrvs[0].2 += 1;
+            if let Some(first) = file.tsrvs.first_mut() {
+                first.2 += 1;
+            } else {
+                file.cbvs[0].2 += 1;
+            }
             assert!(file.validate_contract().is_err());
             assert!(file.validate_sidecars(false).is_ok());
         }
