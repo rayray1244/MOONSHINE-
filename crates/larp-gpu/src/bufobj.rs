@@ -65,22 +65,22 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
-/// `LARP_OBJECT_DIRECT` (default ON on ReBAR / `GPU_UPLOAD`-capable adapters,
-/// `=0`/`off` to disable; LarpCity #5707): an object's copy in CPU-mapped card
-/// memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`), written in place at first use and a
-/// write lock's close where safe (`crate::shadow::objdirect`).
+/// `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707): an
+/// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
+/// written in place at first use and a write lock's close where safe
+/// (`crate::shadow::objdirect`). Opt-in because the fallback path bypasses
+/// `close_off_lock` / `LARP_UNLOCK_SKIP_UNCHANGED` and holds `OWNED_SENDS`
+/// across copies. Read once.
 pub(crate) fn direct_wanted() -> bool {
-    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let explicit = *EXPLICIT.get_or_init(|| {
-        std::env::var("LARP_OBJECT_DIRECT").ok().map(|v| {
-            let v = v.trim();
-            !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
-        })
-    });
-    match explicit {
-        Some(v) => v,
-        None => crate::host::host().is_some_and(|h| h.card_mapped_supported()),
-    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| direct_requested(std::env::var("LARP_OBJECT_DIRECT").ok().as_deref()))
+}
+
+fn direct_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
 }
 
 /// The heap an object of the class lies in.
@@ -1105,4 +1105,20 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod direct_wanted_tests {
+    use super::direct_requested;
+
+    #[test]
+    fn object_direct_is_opt_in_by_default() {
+        assert!(!direct_requested(None));
+        for value in ["", "0", " 0 ", "off", "OFF", "false", "no", "auto"] {
+            assert!(!direct_requested(Some(value)), "{value}");
+        }
+        for value in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(direct_requested(Some(value)), "{value}");
+        }
+    }
 }

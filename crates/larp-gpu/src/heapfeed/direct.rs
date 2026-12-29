@@ -1,4 +1,4 @@
-//! `LARP_HEAP_DIRECT` (automatic; LarpCity #5707, after Nipeno's
+//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
@@ -90,16 +90,19 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// CPU-mapped card memory (`LARP_HEAP_DIRECT`, default on when ReBAR /
-/// `GPU_UPLOAD` heaps are supported; set `LARP_HEAP_DIRECT=0`/`off` to force
-/// the copy-queue path). Read once.
+/// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|yes|auto`;
+/// defaults off so the fed heap stays in pure device-local `DEFAULT` VRAM fed
+/// via the sharded unlocked copy-queue path, avoiding PCIe WC BAR contention,
+/// per-range `SFENCE` overhead and `wait_lanes` cut stalls). Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
 }
 
 fn requested(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "auto")
+    })
 }
 
 /// Whether writes in place are decided on the shards' path:
@@ -217,7 +220,7 @@ impl Lane {
     fn enter_as(&self, epoch: &AtomicU64, now: u64) -> Option<Writing<'_>> {
         let writing = &self.writing[(now & 1) as usize];
         writing.fetch_add(1, SeqCst);
-        let entered = Writing(writing);
+        let entered = Writing { counter: writing, wrote: false };
         (epoch.load(SeqCst) == now).then_some(entered)
     }
 
@@ -228,13 +231,19 @@ impl Lane {
     }
 }
 
-/// A writer in its epoch. Its bytes are drained to the card before it leaves.
-struct Writing<'a>(&'a AtomicUsize);
+/// A writer in its epoch. Its bytes are drained to the card before it leaves
+/// only when an in-place WC write actually occurred.
+struct Writing<'a> {
+    counter: &'a AtomicUsize,
+    wrote: bool,
+}
 
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
-        drain();
-        super::WRITER_WAITERS.finish(self.0, crate::fence::wake_address);
+        if self.wrote {
+            drain();
+        }
+        super::WRITER_WAITERS.finish(self.counter, crate::fence::wake_address);
     }
 }
 
@@ -361,7 +370,7 @@ impl Marks {
             stripes.iter().map(|stripe| stripe.order.lock().unwrap_or_else(|e| e.into_inner())).collect();
         // Entered behind the stripes' locks, so a cut waits for copies under
         // way and not for those that still wait for their turn.
-        let writing = lane.enter(&self.epoch);
+        let mut writing = lane.enter(&self.epoch);
         let cut = clock.cut.load(Acquire);
         // P0: between a cut and its execute, as in [`may`].
         let verdict = if clock.executed.load(Acquire) != cut {
@@ -372,6 +381,7 @@ impl Marks {
         lane.count(verdict, to - from);
         if verdict == Verdict::InPlace {
             self.wrote(from, to, cut);
+            writing.wrote = true;
             return write((self.map + from) as *mut u8);
         }
         drop(writing);
@@ -416,6 +426,9 @@ static WRITE_ORDER: Mutex<()> = Mutex::new(());
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Waiters parked inside [`wait_written`] via `WaitOnAddress`, paired with
+/// `wake_address` in [`written`] to avoid 1 ms sleep-backoff stalls.
+static DIRECT_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; since the last line.
@@ -539,8 +552,8 @@ pub(super) fn landed() {
 /// `n` writes in place decided under the feed's lock (held): counted until
 /// their bytes are written ([`written`]); the epoch to give it.
 pub(super) fn writing(n: usize) -> u64 {
-    let epoch = EPOCH.load(Relaxed);
-    WRITING[(epoch & 1) as usize].fetch_add(n as u64, Release);
+    let epoch = EPOCH.load(Acquire);
+    WRITING[(epoch & 1) as usize].fetch_add(n as u64, AcqRel);
     epoch
 }
 
@@ -562,7 +575,12 @@ fn drain() {
 /// buffer, drained first ([`drain`]).
 pub(super) fn written(epoch: u64, n: usize) {
     drain();
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    let slot = &WRITING[(epoch & 1) as usize];
+    // Pair with [`wait_written`]'s SeqCst waiter registration and recheck so
+    // the final writer always wakes a parked cut thread immediately.
+    if slot.fetch_sub(n as u64, SeqCst) == n as u64 && DIRECT_WAITERS.load(SeqCst) != 0 {
+        crate::fence::wake_address(slot.as_ptr().cast());
+    }
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -572,13 +590,13 @@ pub(super) fn written(epoch: u64, n: usize) {
 /// is first seen by the next one. The epoch whose writes the cut waits for
 /// ([`wait_written`]).
 pub(super) fn cut_locked(number: u64) -> u64 {
-    CUT.fetch_max(number, Relaxed);
-    EPOCH.fetch_add(1, Relaxed)
+    CUT.fetch_max(number, AcqRel);
+    EPOCH.fetch_add(1, AcqRel)
 }
 
 /// The newest host submission past its cut ([`cut_locked`]).
 pub(super) fn cut_now() -> u64 {
-    CUT.load(Relaxed)
+    CUT.load(Acquire)
 }
 
 /// Submission `number`'s lists were handed to the card: from here on a write
@@ -595,7 +613,7 @@ pub(super) fn executed(number: u64) {
 /// the cut waits for or enters the next one (decided after the cut, hence
 /// covered by the [`post_cut`] gate). Returns the waited epoch.
 pub(super) fn bump_epoch_locked() -> u64 {
-    EPOCH.fetch_add(1, Relaxed)
+    EPOCH.fetch_add(1, AcqRel)
 }
 
 /// The card-buffer memcpy order of writes decided in place (P1, #5707):
@@ -606,26 +624,42 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer: a short spin, brief yields, then
+/// `WaitOnAddress` paired with [`written`]'s `WakeByAddressAll` so writers
+/// wake the submit thread immediately without 1 ms timer-tick stalls.
+/// The feed's lock is not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
-    for _ in 0..2_000 {
+    for _ in 0..64 {
         if writing.load(Acquire) == 0 {
             return;
         }
         std::hint::spin_loop();
     }
-    let mut yields = 0u32;
-    while writing.load(Acquire) != 0 {
-        if yields < 256 {
-            yields += 1;
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    for _ in 0..256 {
+        if writing.load(Acquire) == 0 {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    DIRECT_WAITERS.fetch_add(1, SeqCst);
+    loop {
+        let count = writing.load(SeqCst);
+        if count == 0 {
+            break;
+        }
+        // SAFETY: `writing` and `count` are live, aligned 8-byte values (valid
+        // width for `WaitOnAddress`); falls back to 1 ms sleep if unavailable.
+        unsafe {
+            crate::fence::wait_on_address(
+                writing.as_ptr().cast(),
+                std::ptr::from_ref(&count).cast(),
+                size_of::<u64>(),
+                1,
+            );
         }
     }
+    DIRECT_WAITERS.fetch_sub(1, SeqCst);
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
@@ -638,7 +672,7 @@ pub(super) fn line(frames: f64) {
         }
     }
     let all = c[0] + c[2] + c[4];
-    tracing::info!(
+    tracing::debug!(
         "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
@@ -783,13 +817,13 @@ mod tests {
     }
 
     #[test]
-    fn direct_is_on_by_default_and_can_be_disabled() {
-        assert!(super::requested(None));
-        for value in ["", "auto", "1", "on", " TRUE "] {
-            assert!(super::requested(Some(value)), "{value}");
-        }
-        for value in ["0", " 0 ", "off", " false ", "OFF", "no"] {
+    fn direct_is_opt_in_and_honors_overrides() {
+        assert!(!super::requested(None));
+        for value in ["", "0", " 0 ", "off", " false ", "OFF", "no"] {
             assert!(!super::requested(Some(value)), "{value}");
+        }
+        for value in ["auto", "1", "on", " TRUE ", "yes"] {
+            assert!(super::requested(Some(value)), "{value}");
         }
     }
 
@@ -811,9 +845,8 @@ mod tests {
         assert!(!super::post_cut(), "the execute must close the window");
         // P2: the shared epoch carries an in-flight write past a cut: the
         // cut's waited epoch is the entered one, and its wait blocks until
-        // the bytes land. (This is the exact pattern `objdirect::written`
-        // and `heapfeed::cut` use.)
-        let epoch = super::writing(1);
+        // the bytes land, waking via WaitOnAddress when the last writer finishes.
+        let epoch = super::writing(2);
         let waited = super::cut_locked(super::CUT.load(Relaxed) + 1);
         assert_eq!(waited, epoch);
         std::thread::scope(|s| {
@@ -821,8 +854,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             assert!(!waiter.is_finished(), "the cut must wait for the entered write's bytes");
             super::written(epoch, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(!waiter.is_finished(), "partial completion must keep waiting");
+            super::written(epoch, 1);
             waiter.join().unwrap();
         });
+        assert_eq!(super::DIRECT_WAITERS.load(Relaxed), 0);
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());

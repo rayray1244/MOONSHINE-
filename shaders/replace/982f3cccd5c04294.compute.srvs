@@ -1,0 +1,10 @@
+# Native root SRVs for 982f3cccd5c04294 (shift <ud_dword>, then <t_reg> <table_slot> <entry> <max_bytes>)
+# UserData dword 7 is USER_GROUP_BASE (Other(260)); dword 6 is free in both promoted and unpromoted layouts.
+shift 6
+128 1 2 64
+129 0 6 16
+130 0 8 2016
+131 0 9 1536
+132 0 11 88
+133 1 0 320
+134 0 13 16

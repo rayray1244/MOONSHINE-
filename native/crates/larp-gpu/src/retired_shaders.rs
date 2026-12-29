@@ -9,6 +9,4 @@
 /// tested ways. An old folder must not be mixed with a new build.)
 const RETIRED: &[&str] = &[
     "23f70fe3863757dc.vertex",
-    // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
-    "6697dff15287e544.compute",
 ];

@@ -1,0 +1,9 @@
+# 1-DWORD descriptor-table UAVs for 5cf00dc39042edaf (u_reg table_root_slot entry shape)
+# Raw table UAVs (u0..u2) pack 2-bit alignment biases below raw tsrvs t0..t6 in ud[1].w (bits [17:16], [15:14], [13:12]; raw_uav_shift_base = 7)
+# u2 promotes former t245/t252 slot (1, 7) to a raw table UAV, eliminating t252 and t245 completely
+0 1 8 raw
+1 1 9 raw
+2 1 7 raw
+3 1 12 tex2d
+4 1 13 tex2d
+5 1 14 tex2d

@@ -383,18 +383,20 @@ mod tests {
     fn old_tiles_are_found_under_every_name_the_game_loads_and_no_other() {
         // SHA-256 of "old tiles".
         let known: &KnownFiles = &[(9, "87bae65223c6f90903fd45a99d27a4d7243583efddd6dbc67401d208ef78d837")];
-        let retired = SHIPPED_SHADERS
-            .iter()
-            .find(|name| name.ends_with(".compute.dxil") && RELEASE_SHADERS.binary_search(name).is_err())
-            .unwrap();
-        for (name, loaded) in [
+        let mut cases: Vec<(&str, bool)> = vec![
             ("0123456789abcdef.compute.dxil", true),
             (SHADOW_OD, true),
             ("0123456789ABCDEF.COMPUTE.DXIL", false),
             ("0123456789abcdef.pixel.dxil", false),
             ("b8f3f7979d6bbc50.compute.dxil.bak", false),
-            (*retired, false),
-        ] {
+        ];
+        if let Some(&retired) = SHIPPED_SHADERS
+            .iter()
+            .find(|name| name.ends_with(".compute.dxil") && RELEASE_SHADERS.binary_search(name).is_err())
+        {
+            cases.push((retired, false));
+        }
+        for (name, loaded) in cases {
             let temp = tempfile::tempdir().unwrap();
             let file = temp.path().join(name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -532,9 +534,9 @@ mod tests {
         let mut config = Config::default();
         config.paths.shader_replace.clear();
         assert!(!RELEASE_SHADERS.is_empty());
+        assert!(SHIPPED_SHADERS.contains(&"64ea0f3428db6a24.pixel.dxil"));
         assert!(!RELEASE_SHADERS.contains(&"64ea0f3428db6a24.pixel.dxil"));
-        assert!(SHIPPED_SHADERS.contains(&"6697dff15287e544.compute.dxil"));
-        assert!(!RELEASE_SHADERS.contains(&"6697dff15287e544.compute.dxil"));
+        assert!(RELEASE_SHADERS.contains(&"6697dff15287e544.compute.dxil"));
         for name in RELEASE_SHADERS {
             fs::write(dir.join(name), b"fixture").unwrap();
         }

@@ -30,12 +30,13 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The v0.10.0 shader pack with promoted 6d7fe7745ab9c6d8.compute, d4f7cbbbf181e452.pixel,
-// 7168dd781ca7efb9.compute, 71883e40620a567a.compute, df11dcd012cd7382.compute and lossless 4K opts.
+// The v0.10.0 shader pack with 16 promoted Wave-2/3/4 lossless SM 6.6 replacements
+// (incl. 48e74d16, 5cf00dc3, 6697dff1, c7feccae, 6318f669, 982f3ccc, 57724872, 71883e40,
+// df11dcd0, 7168dd78, d4f7cbbb, 6d7fe774).
 // Pin one digest over the sorted release manifest (name, NUL, binary SHA-256), including
 // the guarded variant. Regenerate with bundled_shader_fingerprint when shipping changed
 // replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "20fb648c61dc4cd521bc610d673e74f017d3a97bb7d772adf5e17cf4d7445528";
+const SHADER_PACK_SHA256: &str = "57ba1aef2b558de634e48b0fe176513441fb4601afa5f687436267cbd469bfab";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -123,14 +124,21 @@ const PROMOTED_SIDECARS: &[(&str, &[u8])] = promoted_sidecars!(
     full: [
         "2dc364df5d3278b8.compute",
         "34fb51b8a0312e82.compute",
+        "577248728544d74b.compute",
+        "5cf00dc39042edaf.compute",
+        "6697dff15287e544.compute",
         "6d7fe7745ab9c6d8.compute",
         "7168dd781ca7efb9.compute",
         "71883e40620a567a.compute",
         "940c2635dc1312f4.compute",
+        "982f3cccd5c04294.compute",
+        "c7feccae4e01e454.compute",
         "df11dcd012cd7382.compute",
         "f0c91b4d2578f5bf.compute",
     ],
     no_tuavs: [
+        "48e74d16cbfa45e3.pixel",
+        "6318f669e4f17d65.pixel",
         "d4f7cbbbf181e452.pixel",
     ],
 );

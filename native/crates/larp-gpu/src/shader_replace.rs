@@ -2357,8 +2357,8 @@ mod tests {
     #[test]
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("23f70fe3863757dc.vertex.dxil"));
-        assert!(retired("6697dff15287e544.compute.views"));
-        assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(retired("23f70fe3863757dc.vertex.views"));
+        assert!(!retired("6697dff15287e544.compute.dxil"), "local light march fixed in Wave 4");
         assert!(!retired("6697dff15287e544.pixel.dxil"));
         assert!(!retired("23f70fe3863757dc.vertexx.dxil"));
         assert!(!retired("23f70fe3863757dc.pixel.dxil"));

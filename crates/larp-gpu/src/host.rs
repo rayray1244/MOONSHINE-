@@ -615,12 +615,10 @@ impl PreludeUploads {
     }
 }
 
-/// `LARP_PRELUDE_UPLOADS`:
-/// - unset on `!copy_queue_parallel` (native NVIDIA single-hardware-queue):
-///   defaults to [`PreludeUploads::All`] so slab, tiled and piece uploads ride
-///   in the submission's own `ExecuteCommandLists` call without cross-queue
-///   copy waits; on `copy_queue_parallel` (AMD/Intel/Wine) defaults to `Off`.
-/// - `0` / `off` / `false` / `no`: force every upload back to the copy queue.
+/// `LARP_PRELUDE_UPLOADS` (opt-in, default off):
+/// - unset / `0` / `off` / `false` / `no`: [`PreludeUploads::Off`] — uploads
+///   stay on the copy queue, avoiding inline 3D-queue `AliasingBarrier(NULL)`
+///   flushes and Graphics<->Copy<->Compute circular fence stalls.
 /// - `1` / `on` / `true` / `yes`: [`PreludeUploads::Plain`] only.
 /// - `all`: [`PreludeUploads::All`] (falls back to `Plain` when `copy_queue_parallel`).
 fn prelude_uploads_mode() -> PreludeUploads {
@@ -648,11 +646,9 @@ fn prelude_uploads_on() -> bool {
 
 fn prelude_uploads_setting(value: Option<&str>, copy_queue_parallel: bool) -> PreludeUploads {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "false" | "off" | "no") => PreludeUploads::Off,
         Some("1" | "true" | "on" | "yes") => PreludeUploads::Plain,
         Some("all") => PreludeUploads::All.on(copy_queue_parallel),
-        None | Some("") => if copy_queue_parallel { PreludeUploads::Off } else { PreludeUploads::All },
-        Some(_) => PreludeUploads::Off,
+        _ => PreludeUploads::Off,
     }
 }
 
@@ -1535,15 +1531,11 @@ mod prelude_upload_tests {
     }
 
     #[test]
-    fn larp_prelude_uploads_defaults_all_on_single_hw_queue_and_off_keeps_the_copy_queue() {
-        // Default: `All` when `!copy_queue_parallel` (native NVIDIA), `Off` when `copy_queue_parallel`.
-        for value in [None, Some("")] {
-            assert_eq!(prelude_uploads_setting(value, false), ALL, "{value:?}");
-            assert_eq!(prelude_uploads_setting(value, true), PreludeUploads::Off, "{value:?}");
-        }
-        // Explicit off or unrecognized values always disable.
+    fn larp_prelude_uploads_is_opt_in_and_off_keeps_the_copy_queue() {
+        // Default: `Off` across all adapters so copy-queue DMA overlaps cleanly
+        // without inline 3D-queue AliasingBarrier(NULL) flushes or cross-queue ping-pong.
         for value in [
-            Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("2"),
+            None, Some(""), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("2"),
             Some("al"), Some("all1"), Some("everything"),
         ] {
             assert_eq!(prelude_uploads_setting(value, false), PreludeUploads::Off, "{value:?}");
@@ -14169,6 +14161,14 @@ fn private_texture_batch<'a>(
     enabled && complete && sources.all(copy_source_state) && textures.all(|h| h.private_upload())
 }
 
+/// Whether a mip-handles batch actually needs a GPU command list and queue
+/// ordering: pure `Op::Shows` of already-drained/resting textures emit zero
+/// copies and zero barriers, so skipping the GPU list avoids an empty
+/// `ExecuteCommandLists` and a spurious `WHY_UNTOLD` cross-queue stall.
+fn mips_batch_gpu_work(resolved_len: usize, needs_transition: bool) -> bool {
+    resolved_len > 0 || needs_transition
+}
+
 /// Uploads can be followed by Shows for the same texture. Check the
 /// newest textures first and bound the scan even for a large drain.
 const MIP_SCAN: usize = 4;
@@ -15821,160 +15821,167 @@ impl Host {
         if let Some(laps) = laps.as_deref_mut() {
             laps.mark(hitch_detail::SendPart::MipsTextures);
         }
-        let private = private_texture_batch(
-            async_texture_uploads(), complete && !resolved.is_empty() && resolved.len() + shows.len() == ops.len(),
-            seen.iter().map(|s| &*s.hosted),
-            resolved.iter().filter_map(|op| match *op {
-                ResolvedOp::Copy { from, .. } => Some(seen[from].state),
-                _ => None,
-            }),
-        );
-        self.texture_upload_order(crate::queues::SEND_MIP_HANDLES, private);
-        let Some((lease, list)) = self.small_list() else {
-            fail(format_args!("no host list for the mip handles' copies"));
-        };
-        crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
-        // SAFETY: the list's last submission finished; live textures and
-        // upload buffers (retired below, held until then), footprints and
-        // subresources inside them.
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
-                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
-                let flush_wave = |seen: &mut [Seen],
-                                  wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
-                                  wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
-                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
-                    if wave_ops.is_empty() {
-                        return;
-                    }
-                    for idx in wave_touched.drain(..) {
-                        if let Some(want) = wave_state[idx].take() {
-                            move_to(seen, idx, want, barriers);
+        let needs_transition = seen.iter().any(|s| s.state != s.hosted.rest());
+        let recorded_list = if mips_batch_gpu_work(resolved.len(), needs_transition) {
+            let private = private_texture_batch(
+                async_texture_uploads(),
+                complete && resolved.len() + shows.len() == ops.len(),
+                seen.iter().map(|s| &*s.hosted),
+                resolved.iter().filter_map(|op| match *op {
+                    ResolvedOp::Copy { from, .. } => Some(seen[from].state),
+                    _ => None,
+                }),
+            );
+            self.texture_upload_order(crate::queues::SEND_MIP_HANDLES, private);
+            let Some((lease, list)) = self.small_list() else {
+                fail(format_args!("no host list for the mip handles' copies"));
+            };
+            crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
+            // SAFETY: the list's last submission finished; live textures and
+            // upload buffers (retired below, held until then), footprints and
+            // subresources inside them.
+            let sent = unsafe {
+                (|| -> windows::core::Result<()> {
+                    let mut barriers = Vec::new();
+                    let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
+                    let mut wave_touched: Vec<usize> = Vec::new();
+                    let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                    let flush_wave = |seen: &mut [Seen],
+                                      wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
+                                      wave_touched: &mut Vec<usize>,
+                                      wave_ops: &mut Vec<ResolvedOp>,
+                                      barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                        if wave_ops.is_empty() {
+                            return;
                         }
-                    }
-                    if !barriers.is_empty() {
-                        list.ResourceBarrier(barriers);
-                        barriers.clear();
-                    }
-                    // Only private scratch writes can move ahead. Keep the
-                    // existing wave boundaries and all texture copies in order.
-                    crate::detile_gpu::record_wave(&list, wave_ops, |rop| match *rop {
-                        ResolvedOp::GpuUpload { prepared, .. } => Some(prepared),
-                        _ => None,
-                    }, |&rop| {
+                        for idx in wave_touched.drain(..) {
+                            if let Some(want) = wave_state[idx].take() {
+                                move_to(seen, idx, want, barriers);
+                            }
+                        }
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(barriers);
+                            barriers.clear();
+                        }
+                        // Only private scratch writes can move ahead. Keep the
+                        // existing wave boundaries and all texture copies in order.
+                        crate::detile_gpu::record_wave(&list, wave_ops, |rop| match *rop {
+                            ResolvedOp::GpuUpload { prepared, .. } => Some(prepared),
+                            _ => None,
+                        }, |&rop| {
+                            match rop {
+                                ResolvedOp::Upload { op_idx, into } => {
+                                    if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
+                                        for &(subresource, footprint) in copies {
+                                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                                pResource: std::mem::transmute_copy(&seen[into].texture),
+                                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                            };
+                                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                                pResource: std::mem::transmute_copy(buffer),
+                                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                            };
+                                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                        }
+                                    }
+                                }
+                                ResolvedOp::GpuUpload { prepared, subresource, into } => {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&prepared.output),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                                ResolvedOp::Copy { op_idx, from: f, into: i } => {
+                                    if let Op::Copy { subresources, .. } = &ops[op_idx] {
+                                        for &(source, destination) in subresources {
+                                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                            };
+                                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                                pResource: std::mem::transmute_copy(&seen[f].texture),
+                                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                            };
+                                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        wave_ops.clear();
+                    };
+                    for rop in resolved {
                         match rop {
-                            ResolvedOp::Upload { op_idx, into } => {
-                                if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
-                                    for &(subresource, footprint) in copies {
-                                        let to = D3D12_TEXTURE_COPY_LOCATION {
-                                            pResource: std::mem::transmute_copy(&seen[into].texture),
-                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                        };
-                                        let from = D3D12_TEXTURE_COPY_LOCATION {
-                                            pResource: std::mem::transmute_copy(buffer),
-                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                        };
-                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    }
-                                }
-                            }
-                            ResolvedOp::GpuUpload { prepared, subresource, into } => {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[into].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&prepared.output),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
-                            ResolvedOp::Copy { op_idx, from: f, into: i } => {
-                                if let Op::Copy { subresources, .. } = &ops[op_idx] {
-                                    for &(source, destination) in subresources {
-                                        let to = D3D12_TEXTURE_COPY_LOCATION {
-                                            pResource: std::mem::transmute_copy(&seen[i].texture),
-                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                        };
-                                        let from = D3D12_TEXTURE_COPY_LOCATION {
-                                            pResource: std::mem::transmute_copy(&seen[f].texture),
-                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                        };
-                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    wave_ops.clear();
-                };
-                for rop in resolved {
-                    match rop {
-                        ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
-                            if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
-                            }
-                            if wave_state[into].is_none() {
-                                wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
-                                wave_touched.push(into);
-                            }
-                            wave_ops.push(rop);
-                        }
-                        ResolvedOp::Copy { op_idx, from, into } => {
-                            let conflict = from == into
-                                || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
-                                || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
-                            if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
-                            }
-                            if from != into {
-                                if wave_state[from].is_none() {
-                                    wave_state[from] = Some(D3D12_RESOURCE_STATE_COPY_SOURCE);
-                                    wave_touched.push(from);
+                            ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
+                                if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
+                                    flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
                                 }
                                 if wave_state[into].is_none() {
                                     wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
                                     wave_touched.push(into);
                                 }
+                                wave_ops.push(rop);
                             }
-                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
+                            ResolvedOp::Copy { op_idx, from, into } => {
+                                let conflict = from == into
+                                    || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                                    || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
+                                if conflict {
+                                    flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                }
+                                if from != into {
+                                    if wave_state[from].is_none() {
+                                        wave_state[from] = Some(D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                        wave_touched.push(from);
+                                    }
+                                    if wave_state[into].is_none() {
+                                        wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                                        wave_touched.push(into);
+                                    }
+                                }
+                                wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
+                            }
                         }
                     }
-                }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
-                for i in 0..seen.len() {
-                    let rest = seen[i].hosted.rest();
-                    move_to(&mut seen, i, rest, &mut barriers);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    if let Some(batch) = coalesce.as_deref_mut() {
-                        batch.push(list.cast()?);
-                    } else {
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                    for i in 0..seen.len() {
+                        let rest = seen[i].hosted.rest();
+                        move_to(&mut seen, i, rest, &mut barriers);
                     }
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(&barriers);
+                    }
+                    crate::cardzones::layer_close(&list);
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        list.Close()?;
+                        if let Some(batch) = coalesce.as_deref_mut() {
+                            batch.push(list.cast()?);
+                        } else {
+                            crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        }
+                        Ok(())
+                    })?;
                     Ok(())
-                })?;
-                Ok(())
-            })()
+                })()
+            };
+            if let Err(e) = sent {
+                fail_hr(e.code(), format_args!("the mip handles' copies could not be sent ({e})"));
+            }
+            Some((lease, list))
+        } else {
+            None
         };
-        if let Err(e) = sent {
-            fail_hr(e.code(), format_args!("the mip handles' copies could not be sent ({e})"));
-        }
         if let Some(laps) = laps {
             laps.mark(hitch_detail::SendPart::MipsRecord);
         }
@@ -15993,10 +16000,12 @@ impl Host {
         } else {
             crate::mips::sent(!handles.is_empty());
         }
-        if !ahead {
-            crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+        if let Some((lease, list)) = recorded_list {
+            if !ahead {
+                crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+            }
+            keep_small(number, (lease, list), Vec::new());
         }
-        keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
         retire_unique_upload_buffers(buffers);
@@ -28927,8 +28936,16 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
 
 #[cfg(test)]
 mod mip_texture_tests {
-    use super::{FastMap, MIP_SCAN, mip_texture_slot, mip_transition_needed, private_texture_batch};
+    use super::{FastMap, MIP_SCAN, mip_texture_slot, mip_transition_needed, mips_batch_gpu_work, private_texture_batch};
     use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn empty_resting_shows_batch_needs_no_gpu_list_or_wait() {
+        assert!(!mips_batch_gpu_work(0, false));
+        assert!(mips_batch_gpu_work(0, true));
+        assert!(mips_batch_gpu_work(1, false));
+        assert!(mips_batch_gpu_work(3, true));
+    }
 
     #[test]
     fn async_upload_only_skips_wait_for_complete_private_batches() {

@@ -1,0 +1,9 @@
+# Native root raw SRVs for c7feccae4e01e454 (shift <ud_dword>, then <t_reg> <table_slot> <entry> <max_bytes>)
+# Uses free user_data dword 6 (ud[1].z), keeping UserData at 8 dwords (saving 4 root DW vs translated DXIL).
+shift 6
+128 0 9 1780
+129 0 8 2012
+130 0 6 16
+131 0 11 244
+132 1 2 76
+133 1 0 288

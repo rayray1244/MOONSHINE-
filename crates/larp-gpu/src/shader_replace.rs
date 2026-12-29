@@ -192,10 +192,17 @@ macro_rules! promotion_contract {
 const PROMOTIONS: &[(&str, [Option<&str>; 4])] = &[
     promotion_contract!("2dc364df5d3278b8.compute"),
     promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("48e74d16cbfa45e3.pixel", no_tuavs),
+    promotion_contract!("577248728544d74b.compute"),
+    promotion_contract!("5cf00dc39042edaf.compute"),
+    promotion_contract!("6318f669e4f17d65.pixel", no_tuavs),
+    promotion_contract!("6697dff15287e544.compute"),
     promotion_contract!("6d7fe7745ab9c6d8.compute"),
     promotion_contract!("7168dd781ca7efb9.compute"),
     promotion_contract!("71883e40620a567a.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!("982f3cccd5c04294.compute"),
+    promotion_contract!("c7feccae4e01e454.compute"),
     promotion_contract!("d4f7cbbbf181e452.pixel", no_tuavs),
     promotion_contract!("df11dcd012cd7382.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
@@ -2504,8 +2511,9 @@ mod tests {
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
-        assert!(retired("6697dff15287e544.compute.dxil"));
-        assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(retired("23f70fe3863757dc.vertex.dxil"));
+        assert!(!retired("23f70fe3863757dc.pixel.dxil"));
+        assert!(!retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));

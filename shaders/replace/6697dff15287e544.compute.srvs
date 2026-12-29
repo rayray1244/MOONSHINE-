@@ -1,0 +1,6 @@
+# Native root raw SRVs for 6697dff15287e544 (t_reg table_root_slot entry max_bytes)
+shift 8
+128 0 8 608
+129 0 9 1760
+130 1 2 56
+131 0 6 16

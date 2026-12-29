@@ -278,8 +278,8 @@ enum AsyncPreludeSplit {
 fn async_prelude_split_mode(value: Option<&str>) -> AsyncPreludeSplit {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no" | "never") => AsyncPreludeSplit::Never,
-        Some("1" | "on" | "true" | "yes" | "always") => AsyncPreludeSplit::Always,
-        _ => AsyncPreludeSplit::Waiting,
+        Some("waiting") => AsyncPreludeSplit::Waiting,
+        _ => AsyncPreludeSplit::Always,
     }
 }
 
@@ -300,7 +300,7 @@ fn should_split_async_prelude(
     match mode {
         AsyncPreludeSplit::Never => false,
         AsyncPreludeSplit::Waiting => waiting > 0,
-        AsyncPreludeSplit::Always => recent_compute(frame, last_compute),
+        AsyncPreludeSplit::Always => recent_compute(frame, last_compute) || waiting > 0,
     }
 }
 
@@ -327,10 +327,12 @@ impl Drop for ComputeWaitGuard {
     }
 }
 
-/// Expose the upload fence ahead of title work only when explicitly requested
-/// (`LARP_ASYNC_PRELUDE_SPLIT=1`) or when a compute submission is queued
-/// waiting on the submission lock. `LARP_ASYNC_PRELUDE_SPLIT=0` disables
-/// splitting altogether.
+/// Expose the upload fence ahead of title work whenever async compute is
+/// actively in use (submitted within the last 4 frames, or currently queued
+/// waiting on the submission lock) so async compute submissions can overlap
+/// graphics draws instead of waiting for the end of the graphics submission.
+/// Set `LARP_ASYNC_PRELUDE_SPLIT=waiting` to split only when compute is
+/// blocked on the lock, or `0`/`off` to disable splitting altogether.
 pub(crate) fn split_async_prelude() -> bool {
     static MODE: std::sync::OnceLock<AsyncPreludeSplit> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| {
@@ -354,11 +356,14 @@ fn async_prelude_requires_recent_compute() {
 }
 
 #[test]
-fn async_prelude_split_defaults_to_queued_compute_and_honors_overrides() {
-    assert_eq!(async_prelude_split_mode(None), AsyncPreludeSplit::Waiting);
-    assert_eq!(async_prelude_split_mode(Some("")), AsyncPreludeSplit::Waiting);
+fn async_prelude_split_defaults_to_active_compute_and_honors_overrides() {
+    assert_eq!(async_prelude_split_mode(None), AsyncPreludeSplit::Always);
+    assert_eq!(async_prelude_split_mode(Some("")), AsyncPreludeSplit::Always);
     for v in ["0", "off", "false", "no", "NEVER"] {
         assert_eq!(async_prelude_split_mode(Some(v)), AsyncPreludeSplit::Never, "{v}");
+    }
+    for v in ["waiting", " WAITING "] {
+        assert_eq!(async_prelude_split_mode(Some(v)), AsyncPreludeSplit::Waiting, "{v}");
     }
     for v in ["1", "on", "true", "yes", "ALWAYS"] {
         assert_eq!(async_prelude_split_mode(Some(v)), AsyncPreludeSplit::Always, "{v}");
@@ -371,9 +376,12 @@ fn async_prelude_split_defaults_to_queued_compute_and_honors_overrides() {
     assert!(should_split_async_prelude(true, AsyncPreludeSplit::Waiting, 10, u64::MAX, 1));
     // Never mode disables splitting even when compute is waiting.
     assert!(!should_split_async_prelude(true, AsyncPreludeSplit::Never, 10, 10, 2));
-    // Always mode splits whenever compute ran recently, even with none queued.
+    // Always mode splits whenever compute ran recently OR is currently waiting,
+    // and adds zero overhead when compute is inactive.
     assert!(should_split_async_prelude(true, AsyncPreludeSplit::Always, 10, 8, 0));
-    assert!(!should_split_async_prelude(true, AsyncPreludeSplit::Always, 20, 8, 1));
+    assert!(should_split_async_prelude(true, AsyncPreludeSplit::Always, 20, 8, 1));
+    assert!(!should_split_async_prelude(true, AsyncPreludeSplit::Always, 20, 8, 0));
+    assert!(!should_split_async_prelude(true, AsyncPreludeSplit::Always, 10, u64::MAX, 0));
     // Guard tracks waiting count symmetrically.
     let base = COMPUTE_WAITING.load(std::sync::atomic::Ordering::Acquire);
     {
