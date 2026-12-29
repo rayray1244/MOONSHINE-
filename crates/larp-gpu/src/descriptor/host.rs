@@ -7,6 +7,12 @@
 //! staged views (`super::stage`). A sampler heap holds the title's samplers
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
+//!
+//! `AtomicSlotPool` integration (`LARP_V2_DESC_FAST`), per-slot `null_kind`
+//! elision, `LARP_PLANE_MAIN_HEAP` (`PlaneRing`/`PlaneLease`/`PlaneViews`),
+//! and `LARP_PER_SLOT_VIEW_SWEEP` adapted from Larp More Better v0.9.1
+//! (commit `8e9044a`), distributed under the GNU General Public License v3.0
+//! or later (see `ATTRIBUTION.md` and `LICENSE`).
 
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +22,448 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 use crate::shadow::UploadUnavailable;
+
+/// Compact tag for the null descriptor kind currently resident in a title slot
+/// (`0` = non-null, neutral texture, or texture-specific null; `1` = null CBV;
+/// `2` = null buffer SRV; `3` = null buffer UAV; `4` = default null 2D SRV).
+const NULL_KIND_OTHER: u8 = 0;
+const NULL_KIND_CBV: u8 = 1;
+const NULL_KIND_BUF_SRV: u8 = 2;
+const NULL_KIND_BUF_UAV: u8 = 3;
+const NULL_KIND_DEFAULT_SRV: u8 = 4;
+
+fn null_kind_for(view: &View) -> u8 {
+    null_kind_for_with(view, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some())
+}
+
+fn null_kind_for_with(view: &View, is_buffer: impl Fn(&usize) -> bool) -> u8 {
+    match view {
+        View::Constant(..) => NULL_KIND_CBV,
+        View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
+        View::Shader(r, desc)
+            if !matches!(desc, Some(d) if d[1] == 2 || d[1] == 7)
+                && (is_buffer(r) || desc.as_ref().is_some_and(|d| d[1] == 1)) =>
+        {
+            NULL_KIND_BUF_SRV
+        }
+        View::Placed(true, resource, _) if resource[0] == 1 => NULL_KIND_BUF_UAV,
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.as_ref().is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_UAV,
+        _ => NULL_KIND_OTHER,
+    }
+}
+
+#[inline]
+const fn null_kind_shape(kind: u8) -> u8 {
+    match kind {
+        NULL_KIND_BUF_SRV => 11,
+        NULL_KIND_DEFAULT_SRV => 2,
+        _ => 0,
+    }
+}
+
+/// Views of depth-plane twins the plane pass reads, carved out of the end of
+/// `SINGLES` in each main shader-visible view heap when `LARP_PLANE_MAIN_HEAP`
+/// is enabled (or in the pass's own fallback heap).
+pub(crate) const PLANE_VIEWS: u32 = 256;
+
+fn split_singles(planes: bool) -> (u32, Option<u32>) {
+    if planes {
+        let handed_out = SINGLES - PLANE_VIEWS;
+        (handed_out, Some(handed_out))
+    } else {
+        (SINGLES, None)
+    }
+}
+
+pub(crate) struct PlaneRing {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    slots: Mutex<PlaneSlots>,
+}
+
+// SAFETY: D3D12 descriptor heaps and CPU/GPU handles are free-threaded; slot
+// allocation state is guarded by `slots`.
+unsafe impl Send for PlaneRing {}
+unsafe impl Sync for PlaneRing {}
+
+impl PlaneRing {
+    pub(crate) fn new(heap: ID3D12DescriptorHeap, cpu: usize, gpu: u64) -> Arc<Self> {
+        Arc::new(Self {
+            heap,
+            cpu,
+            gpu,
+            slots: Mutex::new(PlaneSlots::default()),
+        })
+    }
+
+    #[allow(dead_code)] // Wired by Coordinator in host.rs.
+    pub(crate) fn handles(&self) -> (usize, u64) {
+        (self.cpu, self.gpu)
+    }
+
+    #[allow(dead_code)] // Wired by Coordinator in host.rs.
+    pub(crate) fn heap(&self) -> &ID3D12DescriptorHeap {
+        &self.heap
+    }
+
+    fn slots(&self) -> std::sync::MutexGuard<'_, PlaneSlots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn take(&self, needed: usize, finished: u64) -> Option<Vec<u16>> {
+        self.slots().take(needed, finished)
+    }
+
+    pub(crate) fn let_go(&self, taken: &[u16], until: u64) {
+        self.slots().let_go(taken, until);
+    }
+}
+
+const SLOT_FREE: u64 = 0;
+const SLOT_HELD: u64 = u64::MAX;
+
+#[inline]
+fn slot_free(until: u64, finished: u64) -> bool {
+    until == SLOT_FREE || (until != SLOT_HELD && until <= finished)
+}
+
+struct PlaneSlots {
+    until: [u64; PLANE_VIEWS as usize],
+    next: usize,
+}
+
+impl Default for PlaneSlots {
+    fn default() -> Self {
+        Self {
+            until: [SLOT_FREE; PLANE_VIEWS as usize],
+            next: 0,
+        }
+    }
+}
+
+impl PlaneSlots {
+    fn take(&mut self, needed: usize, finished: u64) -> Option<Vec<u16>> {
+        let ring = self.until.len();
+        if needed == 0 || needed > ring {
+            return None;
+        }
+        let free: Vec<u16> = (0..ring)
+            .map(|k| (self.next + k) % ring)
+            .filter(|&at| slot_free(self.until[at], finished))
+            .take(needed)
+            .map(|at| at as u16)
+            .collect();
+        if free.len() < needed {
+            return None;
+        }
+        for &at in &free {
+            self.until[usize::from(at)] = SLOT_HELD;
+        }
+        self.next = (usize::from(free[needed - 1]) + 1) % ring;
+        Some(free)
+    }
+
+    fn let_go(&mut self, taken: &[u16], until: u64) {
+        for &at in taken {
+            self.until[usize::from(at)] = until;
+        }
+    }
+
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.until.iter().filter(|&&until| until == SLOT_HELD).count()
+    }
+}
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) struct RingLease {
+    ring: Arc<PlaneRing>,
+    taken: Vec<u16>,
+}
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) struct OverflowLease {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+}
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) enum PlaneLease {
+    Main(RingLease),
+    PassRing(RingLease),
+    Overflow(OverflowLease),
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) enum PlaneRefused {
+    NoPass,
+    NoPipeline,
+    NoSubresources,
+    NoOverflowHeap(windows::core::Error),
+}
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) fn overflow_views(device: &ID3D12Device, count: u32) -> windows::core::Result<OverflowLease> {
+    // SAFETY: plain shader-visible CBV/SRV/UAV descriptor heap creation.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: count,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        Ok(OverflowLease {
+            cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr,
+            gpu: heap.GetGPUDescriptorHandleForHeapStart().ptr,
+            heap,
+        })
+    }
+}
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+impl PlaneLease {
+    pub(crate) fn take(
+        needed: usize,
+        main: Option<&Arc<PlaneRing>>,
+        pass: &Arc<PlaneRing>,
+        finished: u64,
+        overflow: impl FnOnce(u32) -> windows::core::Result<OverflowLease>,
+    ) -> Result<Self, PlaneRefused> {
+        let leased = |ring: &Arc<PlaneRing>| {
+            ring.take(needed, finished).map(|taken| RingLease {
+                ring: ring.clone(),
+                taken,
+            })
+        };
+        if let Some(lease) = main.and_then(leased) {
+            return Ok(Self::Main(lease));
+        }
+        if let Some(lease) = leased(pass) {
+            return Ok(Self::PassRing(lease));
+        }
+        let count = u32::try_from(needed).map_err(|_| PlaneRefused::NoSubresources)?;
+        overflow(count).map(Self::Overflow).map_err(PlaneRefused::NoOverflowHeap)
+    }
+
+    pub(crate) fn heap(&self) -> &ID3D12DescriptorHeap {
+        match self {
+            Self::Main(lease) | Self::PassRing(lease) => &lease.ring.heap,
+            Self::Overflow(lease) => &lease.heap,
+        }
+    }
+
+    pub(crate) fn handles(&self, subresource: usize, step: u32) -> (usize, u64) {
+        let (cpu, gpu, slot) = match self {
+            Self::Main(lease) | Self::PassRing(lease) => {
+                let (cpu, gpu) = lease.ring.handles();
+                (cpu, gpu, u32::from(lease.taken[subresource]))
+            }
+            Self::Overflow(lease) => (lease.cpu, lease.gpu, subresource as u32),
+        };
+        (cpu + slot as usize * step as usize, gpu + u64::from(slot) * u64::from(step))
+    }
+
+    pub(crate) fn keeps_title_heap(&self) -> bool {
+        matches!(self, Self::Main(_))
+    }
+}
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) struct PlaneViews {
+    lease: PlaneLease,
+    sent: u64,
+    _resources: [ID3D12Resource; 2],
+}
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+impl PlaneViews {
+    pub(crate) fn new(lease: PlaneLease, resources: [ID3D12Resource; 2]) -> Self {
+        Self {
+            lease,
+            sent: SLOT_FREE,
+            _resources: resources,
+        }
+    }
+
+    pub(crate) fn lease(&self) -> &PlaneLease {
+        &self.lease
+    }
+
+    pub(crate) fn set_sent(&mut self, number: u64) {
+        self.sent = self.sent.max(number);
+    }
+}
+
+impl Drop for PlaneViews {
+    fn drop(&mut self) {
+        if let PlaneLease::Main(lease) | PlaneLease::PassRing(lease) = &self.lease {
+            lease.ring.let_go(&lease.taken, self.sent);
+        }
+    }
+}
+
+/// What a depth-twin plane pass left on a command list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassLeft {
+    Nothing,
+    OwnHeap,
+    HeapsKept,
+}
+
+#[derive(Default)]
+struct ListViewState {
+    bound_ring: Option<Arc<PlaneRing>>,
+    heaps_kept: bool,
+    used_heaps: smallvec::SmallVec<[usize; 2]>,
+}
+
+static LIST_VIEW_STATES: std::sync::LazyLock<Mutex<crate::host::FastMap<u64, ListViewState>>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::host::FastMap::default()));
+static HAS_LIST_VIEW_STATES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records the view heap (and optional main-heap `PlaneRing`) bound by
+/// `SetDescriptorHeaps` on recording `list_id`. Keeps every bound view heap in
+/// `used_heaps` for `stamp_view_heap_readers` even if replaced later.
+pub(crate) fn note_list_views_bound(list_id: u64, view_heap_raw: Option<usize>, ring: Option<Arc<PlaneRing>>) {
+    let mut map = LIST_VIEW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(list_id).or_default();
+    entry.bound_ring = ring;
+    if let Some(raw) = view_heap_raw
+        && !entry.used_heaps.contains(&raw)
+    {
+        entry.used_heaps.push(raw);
+    }
+    HAS_LIST_VIEW_STATES.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Clears the currently bound `PlaneRing` on recording `list_id` (e.g., after
+/// a foreign pass or non-main-heap plane pass), while preserving `used_heaps`
+/// for submission-time reader stamping.
+pub(crate) fn clear_list_views_bound(list_id: u64) {
+    if !HAS_LIST_VIEW_STATES.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut map = LIST_VIEW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&list_id) {
+        entry.bound_ring = None;
+    }
+}
+
+/// Drops all tracked view-heap/plane-pass state for recording `list_id` when
+/// the command list is reset, cleared, recycled, or dropped.
+pub(crate) fn clear_list_view_state(list_id: u64) {
+    if !HAS_LIST_VIEW_STATES.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut map = LIST_VIEW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&list_id);
+    if map.is_empty() {
+        HAS_LIST_VIEW_STATES.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Returns the `PlaneRing` of the title view heap currently bound on `list_id`.
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) fn bound_list_ring(list_id: u64) -> Option<Arc<PlaneRing>> {
+    if !HAS_LIST_VIEW_STATES.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let map = LIST_VIEW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&list_id).and_then(|entry| entry.bound_ring.clone())
+}
+
+/// Notes whether the depth-twin plane pass recorded on `list_id` kept the
+/// title's view heap (`heaps_kept = true`) or switched to its own heap.
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) fn note_list_pass_left(list_id: u64, heaps_kept: bool) {
+    let mut map = LIST_VIEW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(list_id).or_default();
+    entry.heaps_kept = heaps_kept;
+    if !heaps_kept {
+        entry.bound_ring = None;
+    }
+    HAS_LIST_VIEW_STATES.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Consumes any depth-twin plane pass state left on `list` before the next draw
+/// or segment boundary. Zero lock traffic in the common `PassLeft::Nothing` case.
+pub(crate) fn take_list_pass_left(list: &crate::host::HostList) -> PassLeft {
+    if !list.pass_state_left() {
+        return PassLeft::Nothing;
+    }
+    if !HAS_LIST_VIEW_STATES.load(std::sync::atomic::Ordering::Acquire) {
+        return PassLeft::OwnHeap;
+    }
+    let mut map = LIST_VIEW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = map
+        .get_mut(&list.id())
+        .is_some_and(|entry| std::mem::replace(&mut entry.heaps_kept, false));
+    if kept {
+        PassLeft::HeapsKept
+    } else {
+        PassLeft::OwnHeap
+    }
+}
+
+/// A title release can end a view after the maker looked it up but before
+/// the reverse index contains the slot. A second stream wakes the sweep
+/// for any such late publications.
+static LATE_ENDED_PUBLICATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs via descriptor::sweep_ended_views.
+pub(crate) fn late_ended_publications() -> u64 {
+    LATE_ENDED_PUBLICATIONS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+fn ended_slot_readers_finished(current: u64, expected: u64, readers: [u64; 2], finished: u64) -> Option<bool> {
+    (current == expected).then(|| readers.into_iter().all(|stamp| stamp <= finished))
+}
+
+/// Called under `Host::submitted` before either queue executes `runs`.
+/// Stamps each live view heap read by any list in `runs` with `stamp` on
+/// `queue` so `LARP_PER_SLOT_VIEW_SWEEP` can reclaim ended views once each
+/// heap's own readers finish without requiring global GPU quiescence.
+#[inline(never)]
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) fn stamp_view_heap_readers(runs: &[&crate::host::HostList], queue: usize, stamp: u64) {
+    if runs.is_empty() || !HAS_LIST_VIEW_STATES.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut used_heaps = smallvec::SmallVec::<[usize; 4]>::new();
+    {
+        let map = LIST_VIEW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        for list in runs {
+            if let Some(state) = map.get(&list.id()) {
+                for &raw in &state.used_heaps {
+                    if !used_heaps.contains(&raw) {
+                        used_heaps.push(raw);
+                    }
+                }
+            }
+        }
+    }
+    if used_heaps.is_empty() {
+        return;
+    }
+    let heaps: Vec<Arc<HostHeap>> = super::VIEW_HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(_, heap)| heap.upgrade())
+        .collect();
+    for host in heaps {
+        let raw = windows::core::Interface::as_raw(&host.heap) as usize;
+        if used_heaps.contains(&raw) {
+            host.stamp_reader_queue(queue, stamp);
+        }
+    }
+}
+
+type SlotsByEntry = crate::host::FastMap<u32, crate::host::FastSet<(u32, u64)>>;
 
 /// A descriptor names both a resource and, for shared GPU_UPLOAD buffers,
 /// a particular allocation in it. Keep them together across publication.
@@ -86,6 +534,9 @@ pub(crate) struct HostHeap {
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    /// Optional 256-slot ring carved out of the end of `SINGLES` for
+    /// depth-twin plane passes (`LARP_PLANE_MAIN_HEAP`).
+    ring: Option<Arc<PlaneRing>>,
     sampler: bool,
     /// Fixed at adapter selection, just like the shader translation policy.
     pub(super) radeon_descriptor_holds: bool,
@@ -105,6 +556,21 @@ pub(crate) struct HostHeap {
     // A hold can preserve made_ready but still require record_as_made on
     // the next write. Revoked before every locked judgement of the slot.
     write_ready: Box<[WriteReady]>,
+    /// Reverse index from `VIEWS` table entry index (`key as u32`) to the
+    /// shader-visible `(slot_index, key)` pairs written from that entry
+    /// (`LARP_PER_SLOT_VIEW_SWEEP`).
+    by_table_entry: Mutex<SlotsByEntry>,
+    /// Deduplicated `(slot_index, expected_key)` pairs waiting for their
+    /// readers or texture linger to finish.
+    deferred_ended: Mutex<Vec<(u32, u64)>>,
+    /// Last end log entry examined for this heap. Busy heaps retain their
+    /// cursor without copying or rechecking any candidates.
+    ended_through: std::sync::atomic::AtomicU64,
+    /// Last submission on each queue that bound this view heap.
+    readers: [std::sync::atomic::AtomicU64; 2],
+    /// Per-slot null descriptor kind tag (`NULL_KIND_*`) for fast-eliding
+    /// redundant null descriptor creations on title slots `0..count`.
+    null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// RAM copy of the write-combined strides and membership of the buffer set.
     mirror: Option<Box<crate::renderopt::Mirror>>,
     /// Sampler keys published only after the corresponding host slot is made.
@@ -119,9 +585,13 @@ pub(crate) struct HostHeap {
     /// `made_ready` is published, so `HeapPass` validates unchanged slots
     /// without locking `kept[index]`.
     kept_raw: Box<[(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
+    /// Fallback mutex-guarded allocator for dynamic descriptor slots when
+    /// `LARP_V2_DESC_FAST=0`.
     next: Mutex<DynamicSlots>,
+    /// Lock-free dynamic descriptor slot pool (`LARP_V2_DESC_FAST`, default on).
+    fast_pool: Option<super::v2_fast::AtomicSlotPool>,
+    /// Peak dynamic slots observed on the lock-free `fast_pool` path.
+    fast_peak: std::sync::atomic::AtomicU32,
     /// Dynamic slots (`index >= dynamic_base`) that currently hold a resource
     /// in `kept`, packed as atomic bitset words so `release()` skips locking
     /// `kept` for single slots held by lists (`make_held`).
@@ -911,21 +1381,38 @@ impl HostHeap {
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
-        // slots, the staged views, null to the end.
-        let (dynamic, dynamic_base) = if sampler {
-            (0, count)
+        // slots (with an optional 256-slot `PlaneRing` carved from the end),
+        // the staged views, null to the end.
+        let (dynamic, dynamic_base, planes) = if sampler {
+            (0, count, 0)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            let (dynamic, ring) = split_singles(crate::renderopt::plane_main_heap());
+            (dynamic, end + 1, ring.map_or(0, |at| end + 1 + at))
         };
+        let ring = (planes != 0).then(|| {
+            PlaneRing::new(
+                heap.clone(),
+                cpu + planes as usize * step as usize,
+                gpu + u64::from(planes) * u64::from(step),
+            )
+        });
         #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
-        // `kept` covers title slots, `title_null`, and dynamic `SINGLES`; the
-        // `STAGED` region holds its own resources in `super::stage::Staged`
-        // and never touches `HostHeap::kept`.
-        let kept_len = if sampler { count } else { dynamic_base + SINGLES };
+        // `kept` covers title slots, `title_null`, and handed-out dynamic
+        // slots; the plane ring and `STAGED` region own their own resources
+        // and never touch `HostHeap::kept`.
+        let kept_len = if sampler { count } else { dynamic_base + dynamic };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let fast_pool = (!sampler && dynamic != 0 && super::v2_fast::enabled()).then(|| {
+            let pool = super::v2_fast::AtomicSlotPool::new(dynamic);
+            let fixed = fixed.min(dynamic);
+            if fixed != 0 {
+                assert_eq!(pool.alloc(fixed), Some(0));
+            }
+            pool
+        });
         let h = HostHeap {
             heap,
             cpu,
@@ -935,6 +1422,7 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            ring,
             sampler,
             radeon_descriptor_holds: crate::vendor::policy().radeon_descriptor_holds,
             cbv_stride_word: crate::vendor::policy().cbv_stride_word,
@@ -946,6 +1434,19 @@ impl HostHeap {
             } else {
                 Box::default()
             },
+            by_table_entry: Mutex::new(crate::host::FastMap::default()),
+            deferred_ended: Mutex::new(Vec::new()),
+            ended_through: std::sync::atomic::AtomicU64::new(super::ended_count()),
+            readers: Default::default(),
+            null_kind: (0..count as usize)
+                .map(|_| {
+                    std::sync::atomic::AtomicU8::new(if sampler {
+                        NULL_KIND_OTHER
+                    } else {
+                        NULL_KIND_DEFAULT_SRV
+                    })
+                })
+                .collect(),
             mirror: (!sampler).then(|| {
                 let words = if strides.is_some() {
                     count.min(larp_shader::emit::SLOT_STRIDES_COUNT) as usize
@@ -964,7 +1465,13 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
+            next: Mutex::new(if fast_pool.is_none() {
+                DynamicSlots::new(dynamic, fixed)
+            } else {
+                DynamicSlots::new(0, 0)
+            }),
+            fast_pool,
+            fast_peak: std::sync::atomic::AtomicU32::new(fixed.min(dynamic)),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1732,7 +2239,8 @@ impl HostHeap {
     }
 
     /// Acquire one contiguous range. A failed speculative batch isn't a dropped
-    /// draw. Retry the exact request under the same allocator lock.
+    /// draw. Retry the exact request under the same allocator lock (or lock-free
+    /// via [`super::v2_fast::AtomicSlotPool`] when `LARP_V2_DESC_FAST` is on).
     pub(crate) fn dynamic_batch(&self, n: u32, preferred: u32) -> Option<(u32, u32)> {
         let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
@@ -1742,18 +2250,36 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = guard.take_batch(n, preferred);
-        let free = guard.free;
-        let used = guard.len - free;
-        let new_peak = used > guard.peak;
-        if new_peak {
-            guard.peak = used;
-        }
-        drop(guard);
-        if new_peak {
-            note_singles_peak(used, self.dynamic);
-        }
+        let (taken, free) = if let Some(pool) = &self.fast_pool {
+            let batch = batch_size(n, preferred, pool.free(), self.dynamic);
+            let taken = if batch > n {
+                pool.alloc(batch)
+                    .map(|first| (first, batch))
+                    .or_else(|| pool.alloc(n).map(|first| (first, n)))
+            } else {
+                pool.alloc(n).map(|first| (first, n))
+            };
+            let free = pool.free();
+            let used = self.dynamic.saturating_sub(free);
+            if used > self.fast_peak.fetch_max(used, std::sync::atomic::Ordering::Relaxed) {
+                note_singles_peak(used, self.dynamic);
+            }
+            (taken, free)
+        } else {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = guard.take_batch(n, preferred);
+            let free = guard.free;
+            let used = guard.len - free;
+            let new_peak = used > guard.peak;
+            if new_peak {
+                guard.peak = used;
+            }
+            drop(guard);
+            if new_peak {
+                note_singles_peak(used, self.dynamic);
+            }
+            (taken, free)
+        };
         let Some((first, n)) = taken else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, free, capacity = self.dynamic, "dynamic descriptor slots: no free run"));
@@ -1770,6 +2296,12 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(free);
         Some((self.dynamic_base + first, n))
+    }
+
+    /// Optional 256-slot depth-twin plane ring carved out of this view heap
+    /// (`LARP_PLANE_MAIN_HEAP`).
+    pub(crate) fn plane_ring(&self) -> Option<Arc<PlaneRing>> {
+        self.ring.clone()
     }
 
     /// Where the `size` bytes at title address `address` (a table's
@@ -2065,17 +2597,239 @@ impl HostHeap {
         let old_key = made.get();
         made.set(0);
         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+        Self::update_reverse_index(&self.by_table_entry, index, old_key, 0);
         if self.radeon_descriptor_holds {
             let was_buffer = !self.sampler && self.mirrored_buffer(index);
             let old = (old_key != 0 && old_key != REMADE_AWAY)
                 .then(|| view_at(old_key as u32, (old_key >> 32) as u32))
                 .flatten();
             self.note_buffer(index, None);
-            self.make_null(index, old.as_ref(), was_buffer);
+            self.make_null(index, old_key, old.as_ref(), was_buffer);
         } else {
-            self.make_null(index, None, false);
+            self.make_null(index, old_key, None, false);
             self.note_buffer(index, None);
         }
+    }
+
+    fn last_readers(&self) -> [u64; 2] {
+        self.readers
+            .each_ref()
+            .map(|stamp| stamp.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn stamp_reader_queue(&self, queue: usize, stamp: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler {
+            return;
+        }
+        if self.last_readers() == [0; 2]
+            && (self.ended_through.load(Relaxed) < super::ended_count()
+                || !self.deferred_ended.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+        {
+            // A new heap can have pending writes replayed just before the
+            // title publishes it. A prior pass could not yet see it.
+            super::HAS_DEFERRED_ENDED.store(true, Relaxed);
+        }
+        self.readers[queue].store(stamp, Relaxed);
+    }
+
+    fn update_reverse_index(
+        map: &Mutex<SlotsByEntry>,
+        index: u32,
+        prev_key: u64,
+        new_key: u64,
+    ) {
+        if prev_key == new_key {
+            return;
+        }
+        let tracked = |key: u64| {
+            key != 0 && key != REMADE_AWAY && super::is_table_generation((key >> 32) as u32)
+        };
+        let prev_tracked = tracked(prev_key);
+        let new_tracked = tracked(new_key);
+        if !prev_tracked && !new_tracked {
+            return;
+        }
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        if prev_tracked {
+            let bucket_key = prev_key as u32;
+            if let Some(slots) = map.get_mut(&bucket_key) {
+                slots.remove(&(index, prev_key));
+                if slots.is_empty() {
+                    map.remove(&bucket_key);
+                }
+            }
+        }
+        if new_tracked {
+            map.entry(new_key as u32).or_default().insert((index, new_key));
+        }
+    }
+
+    fn take_ended_candidates(
+        map: &Mutex<SlotsByEntry>,
+        ended_entries: Option<&[u32]>,
+        filter: impl FnOnce(&[(u32, u32, u32)]) -> Vec<(u32, u64)>,
+    ) -> Vec<(u32, u64)> {
+        let tracked: Vec<(u32, u32, u32)> = {
+            let map = map.lock().unwrap_or_else(|e| e.into_inner());
+            match ended_entries {
+                Some(entries) => {
+                    if entries.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut seen_buckets =
+                        crate::host::FastSet::with_capacity_and_hasher(entries.len(), Default::default());
+                    let mut out = Vec::new();
+                    for &entry in entries {
+                        if seen_buckets.insert(entry)
+                            && let Some(slots) = map.get(&entry)
+                        {
+                            out.extend(
+                                slots
+                                    .iter()
+                                    .map(|&(slot, key)| (slot, key as u32, (key >> 32) as u32)),
+                            );
+                        }
+                    }
+                    out
+                }
+                None => map
+                    .values()
+                    .flat_map(|v| v.iter().copied())
+                    .map(|(slot, key)| (slot, key as u32, (key >> 32) as u32))
+                    .collect(),
+            }
+        };
+        if tracked.is_empty() {
+            return Vec::new();
+        }
+        filter(&tracked)
+    }
+
+    fn process_ended_candidates(
+        deferred_queue: &Mutex<Vec<(u32, u64)>>,
+        newly_ended: Vec<(u32, u64)>,
+        mut try_unmake: impl FnMut(u32, u64) -> Option<bool>,
+    ) -> (usize, bool) {
+        let mut candidates = {
+            let mut q = deferred_queue.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        if !newly_ended.is_empty() {
+            let mut seen: crate::host::FastSet<(u32, u64)> = candidates.iter().copied().collect();
+            for pair in newly_ended {
+                if seen.insert(pair) {
+                    candidates.push(pair);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return (0, false);
+        }
+        let mut count = 0;
+        let mut still_deferred = Vec::new();
+        for (index, expected_key) in candidates {
+            match try_unmake(index, expected_key) {
+                Some(true) => count += 1,
+                Some(false) => still_deferred.push((index, expected_key)),
+                None => {}
+            }
+        }
+        let has_deferred = !still_deferred.is_empty();
+        if has_deferred {
+            let mut q = deferred_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen: crate::host::FastSet<(u32, u64)> = q.iter().copied().collect();
+            for pair in still_deferred {
+                if seen.insert(pair) {
+                    q.push(pair);
+                }
+            }
+        }
+        (count, has_deferred)
+    }
+
+    #[allow(dead_code)] // Wired by Coordinator in host.rs via descriptor::unmake_ended_views.
+    pub(crate) fn unmake_ended_views(&self, base: u64, step: u64, ended_entries: Option<&[u32]>) -> (usize, bool) {
+        if self.sampler {
+            return (0, false);
+        }
+        let finished = crate::host::finished();
+        if crate::renderopt::per_slot_view_sweep() {
+            self.sweep_ended_heap(base, step, finished, super::ended_count(), super::ended_in)
+        } else {
+            self.sweep_ended_slots(base, step, ended_entries, finished)
+        }
+    }
+
+    /// Run under the submission lock. On overflow `ended_in` returns None
+    /// and only this heap falls back to a scan of its reverse index.
+    fn sweep_ended_heap(
+        &self,
+        base: u64,
+        step: u64,
+        finished: u64,
+        ended_now: u64,
+        ended_in: impl FnOnce(u64, u64) -> Option<Vec<u32>>,
+    ) -> (usize, bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let after = self.ended_through.load(Relaxed);
+        if self.last_readers().into_iter().any(|stamp| stamp > finished) {
+            let needs_sweep = after < ended_now
+                || !self.deferred_ended.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            return (0, needs_sweep);
+        }
+        let entries = ended_in(after, ended_now);
+        let result = self.sweep_ended_slots(base, step, entries.as_deref(), finished);
+        self.ended_through.store(ended_now, Relaxed);
+        result
+    }
+
+    fn sweep_ended_slots(
+        &self,
+        base: u64,
+        step: u64,
+        ended_entries: Option<&[u32]>,
+        finished: u64,
+    ) -> (usize, bool) {
+        use std::sync::atomic::Ordering::Acquire;
+        let readers = self.last_readers();
+        let newly_ended =
+            Self::take_ended_candidates(&self.by_table_entry, ended_entries, super::filter_ended_entries);
+        Self::process_ended_candidates(&self.deferred_ended, newly_ended, |index, expected_key| {
+            let ready = self.made_ready.get(index as usize)?;
+            if !ended_slot_readers_finished(ready.load(Acquire), expected_key, readers, finished)? {
+                return Some(false);
+            }
+            let handle = base + u64::from(index) * step;
+            let mut made = self.made.lock(index);
+            if made.get() != expected_key {
+                return None;
+            }
+            if !crate::texevents::linger_over(handle) {
+                return Some(false);
+            }
+            let displaced = self.unmake_ended_slot(&mut made, index);
+            crate::texevents::not_shown(handle);
+            crate::texevents::nulled();
+            drop(made);
+            if let Some(old) = displaced {
+                old.retire();
+            }
+            Some(true)
+        })
+    }
+
+    /// Clears an ended object view slot under `made` lock and returns any
+    /// displaced `KeptResource` to be retired after dropping the slot lock.
+    fn unmake_ended_slot(&self, made: &mut crate::renderopt::MadeSlot<'_>, index: u32) -> Option<KeptResource> {
+        self.revoke_write(index);
+        let old_key = made.get();
+        made.set(0);
+        self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+        Self::update_reverse_index(&self.by_table_entry, index, old_key, 0);
+        let was_buffer = self.radeon_descriptor_holds && !self.sampler && self.mirrored_buffer(index);
+        self.note_buffer(index, None);
+        self.make_null_displaced(index, old_key, None, was_buffer)
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
@@ -2120,18 +2874,29 @@ impl HostHeap {
         if let Some(slot) = self.made_ready.get(index as usize) {
             slot.store(0, std::sync::atomic::Ordering::Release);
         }
+        Self::update_reverse_index(&self.by_table_entry, index, key, 0);
         if let Some(slot) = self.sampler_made.get(index as usize) {
             slot.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         let at = self.write_cpu(index);
-        let (stand_in, shape) = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, at),
+        let (stand_in, shape, written_null_kind) = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => {
+                let (stand_in, shape) = neutral_for(&view, at);
+                let kind = if stand_in.is_some() { NULL_KIND_OTHER } else { null_kind_for(&view) };
+                (stand_in, shape, kind)
+            }
             None => {
                 null_view(at);
-                (None, 2)
+                (None, 2, NULL_KIND_DEFAULT_SRV)
             }
         };
         self.publish_slot(index);
+        if let Some(nk) = self.null_kind.get(index as usize) {
+            nk.store(
+                if self.sampler { NULL_KIND_OTHER } else { written_null_kind },
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         self.set_shift(index, 0);
         self.set_slot_shape(index, shape);
         self.keep(index, stand_in);
@@ -2248,6 +3013,37 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
+        if let Some(pool) = &self.fast_pool {
+            let mut inline: [Option<KeptResource>; 8] = Default::default();
+            let mut inline_len = 0usize;
+            let mut spilled: Vec<KeptResource> = Vec::new();
+            pool.release_with(at, n, |slot| {
+                let w = (slot as usize) / 64;
+                let bit = 1u64 << ((slot as usize) % 64);
+                self.kept_dynamic[w].fetch_and(!bit, std::sync::atomic::Ordering::Release);
+                let index = (self.dynamic_base + slot) as usize;
+                if let Some(resource) = self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    if !spilled.is_empty() {
+                        spilled.push(resource);
+                    } else if inline_len < inline.len() {
+                        inline[inline_len] = Some(resource);
+                        inline_len += 1;
+                    } else {
+                        spilled.reserve((n as usize).max(inline.len() + 1));
+                        for prev in &mut inline {
+                            if let Some(r) = prev.take() {
+                                spilled.push(r);
+                            }
+                        }
+                        spilled.push(resource);
+                    }
+                }
+            });
+            for resource in inline[..inline_len].iter_mut().filter_map(Option::take).chain(spilled) {
+                resource.retire();
+            }
+            return;
+        }
         let start = at as usize;
         let end = at.saturating_add(n).min(self.dynamic) as usize;
         if start >= end {
@@ -2280,33 +3076,71 @@ impl HostHeap {
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
-    fn make_null(&self, index: u32, old: Option<&View>, was_buffer: bool) {
+    fn make_null(&self, index: u32, prev_made: u64, old: Option<&View>, was_buffer: bool) {
+        if let Some(displaced) = self.make_null_displaced(index, prev_made, old, was_buffer) {
+            displaced.retire();
+        }
+    }
+
+    /// Makes slot `index` read nothing and returns any displaced `KeptResource`
+    /// so callers holding a slot lock can retire it off-lock. Fast-elides
+    /// redundant D3D12 null descriptor creations on title slots already
+    /// holding the matching `null_kind`.
+    fn make_null_displaced(
+        &self,
+        index: u32,
+        prev_made: u64,
+        old: Option<&View>,
+        was_buffer: bool,
+    ) -> Option<KeptResource> {
+        use std::sync::atomic::Ordering::Relaxed;
         if self.sampler {
             if let Some(slot) = self.sampler_made.get(index as usize) {
-                slot.store(0, std::sync::atomic::Ordering::Relaxed);
+                slot.store(0, Relaxed);
             }
             self.null_sampler(index);
             self.set_slot_shape(index, 0);
-        } else if let Some(old) = old {
-            // The title object can already be gone. Use the recorded slot
-            // class, never its former resource pointer, to choose the null.
-            let shape = write_null(old, self.write_cpu(index), |_| was_buffer);
-            self.publish_slot(index);
-            self.set_slot_shape(index, shape);
-        } else if was_buffer {
-            null_buffer_view(self.write_cpu(index));
-            self.publish_slot(index);
-            self.set_slot_shape(index, 11);
         } else {
-            null_view(self.write_cpu(index));
+            let wanted = match old {
+                Some(old) => null_kind_for_with(old, |_| was_buffer),
+                None if was_buffer => NULL_KIND_BUF_SRV,
+                None => NULL_KIND_DEFAULT_SRV,
+            };
+            let fast_elide = prev_made == 0
+                && wanted != NULL_KIND_OTHER
+                && self.null_kind.get(index as usize).is_some_and(|nk| nk.load(Relaxed) == wanted)
+                && self.kept_raw.get(index as usize).is_some_and(|(raw, _)| raw.load(Relaxed) == 0);
+            if fast_elide {
+                self.set_shift(index, 0);
+                self.set_slot_shape(index, null_kind_shape(wanted));
+                #[cfg(feature = "diagnostics")]
+                self.set_null_why(index, 0);
+                return None;
+            }
+            let shape = if let Some(old) = old {
+                // The title object can already be gone. Use the recorded slot
+                // class, never its former resource pointer, to choose the null.
+                write_null(old, self.write_cpu(index), |_| was_buffer)
+            } else if was_buffer {
+                null_buffer_view(self.write_cpu(index));
+                11
+            } else {
+                null_view(self.write_cpu(index));
+                2
+            };
             self.publish_slot(index);
-            self.set_slot_shape(index, 2);
+            if let Some(nk) = self.null_kind.get(index as usize) {
+                nk.store(wanted, Relaxed);
+            }
+            self.set_slot_shape(index, shape);
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, 0);
         if !self.held_by_lists(index) {
-            self.keep(index, None);
+            self.replace_kept(index, None)
+        } else {
+            None
         }
     }
 
@@ -2382,8 +3216,14 @@ impl HostHeap {
             let bit = 1u64 << ((rel as usize) % 64);
             if kept {
                 self.kept_dynamic[w].fetch_or(bit, std::sync::atomic::Ordering::Release);
+                if let Some(pool) = &self.fast_pool {
+                    pool.mark_kept(rel);
+                }
             } else {
                 self.kept_dynamic[w].fetch_and(!bit, std::sync::atomic::Ordering::Release);
+                if let Some(pool) = &self.fast_pool {
+                    pool.clear_kept(rel);
+                }
             }
         }
     }
@@ -2991,7 +3831,8 @@ impl HostHeap {
             slot.revoke();
         }
         let [tag, i, generation] = super::read_record::<3>(handle);
-        let entry = (tag == VIEW_TAG && generation >> super::KIND_SHIFT == 0).then_some(i);
+        let entry = (tag == VIEW_TAG && super::is_table_generation(generation)).then_some(i);
+        let end_before_lookup = entry.map(|_| super::ended_count());
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -3141,6 +3982,7 @@ impl HostHeap {
                         if again && made.get() == key {
                             made.set(REMADE_AWAY);
                             self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                            Self::update_reverse_index(&self.by_table_entry, index, key, REMADE_AWAY);
                             if let Some(slot) = self.sampler_made.get(index as usize) {
                                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -3209,6 +4051,7 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
+            let prev_made = made.get();
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             let sampler_slot = self.sampler_made.get(index as usize);
             if let Some(slot) = sampler_slot {
@@ -3276,32 +4119,71 @@ impl HostHeap {
                     }
                 }
             };
-            let (stand_in, fallback_shape) = if kept.is_none() && !self.sampler {
-                neutral_for(&view, at)
+            let wanted_null = if kept.is_none() && !self.sampler {
+                null_kind_for(&view)
             } else {
-                (None, 0)
+                NULL_KIND_OTHER
             };
-            self.publish_slot(index);
-            // A shader view the title placed at an object's memory, made
-            // at its write.
-            #[cfg(feature = "diagnostics")]
-            if by == By::Write && !event && matches!(&view, View::Placed(false, resource, _) if resource[0] != 1) {
-                use std::sync::atomic::Ordering::Relaxed;
-                super::MAKINGS[super::PLACED_AT_WRITE].fetch_add(1, Relaxed);
-                if kept.is_none() {
-                    super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
+            let fast_elide = kept.is_none()
+                && !self.sampler
+                && prev_made == 0
+                && wanted_null != NULL_KIND_OTHER
+                && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted_null
+                && self.kept_raw[index as usize].0.load(std::sync::atomic::Ordering::Relaxed) == 0;
+            let displaced = if fast_elide {
+                self.set_shift(index, 0);
+                self.set_slot_shape(index, null_kind_shape(wanted_null));
+                #[cfg(feature = "diagnostics")]
+                self.set_null_why(
+                    index,
+                    Some(crate::nullviews::last())
+                        .filter(|&w| w != crate::nullviews::NOT_FILLED)
+                        .unwrap_or(0),
+                );
+                None
+            } else {
+                let (stand_in, fallback_shape) = if kept.is_none() && !self.sampler {
+                    neutral_for(&view, at)
+                } else {
+                    (None, 0)
+                };
+                self.publish_slot(index);
+                self.null_kind[index as usize].store(
+                    if self.sampler || kept.is_some() || stand_in.is_some() {
+                        NULL_KIND_OTHER
+                    } else {
+                        wanted_null
+                    },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                // A shader view the title placed at an object's memory, made
+                // at its write.
+                #[cfg(feature = "diagnostics")]
+                if by == By::Write && !event && matches!(&view, View::Placed(false, resource, _) if resource[0] != 1) {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    super::MAKINGS[super::PLACED_AT_WRITE].fetch_add(1, Relaxed);
+                    if kept.is_none() {
+                        super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
+                    }
                 }
-            }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
-            self.set_slot_shape(index, kept.as_ref().map_or(fallback_shape, |k| k.2));
-            let kept = kept.map(|k| k.0);
-            // A title slot keeps why it reads nothing for the draws that
-            // read it later; a texture not copied yet is copied by then.
-            #[cfg(feature = "diagnostics")]
-            self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
-            let shown = kept.flatten().map(|resource| KeptResource { resource, direct_lease })
-                .or_else(|| stand_in.map(KeptResource::plain));
-            let displaced = self.replace_kept(index, shown);
+                self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+                self.set_slot_shape(index, kept.as_ref().map_or(fallback_shape, |k| k.2));
+                let kept = kept.map(|k| k.0);
+                // A title slot keeps why it reads nothing for the draws that
+                // read it later; a texture not copied yet is copied by then.
+                #[cfg(feature = "diagnostics")]
+                self.set_null_why(
+                    index,
+                    Some(crate::nullviews::last())
+                        .filter(|&w| w != crate::nullviews::NOT_FILLED)
+                        .unwrap_or(0),
+                );
+                let shown = kept
+                    .flatten()
+                    .map(|resource| KeptResource { resource, direct_lease })
+                    .or_else(|| stand_in.map(KeptResource::plain));
+                self.replace_kept(index, shown)
+            };
             if publish_late {
                 // CPU ordering only. The slotfree fence protects reuse by
                 // the GPU, including writes to write-combined mappings.
@@ -3309,6 +4191,8 @@ impl HostHeap {
                 self.note_buffer(index, Some((&view, by, layout)));
             }
             publish_mirror_key(&mut made, ready, &self.changed, index, publication);
+            let new_key = publication.unwrap_or(0);
+            Self::update_reverse_index(&self.by_table_entry, index, prev_made, new_key);
             if let Some(slot) = sampler_slot
                 && matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
             {
@@ -3316,6 +4200,18 @@ impl HostHeap {
             }
             if let Some(slot) = write_ready && matches!(publication, Ok(k) if k != 0 && k != REMADE_AWAY) {
                 slot.publish(key);
+            }
+            if new_key != 0
+                && new_key != REMADE_AWAY
+                && let Some(before) = end_before_lookup
+                && before != super::ended_count()
+                && view_at(i, generation).is_none()
+            {
+                self.deferred_ended
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((index, new_key));
+                LATE_ENDED_PUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             // The descriptor, its hold and fast paths are now published.
             // Keep the old reference locally until after unlocking, so neither
@@ -7139,5 +8035,128 @@ mod tests {
         assert_eq!(one[RECORD..], [0; RECORD], "past the view's end");
         list.release();
         crate::shadow::unregister(1, base);
+    }
+
+    #[test]
+    fn split_singles_reserves_plane_ring_at_end_without_moving_staged() {
+        assert_eq!(split_singles(false), (SINGLES, None));
+        let (dynamic, ring) = split_singles(true);
+        assert_eq!(dynamic + PLANE_VIEWS, SINGLES);
+        assert_eq!(ring, Some(dynamic));
+        assert!(ring.unwrap() + PLANE_VIEWS <= SINGLES);
+    }
+
+    #[test]
+    fn plane_slots_honor_submission_stamps_and_abandonment() {
+        let mut slots = PlaneSlots::default();
+        let first = slots.take(4, 0).expect("4 free slots");
+        assert_eq!(first, [0, 1, 2, 3]);
+        assert_eq!(slots.held(), 4);
+        // Abandoned before submission (`sent == SLOT_FREE`): immediately reusable.
+        slots.let_go(&first, SLOT_FREE);
+        assert_eq!(slots.held(), 0);
+        // Fill the whole ring and stamp with submission 10.
+        let all = slots.take(PLANE_VIEWS as usize, 0).expect("full ring");
+        assert_eq!(slots.take(1, 0), None);
+        slots.let_go(&all, 10);
+        assert_eq!(slots.held(), 0);
+        // Not reusable while finished < 10.
+        assert_eq!(slots.take(1, 9), None);
+        // Reusable once finished >= 10.
+        let reused = slots.take(2, 10).expect("reclaimed after finish");
+        assert_eq!(reused.len(), 2);
+        assert_eq!(slots.held(), 2);
+    }
+
+    #[test]
+    fn list_view_state_tracks_used_heaps_across_unbind_and_clears_on_reset() {
+        let id = u64::MAX - 42;
+        note_list_views_bound(id, Some(0x1111), None);
+        note_list_views_bound(id, Some(0x2222), None);
+        clear_list_views_bound(id);
+        assert!(bound_list_ring(id).is_none());
+        {
+            let map = LIST_VIEW_STATES.lock().unwrap();
+            let st = map.get(&id).expect("state retained until reset");
+            assert_eq!(st.used_heaps.as_slice(), &[0x1111, 0x2222]);
+        }
+        note_list_pass_left(id, true);
+        {
+            let map = LIST_VIEW_STATES.lock().unwrap();
+            assert!(map.get(&id).unwrap().heaps_kept);
+        }
+        clear_list_view_state(id);
+        assert!(!LIST_VIEW_STATES.lock().unwrap().contains_key(&id));
+    }
+
+    #[test]
+    fn null_kind_classifies_buffer_and_constant_views_and_leaves_textures_other() {
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = 1;
+        let mut tex_res = [0u32; 14];
+        tex_res[0] = 3;
+        let desc = [0u32; 16];
+        let mut buf_srv_desc = [0u32; 10];
+        buf_srv_desc[1] = 1;
+        let mut tex2d_srv_desc = [0u32; 10];
+        tex2d_srv_desc[1] = 2;
+
+        assert_eq!(null_kind_for_with(&View::Constant(0x1000, 64), |_| false), NULL_KIND_CBV);
+        assert_eq!(null_kind_for_with(&View::Placed(false, buf_res, desc), |_| false), NULL_KIND_BUF_SRV);
+        assert_eq!(null_kind_for_with(&View::Placed(true, buf_res, desc), |_| false), NULL_KIND_BUF_UAV);
+        assert_eq!(null_kind_for_with(&View::Shader(1, Some(buf_srv_desc)), |_| false), NULL_KIND_BUF_SRV);
+        assert_eq!(null_kind_for_with(&View::Shader(1, None), |_| true), NULL_KIND_BUF_SRV);
+        assert_eq!(null_kind_for_with(&View::Shader(1, Some(tex2d_srv_desc)), |_| true), NULL_KIND_OTHER);
+        assert_eq!(null_kind_for_with(&View::Unordered(1, 0, None), |_| true), NULL_KIND_BUF_UAV);
+        assert_eq!(null_kind_for_with(&View::Placed(false, tex_res, desc), |_| false), NULL_KIND_OTHER);
+        assert_eq!(null_kind_for_with(&View::Shader(1, Some(tex2d_srv_desc)), |_| false), NULL_KIND_OTHER);
+
+        assert_eq!(null_kind_shape(NULL_KIND_BUF_SRV), 11);
+        assert_eq!(null_kind_shape(NULL_KIND_DEFAULT_SRV), 2);
+        assert_eq!(null_kind_shape(NULL_KIND_CBV), 0);
+        assert_eq!(null_kind_shape(NULL_KIND_BUF_UAV), 0);
+    }
+
+    #[test]
+    fn reverse_index_and_ended_candidate_queue_deduplicate_and_check_readers() {
+        let map = Mutex::new(SlotsByEntry::default());
+        let k1 = (1u64 << 32) | 5;
+        let k2 = (2u64 << 32) | 5;
+        let placed_key = (u64::from(crate::descriptor::PLACED) << (crate::descriptor::KIND_SHIFT + 32)) | 9;
+
+        HostHeap::update_reverse_index(&map, 10, 0, k1);
+        HostHeap::update_reverse_index(&map, 11, 0, k1);
+        HostHeap::update_reverse_index(&map, 12, 0, placed_key); // non-table: ignored
+        assert_eq!(map.lock().unwrap().len(), 1);
+        assert_eq!(map.lock().unwrap().get(&5).unwrap().len(), 2);
+
+        // Overwrite slot 10 with new generation of entry 5.
+        HostHeap::update_reverse_index(&map, 10, k1, k2);
+        let cands = HostHeap::take_ended_candidates(&map, Some(&[5, 5]), |tracked| {
+            tracked
+                .iter()
+                .filter(|&&(_, _, g)| g == 1)
+                .map(|&(slot, i, g)| (slot, (u64::from(g) << 32) | u64::from(i)))
+                .collect()
+        });
+        assert_eq!(cands, [(11, k1)]);
+
+        // Reader check: finished must cover both queues.
+        assert_eq!(ended_slot_readers_finished(k1, k1, [5, 7], 6), Some(false));
+        assert_eq!(ended_slot_readers_finished(k1, k1, [5, 7], 7), Some(true));
+        assert_eq!(ended_slot_readers_finished(k2, k1, [5, 7], 7), None);
+
+        // Deferred queue retains unfinished candidates and drains them once ready.
+        let deferred = Mutex::new(Vec::new());
+        let (done, has_def) = HostHeap::process_ended_candidates(&deferred, vec![(11, k1)], |_, _| Some(false));
+        assert_eq!((done, has_def), (0, true));
+        let (done, has_def) = HostHeap::process_ended_candidates(&deferred, vec![(11, k1)], |_, _| Some(true));
+        assert_eq!((done, has_def), (1, false));
+        assert!(deferred.lock().unwrap().is_empty());
+
+        // Removing all entries cleans up the bucket.
+        HostHeap::update_reverse_index(&map, 10, k2, 0);
+        HostHeap::update_reverse_index(&map, 11, k1, 0);
+        assert!(map.lock().unwrap().is_empty());
     }
 }

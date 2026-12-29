@@ -18,6 +18,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod host;
 mod setnames;
 pub(crate) mod stage;
+pub(crate) mod v2_fast;
 
 /// Offline translation as on a host whose view heap ends in the null slot
 /// `null_slot`: the translator gets the two clamps the game sets from its
@@ -327,6 +328,139 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
     crate::poolheap::retry_views(retry, cleared);
     crate::poolheap::log_reset(cleared, deferred, walk);
     cleared
+}
+
+// Per-heap reader-stamped ended-view descriptor sweep (`LARP_PER_SLOT_VIEW_SWEEP`,
+// `LARP_ENDED_VIEW_SWEEP`), adapted from Larp More Better v0.9.1 (commit `8e9044a`),
+// GPL-3.0-or-later (see `ATTRIBUTION.md` and `LICENSE`).
+
+/// Set when any shader-visible view heap still has deferred ended-view
+/// candidates waiting for readers or `texevents::linger_over` to clear.
+pub(super) static HAS_DEFERRED_ENDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) fn has_deferred_ended() -> bool {
+    HAS_DEFERRED_ENDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `generation` names a view table entry (a view of a title `Resource`
+/// object, as opposed to an inline constant/placed/mip view).
+#[inline]
+pub(super) fn is_table_generation(generation: u32) -> bool {
+    generation != 0 && generation >> KIND_SHIFT == 0
+}
+
+/// Returns the slot indices and keys from `candidates`
+/// (`(slot_index, table_index, generation)`) whose view table entry has ended
+/// (`VIEWS` generation mismatch).
+pub(super) fn filter_ended_entries(candidates: &[(u32, u32, u32)]) -> Vec<(u32, u64)> {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    filter_ended_in_list(&views.list, candidates)
+}
+
+fn filter_ended_in_list(list: &[(View, u32)], candidates: &[(u32, u32, u32)]) -> Vec<(u32, u64)> {
+    let mut ended = Vec::new();
+    for &(slot, i, generation) in candidates {
+        let alive = list
+            .get(i as usize)
+            .is_some_and(|(_, current)| *current == generation);
+        if !alive {
+            let key = (u64::from(generation) << 32) | u64::from(i);
+            ended.push((slot, key));
+        }
+    }
+    ended
+}
+
+/// Unmakes any shader-visible descriptor slots across all live view heaps
+/// whose view table entry has ended (`forget`, because its title `Resource`
+/// was released) since `after` up to `upto`, releasing both alias-pool and
+/// committed texture/buffer references in O(ended) time without requiring a
+/// global GPU settle when `LARP_PER_SLOT_VIEW_SWEEP` is enabled.
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) fn unmake_ended_views(after: u64, upto: u64) -> usize {
+    let ended = if upto > after { ended_in(after, upto) } else { Some(Vec::new()) };
+    let heaps: Vec<_> = VIEW_HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(start, heap)| Some((*start, heap.upgrade()?)))
+        .collect();
+    let Some(step) = increment(VIEWS_KIND) else {
+        return 0;
+    };
+    let mut total = 0;
+    let mut any_deferred = false;
+    for (start, heap) in heaps {
+        let (unmade, still_deferred) = heap.unmake_ended_views(start, u64::from(step), ended.as_deref());
+        total += unmade;
+        any_deferred |= still_deferred;
+    }
+    HAS_DEFERRED_ENDED.store(any_deferred, std::sync::atomic::Ordering::Relaxed);
+    total
+}
+
+#[inline]
+fn ended_view_sweep_allowed(per_slot: bool, started: u64, finished: u64) -> bool {
+    per_slot || started <= finished
+}
+
+/// Runs under `Host::submitted`, which excludes publishing new readers while
+/// the sweep checks each heap's previous readers and writes null descriptors.
+#[inline(never)]
+#[allow(dead_code)] // Wired by Coordinator in host.rs.
+pub(crate) fn sweep_ended_views(now_ms: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let per_slot = crate::renderopt::per_slot_view_sweep();
+    let (started, finished) = crate::host::submissions();
+    if !crate::renderopt::ended_view_sweep() || !ended_view_sweep_allowed(per_slot, started, finished) {
+        return;
+    }
+    static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
+    static LAST_LATE_ENDED: AtomicU64 = AtomicU64::new(0);
+    static LAST_ENDED_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+    let ended_now = ended_count();
+    let last_ended = LAST_ENDED.load(Relaxed);
+    let last_ms = LAST_ENDED_SWEEP_MS.load(Relaxed);
+    let has_deferred = has_deferred_ended();
+    let late = host::late_ended_publications();
+    let should = has_deferred
+        || late != LAST_LATE_ENDED.load(Relaxed)
+        || (ended_now > last_ended && (per_slot || ended_now >= last_ended + 32 || now_ms >= last_ms + 5000));
+    if should {
+        LAST_ENDED.store(ended_now, Relaxed);
+        LAST_LATE_ENDED.store(late, Relaxed);
+        LAST_ENDED_SWEEP_MS.store(now_ms, Relaxed);
+        // Active heaps resume their own history window. Legacy mode still
+        // consumes one shared window after the global submission drain.
+        let after = if per_slot { ended_now } else { last_ended };
+        let ended_n = unmake_ended_views(after, ended_now);
+        if ended_n > 0 {
+            tracing::debug!(ended_n, "sweep: unmade descriptor slots for ended views");
+        }
+    }
+}
+
+#[test]
+fn ended_view_helpers_filter_table_generations_and_honor_per_slot_gate() {
+    assert!(!is_table_generation(0));
+    assert!(is_table_generation(1));
+    assert!(is_table_generation(GENERATIONS));
+    assert!(!is_table_generation(CONSTANT << KIND_SHIFT));
+    assert!(!is_table_generation(PLACED << KIND_SHIFT));
+    assert!(!is_table_generation(MIP << KIND_SHIFT));
+
+    let list = vec![
+        (View::Shader(1, None), 2),
+        (View::Shader(2, None), 5),
+    ];
+    let ended = filter_ended_in_list(&list, &[(10, 0, 2), (11, 0, 1), (12, 1, 4), (13, 9, 1)]);
+    assert_eq!(ended, [(11, (1u64 << 32) | 0), (12, (4u64 << 32) | 1), (13, (1u64 << 32) | 9)]);
+
+    assert!(ended_view_sweep_allowed(true, 12, 11));
+    assert!(!ended_view_sweep_allowed(false, 12, 11));
+    assert!(ended_view_sweep_allowed(false, 12, 12));
 }
 
 impl ShaderHeaps {

@@ -1,22 +1,100 @@
+//! Render-thread and descriptor-heap optimizations.
+//!
+//! Default-ON switch promotions (`LARP_OPT_RELEASE_HELD`, `LARP_OPT_VIEW_MIRROR`,
+//! `LARP_PLANE_MAIN_HEAP`, `LARP_ASYNC_NARROW_UNTOLD`, `LARP_PER_SLOT_VIEW_SWEEP`,
+//! `LARP_ENDED_VIEW_SWEEP`, `LARP_OPT_LIST_REUSE`) and 16,384-stripe descriptor
+//! locking adapted from Larp More Better v0.9.1 (commit `8e9044a`), distributed
+//! under the GNU General Public License v3.0 or later (see `ATTRIBUTION.md` and
+//! `LICENSE`).
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
-fn enabled(var: &str) -> bool {
-    // The other render options remain opt-in. They are independent of slot locking.
-    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
-}
-
+#[inline]
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
+    crate::perf_flags::env_bool(
+        &ENABLED,
+        "LARP_OPT_RELEASE_HELD",
+        "non-blocking release_held + bounded COM reaper",
+    )
+}
+
+#[inline]
+pub(crate) fn view_mirror() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ENABLED, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+}
+
+/// Place depth-twin plane pass views in a 256-slot ring carved out of the
+/// title's main shader-visible view heap to avoid mid-list `SetDescriptorHeaps`
+/// flushes (`LARP_PLANE_MAIN_HEAP`, default on).
+#[inline]
+pub(crate) fn plane_main_heap() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ENABLED,
+        "LARP_PLANE_MAIN_HEAP",
+        "depth-twin plane views in main shader-visible heap ring",
+    )
+}
+
+/// Split dynamic heap tracking into open buffer picks (`open_picks`) vs open
+/// texture reads (`open_textures`) so buffer-only compute flights do not force
+/// cross-queue `WHY_UNTOLD` texture waits (`LARP_ASYNC_NARROW_UNTOLD`, default on).
+#[inline]
+pub(crate) fn async_narrow_untold() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ENABLED,
+        "LARP_ASYNC_NARROW_UNTOLD",
+        "narrow cross-queue untold waits via open_picks vs open_textures",
+    )
+}
+
+/// Sweep ended object views per heap using per-heap reader submission stamps
+/// instead of requiring global GPU quiescence (`LARP_PER_SLOT_VIEW_SWEEP`,
+/// default on).
+#[inline]
+pub(crate) fn per_slot_view_sweep() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ENABLED,
+        "LARP_PER_SLOT_VIEW_SWEEP",
+        "per-heap reader-stamped ended-view descriptor sweep",
+    )
+}
+
+/// O(ended) descriptor sweep for views whose title `Resource` was released
+/// (`LARP_ENDED_VIEW_SWEEP`, default on).
+#[inline]
+pub(crate) fn ended_view_sweep() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ENABLED,
+        "LARP_ENDED_VIEW_SWEEP",
+        "O(ended) ended-view descriptor sweep",
+    )
+}
+
+/// Batch `SPARE_STATES` and `IDLE` returns once per `list::recycle` flight
+/// instead of locking per command list (`LARP_OPT_LIST_REUSE`, default on).
+#[inline]
+pub(crate) fn opt_list_reuse() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ENABLED,
+        "LARP_OPT_LIST_REUSE",
+        "batched command-list recycle and spare-state return",
+    )
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
-// Allocate the padded locks directly on the heap (256 KiB at most).
-const STRIPES: usize = 4096;
+// Allocate the padded locks directly on the heap (1 MiB at most for 16,384 stripes).
+const STRIPES: usize = 16384;
 
 #[inline]
 fn stripe_at(index: u32, len: usize) -> usize {
@@ -56,9 +134,7 @@ impl Made {
         // thread drains earlier writes. Serialize by slot, so an unrelated
         // view cannot block the whole heap. Keep the old path for A/B tests.
         static STRIPED: OnceLock<bool> = OnceLock::new();
-        let striped = *STRIPED.get_or_init(|| {
-            !std::env::var("LARP_VIEW_STRIPES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
-        });
+        let striped = *STRIPED.get_or_init(|| crate::enabled_by_default("LARP_VIEW_STRIPES"));
         Self::with_stripes(count, striped)
     }
 
@@ -112,16 +188,20 @@ impl MadeSlot<'_> {
 
 #[cfg(test)]
 mod made_tests {
-    use super::{Made, STRIPES, stripe_at};
+    use super::{
+        Made, Mirror, STRIPES, async_narrow_untold, ended_view_sweep, opt_list_reuse, per_slot_view_sweep,
+        plane_main_heap, release_held, stripe_at, view_mirror,
+    };
 
     #[test]
-    fn hashed_4096_stripes_spread_power_of_two_strides_and_match_lock_try_lock() {
-        for stride in [64, 4096] {
+    fn hashed_16384_stripes_spread_power_of_two_strides_and_match_lock_try_lock() {
+        assert_eq!(STRIPES, 16384);
+        for stride in [64, 4096, 16384] {
             let mut seen = [false; STRIPES];
             for i in 0..256 {
                 seen[stripe_at(i * stride, STRIPES)] = true;
             }
-            assert!(seen.into_iter().filter(|&hit| hit).count() > 200);
+            assert!(seen.into_iter().filter(|&hit| hit).count() > 200, "stride {stride}");
         }
         for len in [17, STRIPES + 1] {
             let made = Made::with_stripes(len, true);
@@ -132,6 +212,33 @@ mod made_tests {
                 assert!(made.try_lock(i).is_some());
             }
         }
+    }
+
+    #[test]
+    fn renderopt_switches_default_on_and_honor_opt_out() {
+        crate::perf_flags::check_default_on(
+            "renderopt::made_tests::renderopt_switches_default_on_and_honor_opt_out",
+            [
+                "LARP_OPT_RELEASE_HELD",
+                "LARP_OPT_VIEW_MIRROR",
+                "LARP_PLANE_MAIN_HEAP",
+                "LARP_ASYNC_NARROW_UNTOLD",
+                "LARP_PER_SLOT_VIEW_SWEEP",
+                "LARP_ENDED_VIEW_SWEEP",
+                "LARP_OPT_LIST_REUSE",
+            ],
+            || {
+                [
+                    release_held(),
+                    view_mirror() && Mirror::new(4, 64).is_some(),
+                    plane_main_heap(),
+                    async_narrow_untold(),
+                    per_slot_view_sweep(),
+                    ended_view_sweep(),
+                    opt_list_reuse(),
+                ]
+            },
+        );
     }
 
     #[test]
@@ -188,10 +295,7 @@ pub(crate) struct Mirror {
 
 impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
-            .then(|| Box::new(Self::allocate(words, slots)))
+        view_mirror().then(|| Box::new(Self::allocate(words, slots)))
     }
 
     pub(crate) fn allocate(words: usize, slots: usize) -> Self {

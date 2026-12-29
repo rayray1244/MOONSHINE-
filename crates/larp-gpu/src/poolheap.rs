@@ -109,12 +109,48 @@ struct Member {
     /// (`crate::formatviews::casts_for`).
     desc: D3D12_RESOURCE_DESC,
     casts: Box<[u32]>,
+    /// Tagged inside [`reflection_allocation`] (`0x131a270`): dedicated VRAM from
+    /// the very first placement when RR or raw reflections are active.
+    reflection_target: bool,
 }
 
 impl Member {
     fn fits(&self, placement: u64, end: usize) -> bool {
         self.placement == placement && self.end <= end
     }
+
+    fn exempt_reflection(&self, rr_or_raw: bool) -> bool {
+        rr_or_raw && self.reflection_target
+    }
+}
+
+thread_local! {
+    static REFLECTION_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set once the `0x131a270` reflection target hook has tagged at least one reflection texture
+/// per-resource, allowing `lay_out` to avoid globally un-aliasing all 3 reflection formats.
+static REFLECTION_TAGGED: AtomicBool = AtomicBool::new(false);
+static REFLECTION_EXEMPT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Marks pool members created by the title's reflection texture factory (`0x131a270`)
+/// so they receive dedicated VRAM on the very first pool layout when Ray Reconstruction
+/// or raw reflections are active.
+/// Adapted from Larp More Better v0.9.1 (`poolheap.rs`, `8e9044a`, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE).
+pub(crate) fn reflection_allocation<T>(allocate: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REFLECTION_ALLOCATION.set(self.0);
+        }
+    }
+    REFLECTION_TAGGED.store(true, Release);
+    let _restore = Restore(REFLECTION_ALLOCATION.replace(true));
+    allocate()
+}
+
+fn reflection_isolation_active() -> bool {
+    crate::rr::asked() || crate::rrraw::state::isolating()
 }
 
 /// Where a member's host copy lies.
@@ -220,17 +256,17 @@ impl State {
         self.members.remove(&address)?.layout
     }
 
-    fn release_views(&mut self, id: u64, keys: Vec<u64>, frame: u64) {
+    fn release_views(&mut self, id: u64, keys: Vec<u64>, frame: u64, now_ms: u64) {
         if let Some(layout) = self.layouts.iter_mut().find(|l| l.id == id) {
             layout.released.extend(keys);
         } else {
             // Eviction can race the unlocked view lookup, even after a drain.
-            self.reset.enqueue(keys, frame);
+            self.reset.enqueue(keys, frame, now_ms);
         }
     }
 
     fn prune(
-        &mut self, placement: u64, ranges: &[(usize, usize)], frame: u64, track: bool, retired: &mut Vec<Layout>,
+        &mut self, placement: u64, ranges: &[(usize, usize)], frame: u64, now_ms: u64, track: bool, retired: &mut Vec<Layout>,
     ) {
         self.refused.retain(|r| r.2 == placement && ranges.contains(&(r.0, r.1)));
         for i in (0..self.layouts.len()).rev() {
@@ -247,7 +283,7 @@ impl State {
                     }
                 }
             }
-            self.reset.enqueue(layout.released.drain(), frame);
+            self.reset.enqueue(layout.released.drain(), frame, now_ms);
             retired.push(layout);
         }
     }
@@ -258,19 +294,33 @@ impl State {
 /// target let go in play must not cause one; a frame reset lets go of far more.
 const LOOSE_LEAST: u64 = 128 << 20;
 
+/// Backoff delays (ms) between looks for view slots still holding a replaced
+/// alias pool layout, adapted from Larp More Better v0.9.1 (`poolheap.rs`, `8e9044a`,
+/// GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE). Starts aggressively (100 ms -> 2 s
+/// across the first five retries) so resolution/upscaler mode switches reclaim old
+/// 600–900 MiB pools quickly instead of overlapping in VRAM for 15+ s, while keeping a
+/// bounded ~45 s span before parking fruitless retries.
+const LOOK_DELAYS_MS: &[u64] = &[100, 150, 250, 500, 1_000, 2_000, 3_000, 5_000, 8_000, 10_000, 15_000];
+const LOOKS: u8 = LOOK_DELAYS_MS.len() as u8 + 1;
+
+fn look_delay_ms(looks: u8) -> u64 {
+    let idx = looks.saturating_sub(1) as usize;
+    LOOK_DELAYS_MS.get(idx).copied().unwrap_or(15_000)
+}
+
 /// Keys from retired layouts, and of targets outside a layout once they are
-/// worth a clearing. Allow three submit
-/// frames for lists recorded before a reset to reach the queues. The host
-/// must still drain those queues before changing any shader-visible slot.
+/// worth a clearing. Allow three submit frames for lists recorded before a
+/// reset to reach the queues on the first attempt, then retry along
+/// [`LOOK_DELAYS_MS`] so replaced pools reclaim in ~100–250 ms.
 #[derive(Default)]
 struct ResetViews {
     after: u64,
+    after_ms: u64,
     keys: HashSet<u64>,
-    // Throttle the drain itself, including retries preempted by a reset
-    // and attempts that find new work during the queue wait.
-    last_drain: Option<u64>,
-    interval: u64,
-    // After eight fruitless drains, retain the keys with after == 0.
+    // Throttle retries along LOOK_DELAYS_MS, including retries preempted by a
+    // reset and attempts that find new work during the queue wait.
+    last_drain_ms: Option<u64>,
+    // After LOOKS fruitless drains, retain the keys with after == 0.
     // Only a real batch with new keys can wake a parked retry.
     without_clear: u8,
     /// Of targets outside a layout, not yet [`LOOSE_LEAST`] together.
@@ -283,17 +333,17 @@ impl ResetViews {
     /// what they may hold together is worth a clearing, or go with one that
     /// is coming in the same frame. Later arrivals must not indefinitely
     /// postpone a drain already scheduled for a retired layout.
-    fn enqueue_loose(&mut self, keys: impl IntoIterator<Item = u64>, bytes: u64, frame: u64) {
+    fn enqueue_loose(&mut self, keys: impl IntoIterator<Item = u64>, bytes: u64, frame: u64, now_ms: u64) {
         self.loose.extend(keys);
         self.loose_bytes = self.loose_bytes.saturating_add(bytes);
         let join = self.after == frame.saturating_add(3);
         if join || (self.loose_bytes >= LOOSE_LEAST && self.after == 0) {
             let keys = std::mem::take(&mut self.loose);
-            self.enqueue(keys, frame);
+            self.enqueue(keys, frame, now_ms);
         }
     }
 
-    fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
+    fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64, now_ms: u64) {
         let mut keys = keys.into_iter();
         if let Some(first) = keys.next() {
             let before = self.keys.len();
@@ -304,56 +354,71 @@ impl ResetViews {
                 self.without_clear = 0;
             }
             self.loose_bytes = 0;
-            self.schedule(frame);
+            self.schedule(frame, now_ms, true);
         }
     }
 
-    fn schedule(&mut self, frame: u64) {
-        if self.without_clear >= 8 {
+    fn schedule(&mut self, frame: u64, now_ms: u64, new_batch: bool) {
+        if self.without_clear >= LOOKS {
             self.after = 0;
+            self.after_ms = 0;
             return;
         }
-        let earliest = self.last_drain.map_or(0, |last| last.saturating_add(self.interval));
-        self.after = self.after.max(frame.saturating_add(3)).max(earliest);
+        if self.without_clear == 0 {
+            self.after = self.after.max(frame.saturating_add(3));
+            self.after_ms = now_ms;
+        } else {
+            let delay = look_delay_ms(self.without_clear);
+            let earliest_ms = self.last_drain_ms.unwrap_or(now_ms).saturating_add(delay);
+            let min_frame = if new_batch { frame.saturating_add(3) } else { frame.saturating_add(1) };
+            self.after = self.after.max(min_frame);
+            self.after_ms = self.after_ms.max(earliest_ms);
+        }
     }
 
-    fn retry(&mut self, keys: HashSet<u64>, frame: u64, cleared: u32) {
+    fn retry(&mut self, keys: HashSet<u64>, frame: u64, now_ms: u64, cleared: u32) {
         if cleared != 0 {
-            self.without_clear = 0;
+            // Restart from the first fast retry delay (100 ms) so active draining finishes promptly.
+            self.without_clear = 1;
         }
         let retry = !keys.is_empty();
         self.keys.extend(keys);
         if retry || (self.after == 0 && !self.keys.is_empty()) {
-            self.schedule(frame);
+            self.schedule(frame, now_ms, false);
         }
     }
 
-    fn drained(&mut self, frame: u64, submissions: (u64, u64)) -> Option<HashSet<u64>> {
-        const MAX_WAIT: u64 = 96;
-        self.interval = match self.last_drain {
-            Some(last) if frame.saturating_sub(last) <= 2 * MAX_WAIT => (self.interval * 2).min(MAX_WAIT),
-            _ => 3,
-        };
-        self.last_drain = Some(frame);
+    fn drained(&mut self, frame: u64, now_ms: u64, submissions: (u64, u64)) -> Option<HashSet<u64>> {
+        // After a long quiet period (> 45 s), reset the backoff ladder to the fast start.
+        if self.last_drain_ms.is_some_and(|last| now_ms.saturating_sub(last) > 45_000) {
+            self.without_clear = 0;
+        }
+        self.last_drain_ms = Some(now_ms);
         // Count even a drain that lost the race with another submission.
         // A successful walk or a new batch arriving during it resets this.
         self.without_clear = self.without_clear.saturating_add(1);
-        let batch = self.take(frame, submissions);
+        let batch = self.take(frame, now_ms, submissions);
         if !self.keys.is_empty() {
-            self.schedule(frame);
+            self.schedule(frame, now_ms, false);
         }
         batch
     }
 
-    fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.after == 0 || self.keys.is_empty() || frame < self.after || started != finished {
+    fn take(&mut self, frame: u64, now_ms: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
+        if self.after == 0
+            || self.keys.is_empty()
+            || frame < self.after
+            || (self.after_ms != 0 && now_ms < self.after_ms)
+            || started != finished
+        {
             return None;
         }
         self.after = 0;
+        self.after_ms = 0;
         let batch = std::mem::take(&mut self.keys);
         if self.loose_bytes >= LOOSE_LEAST {
             let keys = std::mem::take(&mut self.loose);
-            self.enqueue(keys, frame);
+            self.enqueue(keys, frame, now_ms);
         }
         Some(batch)
     }
@@ -368,8 +433,15 @@ pub(crate) fn waiting_counts() -> Option<[usize; 4]> {
     ]))
 }
 
-/// Fast negative check at each submission. Only written under STATE.
+/// Fast negative checks at each submission. Only written under STATE.
 static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
+static RESET_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether retired alias-pool layouts are actively awaiting slot reclamation.
+#[allow(dead_code)]
+pub(crate) fn has_replaced() -> bool {
+    RESET_AFTER.load(Acquire) != 0
+}
 
 // The submission thread calls reset_due immediately before settling the
 // queues and reset_views on return. Do not hold a timer lock across the wait.
@@ -381,6 +453,10 @@ thread_local! {
 pub(crate) fn reset_due() -> bool {
     let after = RESET_AFTER.load(Acquire);
     if after == 0 || crate::frame::current() < after {
+        return false;
+    }
+    let after_ms = RESET_AFTER_MS.load(Acquire);
+    if after_ms != 0 && crate::host::now_ms() < after_ms {
         return false;
     }
     DRAIN_START.set(Some(std::time::Instant::now()));
@@ -402,8 +478,9 @@ pub(crate) fn reset_views() -> Option<HashSet<u64>> {
     DRAIN_TIME.set(DRAIN_START.take().map(|start| start.elapsed()));
     let mut g = state();
     let reset = &mut g.as_mut()?.reset;
-    let keys = reset.drained(crate::frame::current(), crate::host::submissions());
+    let keys = reset.drained(crate::frame::current(), crate::host::now_ms(), crate::host::submissions());
     RESET_AFTER.store(reset.after, Release);
+    RESET_AFTER_MS.store(reset.after_ms, Release);
     drop(g);
     if keys.is_none() {
         log_reset(0, 0, std::time::Duration::ZERO);
@@ -424,8 +501,9 @@ pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    s.reset.retry(keys, crate::frame::current(), cleared);
+    s.reset.retry(keys, crate::frame::current(), crate::host::now_ms(), cleared);
     RESET_AFTER.store(s.reset.after, Release);
+    RESET_AFTER_MS.store(s.reset.after_ms, Release);
 }
 
 /// Also run without another placement request. A bare free is invisible to
@@ -438,8 +516,9 @@ pub(crate) fn trim_layouts() {
         return;
     }
     let (placement, ranges) = crate::regions::pool_snapshot();
-    s.prune(placement, &ranges, crate::frame::current(), let_go(), &mut retired);
+    s.prune(placement, &ranges, crate::frame::current(), crate::host::now_ms(), let_go(), &mut retired);
     RESET_AFTER.store(s.reset.after, Release);
+    RESET_AFTER_MS.store(s.reset.after_ms, Release);
     drop(g);
     drop(retired);
 }
@@ -476,7 +555,8 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if end > range.1 || crate::regions::pool_at(address) != Some((placement, range)) {
         return;
     }
-    let member = Member { object, placement, layout: None, end, desc, casts };
+    let reflection_target = desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && REFLECTION_ALLOCATION.get();
+    let member = Member { object, placement, layout: None, end, desc, casts, reflection_target };
     g.get_or_insert_with(State::default).add_member(address, member, let_go());
 }
 
@@ -500,12 +580,14 @@ pub(crate) fn gone(object: usize, address: Option<usize>, target: Option<u64>) {
     }
     let mut g = state();
     let frame = crate::frame::current();
+    let now_ms = crate::host::now_ms();
     let s = g.get_or_insert_with(State::default);
     match id {
-        Some(id) => s.release_views(id, keys, frame),
-        None => s.reset.enqueue_loose(keys, target.unwrap_or(0), frame),
+        Some(id) => s.release_views(id, keys, frame, now_ms),
+        None => s.reset.enqueue_loose(keys, target.unwrap_or(0), frame, now_ms),
     }
     RESET_AFTER.store(s.reset.after, Release);
+    RESET_AFTER_MS.store(s.reset.after_ms, Release);
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -618,12 +700,17 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let mut retired = Vec::new();
     let mut g = state();
     let object = g.as_ref()?.members.get(&address)?.object;
+    let rr_or_raw = reflection_isolation_active();
     let s = loop {
         let s = g.as_mut()?;
         let member = s.members.get(&address)?;
         if member.object != object || !member.fits(placement, range.1)
             || crate::regions::pool_at(address) != Some((placement, range))
         {
+            return None;
+        }
+        if member.exempt_reflection(rr_or_raw) {
+            REFLECTION_EXEMPT_COUNT.fetch_add(1, Relaxed);
             return None;
         }
         if !same(&member.desc, desc) {
@@ -637,8 +724,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         if now != placement || !live.contains(&range) {
             return None;
         }
-        s.prune(placement, &live, crate::frame::current(), let_go(), &mut retired);
+        s.prune(placement, &live, crate::frame::current(), crate::host::now_ms(), let_go(), &mut retired);
         RESET_AFTER.store(s.reset.after, Release);
+        RESET_AFTER_MS.store(s.reset.after_ms, Release);
         if !retired.is_empty() {
             // Release the old heaps before budgeting a new layout. Recheck
             // the reservation and owner after dropping and retaking STATE.
@@ -990,9 +1078,13 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    // When `0x131a270` (`reflection_allocation`) has tagged reflection targets per-resource,
+    // those textures are already placed in dedicated VRAM and excluded from `try_layout`.
+    // Only fall back to global 3-format un-aliasing if the per-resource hook is not active.
+    let raw_by_format = crate::rrraw::state::isolating() && !REFLECTION_TAGGED.load(Acquire);
     by_policy(
         AliasPolicy::player(),
-        crate::rrraw::state::isolating(),
+        raw_by_format,
         |formats| {
             members.range(range.0..range.1).any(|(_, m)| m.fits(placement, range.1) && formats.contains(&m.desc.Format.0))
         },
@@ -1094,8 +1186,9 @@ fn try_layout(
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
+    let rr_or_raw = reflection_isolation_active();
     for (&address, m) in members.range(range.0..range.1) {
-        if !m.fits(placement, range.1) {
+        if !m.fits(placement, range.1) || m.exempt_reflection(rr_or_raw) {
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
@@ -2274,7 +2367,23 @@ mod reset_tests {
         Member {
             object, placement: 1, layout: Some(id), end: PAGE,
             desc: buffer_desc(PAGE as u64), casts: Box::default(),
+            reflection_target: false,
         }
+    }
+
+    #[test]
+    fn reflection_allocation_guard_tags_nested_scopes_and_exempts_textures_only() {
+        assert!(!REFLECTION_ALLOCATION.get());
+        reflection_allocation(|| {
+            assert!(REFLECTION_ALLOCATION.get());
+            reflection_allocation(|| assert!(REFLECTION_ALLOCATION.get()));
+            assert!(REFLECTION_ALLOCATION.get());
+        });
+        assert!(!REFLECTION_ALLOCATION.get());
+        let mut m = member_of(1, 1);
+        m.reflection_target = true;
+        assert!(m.exempt_reflection(true));
+        assert!(!m.exempt_reflection(false));
     }
 
     #[test]
@@ -2287,145 +2396,150 @@ mod reset_tests {
     #[test]
     fn reset_views_require_both_recording_grace_and_completed_submissions() {
         let mut reset = ResetViews::default();
-        reset.enqueue([42], 10);
-        assert!(reset.take(12, (50, 50)).is_none());
-        assert!(reset.take(13, (60, 59)).is_none());
-        assert_eq!(reset.take(14, (60, 60)), Some(HashSet::from([42])));
-        assert!(reset.take(15, (61, 61)).is_none());
+        reset.enqueue([42], 10, 1_000);
+        assert!(reset.take(12, 1_000, (50, 50)).is_none());
+        assert!(reset.take(13, 1_000, (60, 59)).is_none());
+        assert_eq!(reset.take(14, 1_000, (60, 60)), Some(HashSet::from([42])));
+        assert!(reset.take(15, 1_000, (61, 61)).is_none());
     }
 
     #[test]
     fn rapid_resets_and_retries_extend_grace_even_for_duplicate_keys() {
         let mut reset = ResetViews::default();
         let next = (1 << 32) | 11;
-        reset.enqueue([11, next], 10);
-        reset.enqueue([11, 11], 12);
-        reset.enqueue([next], 11);
-        assert!(reset.take(14, (60, 60)).is_none());
-        assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, next])));
-        reset.enqueue([11], u64::MAX - 1);
-        assert!(reset.take(u64::MAX - 1, (61, 61)).is_none());
-        assert_eq!(reset.take(u64::MAX, (61, 61)), Some(HashSet::from([11])));
+        reset.enqueue([11, next], 10, 1_000);
+        reset.enqueue([11, 11], 12, 1_032);
+        reset.enqueue([next], 11, 1_048);
+        assert!(reset.take(14, 1_064, (60, 60)).is_none());
+        assert_eq!(reset.take(15, 1_064, (60, 60)), Some(HashSet::from([11, next])));
+        reset.enqueue([11], u64::MAX - 1, 2_000);
+        assert!(reset.take(u64::MAX - 1, 2_000, (61, 61)).is_none());
+        assert_eq!(reset.take(u64::MAX, 2_000, (61, 61)), Some(HashSet::from([11])));
     }
 
     #[test]
     fn continuous_releases_cannot_postpone_a_ready_layout_or_shorten_grace() {
         let mut reset = ResetViews::default();
-        reset.enqueue([1], 10);
+        reset.enqueue([1], 10, 1_000);
         for frame in 11..=13 {
-            reset.enqueue_loose([frame], LOOSE_LEAST, frame);
+            reset.enqueue_loose([frame], LOOSE_LEAST, frame, 1_000 + (frame - 10) * 16);
         }
-        assert_eq!(reset.take(13, (4, 4)), Some(HashSet::from([1])));
-        reset.retry(HashSet::from([1]), 13, 0);
-        assert!(reset.take(15, (4, 4)).is_none());
-        assert!(reset.take(16, (5, 4)).is_none());
-        assert_eq!(reset.take(16, (5, 5)), Some(HashSet::from([1, 11, 12, 13])));
+        assert_eq!(reset.take(13, 1_048, (4, 4)), Some(HashSet::from([1])));
+        reset.retry(HashSet::from([1]), 13, 1_048, 0);
+        assert!(reset.take(15, 1_064, (4, 4)).is_none());
+        assert!(reset.take(16, 1_080, (5, 4)).is_none());
+        assert_eq!(reset.take(16, 1_080, (5, 5)), Some(HashSet::from([1, 11, 12, 13])));
     }
 
     #[test]
-    fn slots_left_for_another_try_wait_longer_each_time() {
+    fn slots_left_for_another_try_follow_look_delays_ms_schedule() {
         let mut reset = ResetViews::default();
-        reset.enqueue([1], 0);
+        reset.enqueue([1], 0, 1_000);
         let mut frame = 3;
-        for wait in [3, 6, 12, 24, 48, 96, 96, 96] {
-            let keys = reset.drained(frame, (5, 5)).unwrap();
-            reset.retry(keys, frame, 0);
-            reset.enqueue([2], frame);
-            assert!(reset.take(frame + wait - 1, (5, 5)).is_none());
-            frame += wait;
+        let mut now_ms = 1_050;
+        for &delay_ms in LOOK_DELAYS_MS {
+            let keys = reset.drained(frame, now_ms, (5, 5)).unwrap();
+            reset.retry(keys, frame, now_ms, 0);
+            assert!(reset.take(frame + 1, now_ms + delay_ms - 1, (5, 5)).is_none(), "early at {delay_ms} ms");
+            frame += 1;
+            now_ms += delay_ms;
         }
-        assert_eq!(reset.drained(frame, (5, 5)), Some(HashSet::from([1, 2])));
-        reset.enqueue([3], frame + 200);
-        assert_eq!(reset.drained(frame + 203, (6, 6)), Some(HashSet::from([3])));
-        assert_eq!(reset.interval, 3);
+        // Final (LOOKS-th) attempt succeeds and parks afterwards if still unresolved.
+        assert_eq!(reset.drained(frame, now_ms, (5, 5)), Some(HashSet::from([1])));
+        // After a > 45 s quiet period, a fresh batch resets to the fast start.
+        reset.enqueue([3], frame + 200, now_ms + 50_000);
+        assert_eq!(reset.drained(frame + 203, now_ms + 50_050, (6, 6)), Some(HashSet::from([3])));
+        assert_eq!(reset.without_clear, 1);
     }
 
     #[test]
     fn fruitless_drains_park_keys_until_the_next_real_batch() {
         for loose in [false, true] {
             let mut reset = ResetViews::default();
-            reset.enqueue([1], 0);
-            for attempt in 1..=8 {
+            reset.enqueue([1], 0, 1_000);
+            let mut now_ms = 1_050;
+            for attempt in 1..=LOOKS {
                 let frame = reset.after;
-                let keys = reset.drained(frame, (5, 5)).unwrap();
-                reset.retry(keys, frame, 0);
-                assert_eq!(reset.after == 0, attempt == 8);
+                now_ms = now_ms.max(reset.after_ms);
+                let keys = reset.drained(frame, now_ms, (5, 5)).unwrap();
+                reset.retry(keys, frame, now_ms, 0);
+                assert_eq!(reset.after == 0, attempt == LOOKS);
             }
-            let later = reset.last_drain.unwrap() + 200;
+            let later_frame = 500;
+            let later_ms = now_ms + 60_000;
             // A delayed inspection and a duplicate release cannot rearm it.
-            reset.retry(HashSet::from([1]), later, 0);
-            reset.enqueue([1], later);
+            reset.retry(HashSet::from([1]), later_frame, later_ms, 0);
+            reset.enqueue([1], later_frame, later_ms);
             assert_eq!(reset.after, 0);
-            assert!(reset.take(later, (5, 5)).is_none());
+            assert!(reset.take(later_frame, later_ms, (5, 5)).is_none());
             assert_eq!(reset.keys, HashSet::from([1]));
             if loose {
-                reset.enqueue_loose([2], LOOSE_LEAST, later);
+                reset.enqueue_loose([2], LOOSE_LEAST, later_frame, later_ms);
             } else {
-                reset.enqueue([2], later);
+                reset.enqueue([2], later_frame, later_ms);
             }
-            assert_eq!(reset.after, later + 3);
-            assert_eq!(reset.drained(later + 3, (6, 6)), Some(HashSet::from([1, 2])));
+            assert_eq!(reset.after, later_frame + 3);
+            assert_eq!(reset.drained(later_frame + 3, later_ms + 50, (6, 6)), Some(HashSet::from([1, 2])));
         }
     }
 
     #[test]
-    fn a_clear_restarts_the_attempt_count_and_a_late_frame_keeps_backoff() {
+    fn a_clear_restarts_the_fast_look_schedule() {
         let mut reset = ResetViews::default();
-        reset.enqueue([1, 2], 0);
-        for _ in 0..7 {
+        reset.enqueue([1, 2], 0, 1_000);
+        let mut now_ms = 1_050;
+        for _ in 0..5 {
             let frame = reset.after;
-            let keys = reset.drained(frame, (5, 5)).unwrap();
-            reset.retry(keys, frame, 0);
+            now_ms = now_ms.max(reset.after_ms);
+            let keys = reset.drained(frame, now_ms, (5, 5)).unwrap();
+            reset.retry(keys, frame, now_ms, 0);
         }
-        let late = reset.after + 1;
-        assert_eq!(reset.drained(late, (5, 5)), Some(HashSet::from([1, 2])));
-        reset.retry(HashSet::from([2]), late, 1);
-        assert_eq!(reset.after, late + 96);
-        assert_eq!(reset.without_clear, 0);
-        assert!(reset.drained(late + 96, (6, 5)).is_none());
-        assert_eq!(reset.after, late + 192);
+        let frame = reset.after + 1;
+        now_ms = now_ms.max(reset.after_ms);
+        assert_eq!(reset.drained(frame, now_ms, (5, 5)), Some(HashSet::from([1, 2])));
+        // Clearing at least one slot restarts at 100 ms (`LOOK_DELAYS_MS[0]`).
+        reset.retry(HashSet::from([2]), frame, now_ms, 1);
         assert_eq!(reset.without_clear, 1);
+        assert_eq!(reset.after_ms, now_ms + LOOK_DELAYS_MS[0]);
+        assert!(reset.drained(frame + 1, now_ms + LOOK_DELAYS_MS[0], (6, 5)).is_none());
+        assert_eq!(reset.without_clear, 2);
+        assert_eq!(reset.after_ms, now_ms + LOOK_DELAYS_MS[0] + LOOK_DELAYS_MS[1]);
     }
 
     #[test]
     fn drains_back_off_even_when_new_batches_or_incomplete_fences_race_the_walk() {
         let mut reset = ResetViews::default();
-        reset.enqueue([1], 0);
-        assert!(reset.drained(3, (6, 5)).is_none());
-        assert_eq!(reset.after, 6);
-        reset.enqueue([2], 6);
-        assert!(reset.drained(6, (6, 6)).is_none());
-        assert_eq!(reset.after, 12);
-        assert_eq!(reset.drained(12, (6, 6)), Some(HashSet::from([1, 2])));
-        reset.enqueue_loose([3], LOOSE_LEAST, 13);
-        assert_eq!(reset.after, 24);
-        assert!(reset.drained(24, (6, 6)).is_some());
-        reset.enqueue_loose([4], LOOSE_LEAST, 24);
-        assert_eq!(reset.after, 48);
+        reset.enqueue([1], 0, 1_000);
+        assert!(reset.drained(3, 1_050, (6, 5)).is_none());
+        assert_eq!(reset.after_ms, 1_050 + LOOK_DELAYS_MS[0]);
+        reset.enqueue([2], 4, 1_066);
+        assert!(reset.drained(6, 1_080, (6, 6)).is_none());
+        assert_eq!(reset.after_ms, 1_080 + LOOK_DELAYS_MS[0]);
+        assert_eq!(reset.drained(7, 1_080 + LOOK_DELAYS_MS[0], (6, 6)), Some(HashSet::from([1, 2])));
     }
 
     #[test]
     fn targets_outside_a_layout_wait_until_they_are_worth_a_clearing() {
         let mut reset = ResetViews::default();
-        reset.enqueue_loose([1, 2], LOOSE_LEAST - 1, 10);
+        reset.enqueue_loose([1, 2], LOOSE_LEAST - 1, 10, 1_000);
         assert_eq!(reset.after, 0);
-        assert!(reset.take(20, (50, 50)).is_none());
-        reset.enqueue_loose([3], 1, 30);
+        assert!(reset.take(20, 1_200, (50, 50)).is_none());
+        reset.enqueue_loose([3], 1, 30, 1_300);
         // The rest of the same reset goes along, after its own grace.
-        reset.enqueue_loose([4], 1, 30);
-        assert!(reset.take(32, (70, 70)).is_none());
-        assert_eq!(reset.take(33, (70, 70)), Some(HashSet::from([1, 2, 3, 4])));
+        reset.enqueue_loose([4], 1, 30, 1_300);
+        assert!(reset.take(32, 1_332, (70, 70)).is_none());
+        assert_eq!(reset.take(33, 1_348, (70, 70)), Some(HashSet::from([1, 2, 3, 4])));
         assert_eq!((reset.after, reset.loose_bytes), (0, 0));
         // A layout's clearing takes them too.
-        reset.enqueue_loose([5], 1, 40);
-        reset.enqueue([7], 41);
-        let keys = reset.take(44, (80, 80)).unwrap();
+        reset.enqueue_loose([5], 1, 40, 1_400);
+        reset.enqueue([7], 41, 1_416);
+        let keys = reset.take(44, 1_464, (80, 80)).unwrap();
         assert_eq!(keys, HashSet::from([5, 7]));
         assert_eq!(reset.loose_bytes, 0);
         // One let go while slots wait for another try does not hurry it.
-        reset.retry(keys, 44, 0);
-        reset.enqueue_loose([6], 1, 45);
-        assert_eq!(reset.take(47, (90, 90)), Some(HashSet::from([5, 7])));
+        reset.retry(keys, 44, 1_464, 0);
+        reset.enqueue_loose([6], 1, 45, 1_480);
+        assert_eq!(reset.take(47, 1_512, (90, 90)), Some(HashSet::from([5, 7])));
         assert_eq!(reset.loose, HashSet::from([6]));
     }
 
@@ -2440,18 +2554,18 @@ mod reset_tests {
         s.add_member(0, member, true);
         s.publish(layout(7, 1));
         assert_eq!(s.members[&0].layout, Some(7));
-        s.release_views(7, vec![42, 42], 9);
-        s.prune(1, &[(0, PAGE)], 10, true, &mut retired);
+        s.release_views(7, vec![42, 42], 9, 1_000);
+        s.prune(1, &[(0, PAGE)], 10, 1_016, true, &mut retired);
         assert!(retired.is_empty() && s.reset.keys.is_empty());
-        s.prune(1, &[(0, PAGE - 1)], 11, true, &mut retired);
+        s.prune(1, &[(0, PAGE - 1)], 11, 1_032, true, &mut retired);
         assert_eq!(retired.len(), 1);
         assert!(s.layouts.is_empty());
-        assert_eq!(s.reset.take(14, (30, 30)), Some(HashSet::from([42])));
+        assert_eq!(s.reset.take(14, 1_080, (30, 30)), Some(HashSet::from([42])));
         let id = s.remove_member(17, 0).unwrap();
         assert!(s.remove_member(17, 0).is_none());
-        s.release_views(id, vec![43], 15);
-        assert!(s.reset.take(17, (35, 35)).is_none());
-        assert_eq!(s.reset.take(18, (35, 35)), Some(HashSet::from([43])));
+        s.release_views(id, vec![43], 15, 1_096);
+        assert!(s.reset.take(17, 1_128, (35, 35)).is_none());
+        assert_eq!(s.reset.take(18, 1_144, (35, 35)), Some(HashSet::from([43])));
     }
 
     #[test]
@@ -2464,14 +2578,14 @@ mod reset_tests {
         assert_eq!(s.members[&0].object, 11);
         // STATE is unlocked for descriptor lookup. Even the address and
         // placement of a newly published layout can match the old ones.
-        s.prune(1, &[], 7, true, &mut Vec::new());
+        s.prune(1, &[], 7, 1_000, true, &mut Vec::new());
         s.layouts.push(layout(2, 1));
         s.add_member(0, member_of(12, 2), true);
-        s.release_views(id, vec![100], 8);
+        s.release_views(id, vec![100], 8, 1_016);
         assert_eq!(s.remove_member(11, 0), Some(1));
         assert!(s.remove_member(11, 0).is_none());
         assert_eq!(s.remove_member(12, 0), Some(2));
-        s.release_views(2, vec![200], 9);
+        s.release_views(2, vec![200], 9, 1_032);
         assert_eq!(s.layouts[0].released, HashSet::from([200]));
         assert_eq!(s.reset.keys, HashSet::from([100]));
         assert!(s.late.is_empty());
@@ -2485,7 +2599,7 @@ mod reset_tests {
                 s.layouts.push(layout(i, 1));
                 s.add_member(0, member_of(1, i), track);
                 s.add_member(0, member_of(2, i), track);
-                s.prune(2, &[(0, PAGE)], i, track, &mut Vec::new());
+                s.prune(2, &[(0, PAGE)], i, 1_000 + i * 16, track, &mut Vec::new());
                 assert_eq!(s.late.len(), if track { 2 } else { 0 });
                 for object in [1, 2] {
                     assert_eq!(s.remove_member(object, 0), track.then_some(i));

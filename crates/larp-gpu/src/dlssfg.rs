@@ -1590,6 +1590,46 @@ fn dlss_window(was_focused: &AtomicBool, minimized: bool, focused: bool) -> Dlss
     }
 }
 
+/// 3-slot window-sized premultiplied SDR UI ring for Streamline `BUFFER_UI_COLOR_AND_ALPHA (23)`.
+/// Scales 4K UI planes down to non-4K (1080p/1440p) windows cleanly so DLSS-G UI recomposition
+/// never falls back to error-prone backbuffer differencing.
+/// Adapted from Larp More Better v0.9.1 (`hudless.rs`, `8e9044a`, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE).
+struct UiRing {
+    size: [u32; 2],
+    format: i32,
+    textures: Vec<Arc<ID3D12Resource>>,
+    next: usize,
+}
+// SAFETY: D3D12 resources are free-threaded; slots are guarded by `Arc::strong_count == 1`.
+unsafe impl Send for UiRing {}
+
+const UI_RING_COUNT: usize = 3;
+
+fn ui_alpha_for(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn ui_alpha_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = ui_alpha_for(std::env::var("LARP_FG_UI_ALPHA").ok().as_deref());
+        tracing::info!(ui_alpha = on, "DLSS frame generation: UI color+alpha tagging (LARP_FG_UI_ALPHA)");
+        on
+    })
+}
+
+fn is_premultiplied_ui(hdr: bool, planes: usize, viewed: DXGI_FORMAT) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+    !hdr && planes == 1 && matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+fn is_plain_ui_desc(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1608,6 +1648,7 @@ struct Presenting {
     warp_field: Option<crate::framewarp::field::Field>,
     field_refused: bool,
     stretched: Option<(ID3D12Resource, [u32; 2], i32)>,
+    ui: Option<UiRing>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// FSR 2x queues exactly one real picture per successful generated call.
@@ -1650,6 +1691,7 @@ impl Presenting {
             warp_field: None,
             field_refused: false,
             stretched: None,
+            ui: None,
             retiring: Vec::new(),
             waiting: None,
             cadence: Cadence::default(),
@@ -1713,6 +1755,7 @@ impl Presenting {
         self.car = None;
         self.warp_field = None;
         self.stretched = None;
+        self.ui = None;
     }
 
     fn resize_ready(&mut self, done: Finished) {
@@ -2358,7 +2401,7 @@ pub(crate) fn present(
         let mut dlss = time_hitch(HITCH_FG_LOCK, || held(&SL_SIDE));
         if let Some(side) = dlss.as_mut()
             && (!side.lists.is_empty() || !side.retiring.is_empty() || side.pictures.is_some()
-                || side.stretched.is_some() || side.warp_field.is_some())
+                || side.stretched.is_some() || side.warp_field.is_some() || side.ui.is_some())
             && let Some(lists) = take_stopped_lists(side.reap(), side.sent, &mut side.lists)
         {
             side.release_images();
@@ -2804,6 +2847,38 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+/// Picks a free `window`-sized `ALLOW_RENDER_TARGET` UI texture from the 3-slot ring
+/// for Streamline `BUFFER_UI_COLOR_AND_ALPHA (23)`, retiring old rings on size/format changes.
+fn sl_ui_target(side: &mut Presenting, window: [u32; 2], viewed: DXGI_FORMAT) -> Option<Arc<ID3D12Resource>> {
+    let needs_new = side.ui.as_ref().is_none_or(|r| r.size != window || r.format != viewed.0);
+    if needs_new {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(window[0]),
+            Height: window[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: viewed,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let textures = (0..UI_RING_COUNT)
+            .map(|_| texture(&desc, PICTURE_REST).map(Arc::new))
+            .collect::<Option<Vec<_>>>()?;
+        if let Some(old) = side.ui.replace(UiRing { size: window, format: viewed.0, textures, next: 0 }) {
+            side.retire(Box::new(old));
+        }
+    }
+    let ring = side.ui.as_mut()?;
+    let from = ring.next;
+    ring.next = ring.next.wrapping_add(1);
+    (0..ring.textures.len())
+        .map(|i| &ring.textures[(from + i) % ring.textures.len()])
+        .find(|t| Arc::strong_count(t) == 1)
+        .cloned()
+}
+
 // A field describes this frame's warp only. An unsuccessful warp can still
 // have recorded GPU work, but its output must never reach either picture.
 fn use_warped_picture(path: Option<crate::framewarp::WarpPath>, warped: bool, recorded: bool) -> bool {
@@ -2971,10 +3046,26 @@ fn streamline_frame(
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
+    // Premultiplied SDR single-plane UI candidate for Streamline UI recomposition.
+    // At 1080p/1440p the title still renders UI at 4K; scaling it into a `window`-sized
+    // target preserves crisp HUD recomposition without backbuffer differencing artifacts.
+    let ui_candidate = if ui_alpha_enabled() && let Some(&(plane, viewed)) = over.first()
+        && is_premultiplied_ui(crate::hdr::hdr_active(), over.len(), viewed)
+    {
+        let (desc, _) = describe(&plane.texture);
+        is_plain_ui_desc(&desc).then_some((plane, viewed, desc))
+    } else {
+        None
+    };
     // Both the copied and stretched HUD-less pictures use the swap-chain
     // format. The copy descriptions are ordered depth, then motion vectors.
     let [depth, vectors] = &inputs.copies.made_for;
-    let formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
+    let mut formats = crate::streamline::normalize_dlssg_formats(
+        format,
+        vectors.Format,
+        depth.Format,
+        ui_candidate.map(|(_, viewed, _)| viewed),
+    );
     let at = Instant::now();
     let mut usual = None;
     let previous = earlier.as_ref().filter(|old| {
@@ -3021,6 +3112,8 @@ fn streamline_frame(
     } else {
         sl_stretched(p, window, format)
     };
+    let ui_target: Option<Arc<ID3D12Resource>> = ui_candidate.and_then(|(_, viewed, _)| sl_ui_target(p, window, viewed));
+    let mut ui_recorded = false;
     let stretch = size != window;
     let has_ui_plane = !over.is_empty();
     let mut tagged = false;
@@ -3107,6 +3200,34 @@ fn streamline_frame(
                     }
                 }
             }
+            if let (Some((plane, viewed, desc)), Some(ui_tex)) = (ui_candidate, &ui_target) {
+                if [desc.Width as u32, desc.Height] == window {
+                    let (read, unread) = crate::barriers::bracket(plane, crate::barriers::ACCESS_COPY_SOURCE);
+                    crate::barriers::record_textures(list, &read);
+                    list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(ui_tex.as_ref(), &plane.texture);
+                    list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                    crate::barriers::record_textures(list, &unread);
+                    ui_recorded = true;
+                } else {
+                    let (read, unread) = crate::barriers::bracket(plane, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    crate::barriers::record_textures(list, &read);
+                    list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    list.ClearRenderTargetView(host.rtv(0, Some(ui_tex.as_ref()), None), &[0.0; 4], None);
+                    ui_recorded = crate::planes::record(
+                        host,
+                        list,
+                        ui_tex.as_ref(),
+                        window,
+                        viewed,
+                        &plane.texture,
+                        viewed,
+                        crate::planes::Layer::Overlay,
+                    );
+                    list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                    crate::barriers::record_textures(list, &unread);
+                }
+            }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
@@ -3127,6 +3248,11 @@ fn streamline_frame(
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
             }),
+            ui_target.as_ref().filter(|_| ui_recorded).map(|ui_tex| crate::streamline::Tag {
+                texture: ui_tex.as_ref(),
+                state: PICTURE_REST.0 as u32,
+                extent: extent(window[0], window[1]),
+            }),
             field.as_ref().filter(|_| field_recorded).map(|f| crate::streamline::Tag {
                 texture: &f.texture,
                 state: crate::framewarp::field::REST.0 as u32,
@@ -3139,7 +3265,10 @@ fn streamline_frame(
     });
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
-    p.retire(Box::new((hudless, inputs.copies.clone())));
+    if !ui_recorded {
+        formats = formats.without_ui();
+    }
+    p.retire(Box::new((hudless, ui_target, inputs.copies.clone())));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {
@@ -3227,6 +3356,7 @@ fn streamline_frame(
                 presented_each = presented,
                 most_generated = most,
                 hudless = has_hudless,
+                ui_recomp = ui_recorded,
                 "DLSS frame generation: running"
             );
         }
@@ -4274,6 +4404,42 @@ mod tests {
         assert!(should_rearm_on_focus(true, Some((0, 0, 3))));
         assert!(should_rearm_on_focus(true, Some((2, 4, 3))));
         assert!(should_rearm_on_focus(true, None));
+    }
+
+    #[test]
+    fn ui_alpha_eligibility_requires_single_sdr_premultiplied_plane_and_respects_kill_switch() {
+        use super::{is_plain_ui_desc, is_premultiplied_ui, ui_alpha_for};
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_SAMPLE_DESC,
+        };
+        assert!(ui_alpha_for(None));
+        assert!(ui_alpha_for(Some("")));
+        assert!(ui_alpha_for(Some("1")));
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!ui_alpha_for(Some(off)), "{off}");
+        }
+        assert!(is_premultiplied_ui(false, 1, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(is_premultiplied_ui(false, 1, DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(!is_premultiplied_ui(true, 1, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_premultiplied_ui(false, 0, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_premultiplied_ui(false, 2, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_premultiplied_ui(false, 1, DXGI_FORMAT_R16G16B16A16_FLOAT));
+
+        let plain = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 3840,
+            Height: 2160,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(is_plain_ui_desc(&plain));
+        assert!(!is_plain_ui_desc(&D3D12_RESOURCE_DESC { MipLevels: 2, ..plain }));
+        assert!(!is_plain_ui_desc(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..plain }));
+        assert!(!is_plain_ui_desc(&D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..plain }));
     }
 }
 

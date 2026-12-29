@@ -7418,6 +7418,7 @@ mod beside {
     const DONE: u8 = 2;
     const DONE_EMPTY: u8 = DONE | TURN;
     /// Async compute kind bits used by the lighting phase (`0x15B_4AA0`).
+    #[allow(dead_code)]
     const LIGHTING_KINDS: u32 = 0x820C;
     /// Retail `0x43C_42DC: call 0x4E9_B630` (`unlock(queue_mutex)`), required by the retry loop.
     const UNLOCK_SITE: ByteCheck = ByteCheck {
@@ -7634,7 +7635,8 @@ mod beside {
         /// True while the engine's active kind masks include any bit used by
         /// the lighting phase (`0x15B_4AA0`, kinds `0x820C`).
         pub(super) fn lighting_uses_second_context(&self) -> bool {
-            self.on() && (self.in_use() & LIGHTING_KINDS) != 0
+            let mask = crate::async_lend::effective_lighting_kinds(crate::async_lend::is_surgical_k4_active());
+            self.on() && (self.in_use() & mask) != 0
         }
 
         /// Canonical engine phase function RVA for `phase`, mapping VODKA's
@@ -7663,7 +7665,11 @@ mod beside {
             let job = unsafe { self.phase_function(phase) };
             let uses = self.table.uses;
             match uses.binary_search_by_key(&job, |u| u.0) {
-                Ok(k) => uses[k].1 & self.in_use() != 0,
+                Ok(k) => {
+                    crate::async_lend::effective_uses(job, uses[k].1, crate::async_lend::is_surgical_k4_active())
+                        & self.in_use()
+                        != 0
+                }
                 Err(_) => self.table.drawing.binary_search(&job).is_err(),
             }
         }
@@ -7888,7 +7894,7 @@ mod beside {
         // SAFETY: engine's two zero-arg predicate functions.
         let [structures, rays] = [goes_to(b.base, &b.table.structures), b.base + b.table.rays]
             .map(|at| unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(at) }());
-        structures & rays
+        crate::async_lend::structures_beside_guard(structures, rays, thread_block(), b.table.second)
     }
 
     unsafe fn has_none(table: &subrender::Beside, block: usize) -> bool {
@@ -7921,6 +7927,7 @@ mod beside {
             if second == 0 {
                 tracing::warn!("subrender beside: no context created for async compute; disabling switch");
                 put_at(b.switch, 0u8);
+                crate::async_lend::on_context_create_failed();
                 return 0;
             }
             let first = get_at::<usize>(second + b.table.pair);
@@ -7942,7 +7949,7 @@ mod beside {
         table: &'static subrender::Beside,
         base: usize,
         threads: usize,
-        may: Vec<u32>,
+        mut may: Vec<u32>,
     ) -> Result<u32, String> {
         let contexts = left(table.contexts, threads);
         if contexts == 0 {
@@ -7953,6 +7960,24 @@ mod beside {
         }
         if may.is_empty() {
             return Err("no kinds selected".into());
+        }
+        let explicit_env = std::env::var_os("LARP_BESIDE").is_some()
+            || std::env::var_os("LARP_PC_BESIDE").is_some();
+        let mut want_k4 = crate::async_lend::resolve_surgical_k4_plan(
+            &mut may,
+            explicit_env,
+            crate::async_lend::surgical_k4_enabled(),
+            table.all_kinds,
+        );
+        if want_k4 {
+            // SAFETY: mapped image at `base`, before any title thread starts.
+            if let Err(why) = unsafe { crate::async_lend::verify_surgical_k4_sites(base) } {
+                tracing::warn!("{why}; stripping KIND_04 and falling back cleanly");
+                for k in &mut may {
+                    *k &= !crate::async_lend::KIND_04;
+                }
+                want_k4 = false;
+            }
         }
 
         // Pre-verify every site before touching any instruction so a mismatch
@@ -8009,6 +8034,18 @@ mod beside {
             .map_err(|e| format!("at +{:#x}: {e}", table.handed.rva))?;
         // `nop word [rax + rax]`: a thread without a second context is fine.
         patch(&table.without, &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00])?;
+
+        if want_k4 {
+            // SAFETY: all sites pre-verified above; no title thread runs yet.
+            unsafe {
+                crate::async_lend::install_surgical_k4(
+                    base,
+                    base + table.kinds,
+                    base + table.switch,
+                    table.second,
+                )?;
+            }
+        }
 
         let _ = BESIDE.set(Beside {
             table,

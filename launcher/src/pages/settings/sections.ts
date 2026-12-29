@@ -73,4 +73,7 @@ export const startOnly = new Set([
   'resolution', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
   'heat_haze', 'reflection_quality', 'rt_local_shadows', 'enabled', 'prompts', 'texture_sharpness',
   'anisotropic_filtering', 'full_reflections', 'raw_reflections', 'shadow_smoothing',
+  'async_compute_enabled', 'hair_gpu_memory_budget', 'map_msaa', 'rt_directional_shadows',
+  'rt_dynamic_shadows', 'rt_lod_light_shadows', 'tessellation', 'texture_quality',
+  'transfer_queues_enabled', 'tree_tessellation_enabled', 'vrs_enabled', 'water_tessellation_quality',
 ])

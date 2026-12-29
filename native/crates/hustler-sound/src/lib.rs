@@ -21,6 +21,7 @@ macro_rules! once {
     }};
 }
 
+mod cmd_ring;
 mod counts;
 mod crew;
 mod endpoint;
@@ -93,12 +94,22 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     // SAFETY: by contract.
     let count = unsafe { program::install(base) }?;
     tracing::info!("sound: {count} places of the game's program are ours");
+    // SAFETY: by contract; program is mapped at `base` and nothing of it runs yet.
+    unsafe { cmd_ring::start(base) }?;
     Ok(())
 }
 
 /// What happened since it was asked last, for the log, every ten seconds or so.
 pub fn line() -> String {
-    SOUND.get().map_or_else(|| "sound: not installed".into(), |sound| sound.counts.line())
+    let Some(sound) = SOUND.get() else {
+        return "sound: not installed".into();
+    };
+    let mut out = sound.counts.line();
+    if let Some(ring) = cmd_ring::line_suffix() {
+        out.push_str(" | ");
+        out.push_str(&ring);
+    }
+    out
 }
 
 /// Runs ours where the engine called: nothing may unwind into it.

@@ -1347,7 +1347,7 @@ void comp_main()
             float _3772 = 1.0f;
             float3 _3773_xyz = 0.0f.xxx;
             bool in_csh = !((abs(_3723) > 1.0f) || (abs(_3725) > 1.0f));
-            if (in_csh)
+            [branch] if (in_csh)
             {
                 // Issue t_2048 and retire _3723/_3725 immediately into scalar _3772 (-1 VGPR).
                 _3773_xyz = t_2048.SampleLevel(samp0, float2(_3720, _3721), 1.0f).xyz;

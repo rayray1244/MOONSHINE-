@@ -2072,6 +2072,34 @@ fn record_wait(list: &HostList, _wait: Wait, global: Global) {
     record(&list.list7, &[global], &[]);
 }
 
+/// Records a compute-to-compute UAV global barrier on `list`.
+/// Adapted from Larp More Better v0.9.1 (8e9044a), GPL-3.0-or-later.
+#[allow(dead_code)]
+pub(crate) fn compute_uav(list: &HostList) {
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    let global = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+    };
+    let global = if list.compute { sanitize_compute_global(&global) } else { global };
+    record(&list.list7, &[global], &[]);
+}
+
+/// Publishes compute UAV writes so later shader stages can read or write them without a title barrier.
+/// Adapted from Larp More Better v0.9.1 (8e9044a), GPL-3.0-or-later.
+#[allow(dead_code)]
+pub(crate) fn publish_compute_writes(list: &HostList) {
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    let global = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+    };
+    let global = if list.compute { sanitize_compute_global(&global) } else { global };
+    record(&list.list7, &[global], &[]);
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {

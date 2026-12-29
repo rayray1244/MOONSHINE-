@@ -1,5 +1,4 @@
-# 1-DWORD descriptor-table UAVs for c7feccae4e01e454 (u_reg table_root_slot entry shape)
-# Contiguous u0..u9 space2 -> 1-DWORD bundle (all 10 UAVs are textures, ZERO raw UAVs).
+# u register, table root, entry, shape
 0 1 11 tex3d
 1 1 12 tex3d
 2 1 13 tex2d

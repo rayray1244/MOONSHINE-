@@ -201,14 +201,24 @@ pub(crate) fn preset() -> u32 {
     })
 }
 
+/// Marks pool members created by the title's reflection texture factory (`0x131a270`)
+/// so they receive dedicated VRAM on the very first pool layout when Ray Reconstruction
+/// or raw reflections are active.
+/// Adapted from Larp More Better v0.9.1 (8e9044a, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE).
+pub fn reflection_allocation<T>(allocate: impl FnOnce() -> T) -> T {
+    crate::poolheap::reflection_allocation(allocate)
+}
+
 /// Return the chosen hint and the driver release if it forced a downgrade.
+/// Defaults to Preset E (`5`) to avoid Preset F night-lighting flicker (Larp More Better v0.9.1,
+/// 8e9044a, GPL-3.0-or-later); explicit Preset F (`6`) requires NVIDIA driver >= 580.00.
 /// Wine's emulated NVAPI release cannot establish support for the Windows model.
 fn preset_for(raw: &str, wine: bool, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>) {
     let trimmed = raw.trim().to_ascii_lowercase();
     let requested = match trimmed.as_str() {
         "d" | "4" => 4,
-        "e" | "5" => PRESET_E,
-        "f" | "6" | "auto" | "" => PRESET_F,
+        "e" | "5" | "auto" | "" => PRESET_E,
+        "f" | "6" => PRESET_F,
         // NGX 310.9.16 removed A–C. G–O are reserved, including SR presets.
         _ => return (0, None),
     };
@@ -1197,23 +1207,26 @@ mod tests {
     }
 
     #[test]
-    fn rr_preset_f_requires_580_on_known_native_drivers() {
-        for raw in ["", " F "] {
+    fn rr_preset_defaults_to_e_and_gates_f_on_580_native_drivers() {
+        for raw in ["", "auto", " AUTO ", "e", "E", "5"] {
+            assert_eq!(preset_for(raw, false, || panic!("no probe needed")), (PRESET_E, None));
+        }
+        for raw in [" F ", "f", "6"] {
             for version in [57216, 57999] {
-                assert_eq!(preset_for(raw, false, || Some(version)), (5, Some(version)));
+                assert_eq!(preset_for(raw, false, || Some(version)), (PRESET_E, Some(version)));
             }
             for version in [58000, 58001, 61088] {
-                assert_eq!(preset_for(raw, false, || Some(version)), (6, None));
+                assert_eq!(preset_for(raw, false, || Some(version)), (PRESET_F, None));
             }
         }
-        for (raw, hint) in [("default", 0), ("d", 4), ("E", 5), ("k", 0), ("A", 0), ("g", 0), ("4", 4)] {
+        for (raw, hint) in [("default", 0), ("d", 4), ("k", 0), ("A", 0), ("g", 0), ("4", 4)] {
             assert_eq!(preset_for(raw, false, || panic!("no probe needed")), (hint, None));
         }
     }
 
     #[test]
-    fn rr_unknown_driver_and_vkd3d_keep_preset_f_and_respect_explicit_default() {
-        for (raw, hint) in [("", 6), ("default", 0), ("f", 6)] {
+    fn rr_unknown_driver_and_vkd3d_keep_explicit_preset_f_and_default_to_e() {
+        for (raw, hint) in [("", PRESET_E), ("auto", PRESET_E), ("default", 0), ("f", PRESET_F)] {
             assert_eq!(preset_for(raw, false, || None), (hint, None));
             assert_eq!(preset_for(raw, false, || Some(0)), (hint, None));
             assert_eq!(preset_for(raw, true, || panic!("emulated NVAPI")), (hint, None));

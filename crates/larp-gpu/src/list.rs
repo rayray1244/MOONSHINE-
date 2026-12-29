@@ -544,6 +544,104 @@ fn spare_list(compute: bool) -> Option<Box<crate::host::HostList>> {
         .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()).map(Box::new))
 }
 
+// Batched `recycle` (`LARP_OPT_LIST_REUSE`) and aliasing-barrier `open_picks`
+// tracking adapted from Larp More Better v0.9.1 (commit `8e9044a`), distributed
+// under the GNU General Public License v3.0 or later (see `ATTRIBUTION.md` and
+// `LICENSE`).
+thread_local! {
+    static RECYCLE_SCRATCH: std::cell::Cell<(
+        Vec<Box<crate::draw::State>>,
+        Vec<(Box<crate::host::HostList>, u64, u64, usize)>,
+    )> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+/// Pushes a batch of already-cleared draw states into [`SPARE_STATES`] under
+/// one lock acquisition, dropping any overflow off-lock.
+fn keep_spare_states_batch(states: &mut Vec<Box<crate::draw::State>>) {
+    if states.is_empty() {
+        return;
+    }
+    let mut drain = states.drain(..);
+    {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.len() < SPARE_STATES_MOST {
+            let Some(state) = drain.next() else {
+                break;
+            };
+            spare.push(state);
+        }
+    }
+    drop(drain);
+}
+
+/// Returns a batch of released host lists to [`IDLE`] under one lock
+/// acquisition, shedding any oversized indirect buffers and dropping overflow
+/// lists strictly off-lock.
+fn return_idle_batch(to_idle: &mut Vec<(Box<crate::host::HostList>, u64, u64, usize)>) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if to_idle.is_empty() {
+        return;
+    }
+    #[allow(clippy::vec_box)]
+    let mut overflow: Vec<Box<crate::host::HostList>> = Vec::new();
+    let mut need_shed: Vec<(Box<crate::host::HostList>, u64, usize)> = Vec::new();
+    let cap = idle_indirect_cap();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for (host, bytes, excess, pool) in to_idle.drain(..) {
+            let kept = idle.lists[0].len() + idle.lists[1].len();
+            if kept < IDLE_MOST.0 && idle.scratch + bytes <= IDLE_MOST.1 {
+                if excess != 0 && over_indirect_cap(idle.indirect[pool], excess, cap) {
+                    need_shed.push((host, bytes, pool));
+                    continue;
+                }
+                idle.lists[pool].push(Idle(host, bytes, excess));
+                if excess != 0 {
+                    idle.indirect[pool] += excess;
+                    IDLE_INDIRECT_BYTES[pool].store(idle.indirect[pool], Relaxed);
+                }
+                idle.scratch += bytes;
+                if kept + 1 == IDLE_MOST.0 {
+                    IDLE_FULL.store(true, Release);
+                }
+            } else {
+                overflow.push(host);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            }
+        }
+    }
+    drop(overflow);
+    if !need_shed.is_empty() {
+        for (host, _, _) in &need_shed {
+            if let Some((buffer, freed)) = host.take_oversized_indirect(INDIRECT_HOT_MIN) {
+                drop(buffer);
+                crate::host::bind_trimmed(freed);
+            }
+        }
+        #[allow(clippy::vec_box)]
+        let mut shed_overflow: Vec<Box<crate::host::HostList>> = Vec::new();
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (host, bytes, pool) in need_shed {
+                let kept = idle.lists[0].len() + idle.lists[1].len();
+                if kept < IDLE_MOST.0 && idle.scratch + bytes <= IDLE_MOST.1 {
+                    idle.lists[pool].push(Idle(host, bytes, 0));
+                    idle.scratch += bytes;
+                    if kept + 1 == IDLE_MOST.0 {
+                        IDLE_FULL.store(true, Release);
+                    }
+                } else {
+                    shed_overflow.push(host);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                }
+            }
+        }
+        drop(shed_overflow);
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
@@ -554,6 +652,59 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     // earlier lists run again. Walk that order once. For partial or
     // reordered submissions an earlier match can be behind the cursor.
     let mut remaining = ran.iter();
+    if crate::renderopt::opt_list_reuse() {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let (mut states, mut to_idle) = RECYCLE_SCRATCH.try_with(|s| s.take()).unwrap_or_default();
+        states.clear();
+        to_idle.clear();
+        let cap = idle_indirect_cap();
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            if let Some(mut state) = _state {
+                state.clear();
+                states.push(state);
+            }
+            drop(host.take_live());
+            drop(_uploads);
+            if !remaining.any(|&index| index == i) && !ran.contains(&i) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                continue;
+            }
+            host.ran.store(true, Relaxed);
+            if let Ok(mut lease) = Arc::try_unwrap(host)
+                && let Some(host_list) = lease.host.take()
+            {
+                crate::descriptor::host::clear_list_view_state(host_list.id());
+                if IDLE_FULL.load(Acquire) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                    continue;
+                }
+                host_list.release();
+                debug_assert!(host_list.released());
+                let bytes = host_list.scratch_kept();
+                let pool = usize::from(host_list.compute);
+                let indirect = host_list.indirect_bytes();
+                let mut excess = if indirect > INDIRECT_HOT_MIN { indirect } else { 0 };
+                if excess != 0 && over_indirect_cap(IDLE_INDIRECT_BYTES[pool].load(Relaxed), excess, cap) {
+                    if let Some((buffer, freed)) = host_list.take_oversized_indirect(INDIRECT_HOT_MIN) {
+                        drop(buffer);
+                        crate::host::bind_trimmed(freed);
+                    }
+                    excess = 0;
+                }
+                to_idle.push((host_list, bytes, excess, pool));
+            }
+        }
+        keep_spare_states_batch(&mut states);
+        return_idle_batch(&mut to_idle);
+        crate::host::Reuse::reuse(&mut states);
+        crate::host::Reuse::reuse(&mut to_idle);
+        if states.capacity() > 0 || to_idle.capacity() > 0 {
+            let _ = RECYCLE_SCRATCH.try_with(|s| s.set((states, to_idle)));
+        }
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
@@ -696,6 +847,7 @@ impl Drop for HostLease {
             return;
         }
         let Some(host) = self.host.take() else { return };
+        crate::descriptor::host::clear_list_view_state(host.id());
         if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -1273,6 +1425,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         (spare, std::mem::take(&mut list.pristine))
     };
     with_state(this, |host, state| {
+        crate::descriptor::host::clear_list_view_state(host.id());
         host.reset_for_recording(spare);
         crate::cardzones::own(host, crate::cardzones::START);
         if pristine {
@@ -1500,6 +1653,10 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
             None
+        }
+        1 => {
+            crate::draw::note_open_picks_on(list);
+            legacy_barrier(b, LegacyOperand::resolve, |operand| operand.hold(list))
         }
         _ => legacy_barrier(b, LegacyOperand::resolve, |operand| operand.hold(list)),
     }
@@ -4235,5 +4392,20 @@ mod lease_tests {
         drop(borrowed);
         assert!(leases.iter().all(|lease| lease.upgrade().is_none()));
         assert!(back.recorded.get_mut().unwrap().taken, "no reset was needed");
+    }
+
+    #[test]
+    fn recycle_batches_cleared_draw_states_up_to_spare_limit() {
+        let mut states: Vec<Box<crate::draw::State>> = (0..4)
+            .map(|_| {
+                let mut s = Box::<crate::draw::State>::default();
+                s.clear();
+                s
+            })
+            .collect();
+        keep_spare_states_batch(&mut states);
+        assert!(states.is_empty());
+        let len = SPARE_STATES.lock().unwrap().len();
+        assert!(len >= 4 && len <= SPARE_STATES_MOST);
     }
 }

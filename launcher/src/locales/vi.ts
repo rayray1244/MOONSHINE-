@@ -2663,4 +2663,12 @@ export default {
   "Reset Progress": "Reset Progress",
   "Achievement progress has been reset.": "Achievement progress has been reset.",
   "Set a Data Directory in Settings first to save toast preferences.": "Set a Data Directory in Settings first to save toast preferences.",
+  "Ultra+": "Siêu cao+",
+  "Ambient lighting quality": "Chất lượng ánh sáng môi trường",
+  "Particle lighting quality": "Chất lượng ánh sáng hạt",
+  "Volumetric ray-march quality": "Chất lượng dò tia thể tích",
+  "Quality of the ambient lighting.": "Chất lượng ánh sáng môi trường.",
+  "Quality of the ray-tracing structures (ultra+ uses full-detail BVH geometry).": "Chất lượng cấu trúc dò tia (ultra+ dùng hình học BVH đầy đủ chi tiết).",
+  "Quality of the lighting of particles.": "Chất lượng ánh sáng hạt.",
+  "Quality of the ray marching of volumetric effects.": "Chất lượng dò tia cho hiệu ứng thể tích.",
 } satisfies Record<string, string>

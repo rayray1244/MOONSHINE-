@@ -574,6 +574,7 @@ extern "system" fn comes(ring: usize, seat: usize) -> usize {
 
 /// In place of the engine's call of a job.
 extern "system" fn record(what: usize) -> u64 {
+    super::char_graph::claim(what);
     // SAFETY: the function this stands in for, with its argument.
     let engines = || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(RECORD.load(Acquire))(what) };
     // SAFETY (both): the engine's record of the job.

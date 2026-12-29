@@ -1,3 +1,6 @@
+// MOONSHINE v0.13.0, 2026-12-29. Unzeroed pooled read-buffer miss allocation and
+// age-tiered proactive VRAM trim store hooks adapted from Larp More Better v0.9.1
+// (8e9044a), GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE.
 //! Streamed mip levels held on the card only, under handles.
 //!
 //! The title's mip streaming kept the address of a range of its memory in a
@@ -634,8 +637,10 @@ impl Memory {
                 None => {
                     POOL_MISSES.fetch_add(1, Relaxed);
                     let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-                    // SAFETY: a layout of non-zero size.
-                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    // SAFETY: a layout of non-zero size. Storage workers write every byte
+                    // of a pooled read buffer (including zeroing any tail via `zero_rest`),
+                    // and `Memory::bytes()` is only read after full non-failing completion.
+                    let at = unsafe { std::alloc::alloc(layout) };
                     if at.is_null() {
                         std::alloc::handle_alloc_error(layout);
                     }
@@ -2811,6 +2816,34 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// Cap on remembered proactively-trimmed names for `made_again` thrash-backoff feedback.
+const TRIMMED_RECENT_CAP: usize = 2048;
+/// Re-creation window (ms) matching `vram_trim::SOON_MS` for thrash-backoff feedback.
+const TRIM_SOON_MS: u64 = 30_000;
+
+/// Lock-free feedback counters drained by `crate::vram_trim`:
+/// `[0] = made_again`, `[1] = back_soon`.
+static TRIM_FEEDBACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn note_trimmed_made_again(trimmed_at: u64, now: u64) {
+    TRIM_FEEDBACK[0].fetch_add(1, Relaxed);
+    let tenths = (now & 0xffff_ffff).saturating_sub(trimmed_at & 0xffff_ffff);
+    if tenths.saturating_mul(100) < TRIM_SOON_MS {
+        TRIM_FEEDBACK[1].fetch_add(1, Relaxed);
+    }
+}
+
+/// One kept mip texture offered to the proactive VRAM trimmer (`crate::vram_trim`).
+#[allow(dead_code)] // Wired by crate::vram_trim
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrimCandidate {
+    pub(crate) key: [u64; 2],
+    pub(crate) used: u64,
+    pub(crate) bytes: u64,
+    pub(crate) held: bool,
+    pub(crate) back: bool,
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -2820,6 +2853,12 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
+    /// Per-name proactive trim metadata: `(kept_moment, back)`.
+    /// Kept in a side table so `Stored` layout stays unchanged for callers.
+    kept_meta: HashMap<Name, (u64, bool)>,
+    /// Recently proactively-trimmed kept textures (`Name -> trimmed_moment`)
+    /// for `made_again` thrash-backoff feedback.
+    trimmed_recent: HashMap<Name, u64>,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
@@ -2865,6 +2904,10 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if let Some(trimmed_at) = self.trimmed_recent.remove(&name) {
+                note_trimmed_made_again(trimmed_at, crate::host::moment());
+                self.trimmed_recent.insert(name, 0);
+            }
             return None;
         };
         if s.key != *key {
@@ -2905,7 +2948,23 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let back = match self.trimmed_recent.remove(&name) {
+            Some(0) => true,
+            Some(trimmed_at) => {
+                note_trimmed_made_again(trimmed_at, crate::host::moment());
+                true
+            }
+            None => false,
+        };
+        if back {
+            self.kept_meta.insert(name, (0, true));
+        } else {
+            self.kept_meta.remove(&name);
+        }
+        self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes },
+        );
         true
     }
 
@@ -2920,10 +2979,13 @@ impl Store {
         }
         let Some(bytes) = s.hosted.bytes() else {
             self.by_name.remove(&name);
+            self.kept_meta.remove(&name);
             return;
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        let back = self.kept_meta.get(&name).is_some_and(|&(_, back)| back);
+        self.kept_meta.insert(name, (crate::host::moment(), back));
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -3012,6 +3074,7 @@ impl Store {
                 return true;
             }
             let s = entry.remove();
+            self.kept_meta.remove(name);
             Self::account_drop(&mut self.kept_bytes, &mut self.going, frame, s.bytes);
             removed.push(s.hosted);
             false
@@ -3023,6 +3086,7 @@ impl Store {
     /// bytes and the reference to retire.
     fn take_oldest(&mut self, frame: u64) -> Option<(u64, Arc<Hosted>)> {
         let (_, name) = self.kept.pop_first()?;
+        self.kept_meta.remove(&name);
         let s = self.by_name.remove(&name)?;
         Self::account_drop(&mut self.kept_bytes, &mut self.going, frame, s.bytes);
         Some((s.bytes, s.hosted))
@@ -3038,6 +3102,114 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
     }
+
+    /// Offers idle kept mip textures eligible for proactive age-tiered eviction (`crate::vram_trim`).
+    #[allow(dead_code)] // Wired by crate::vram_trim
+    fn trim_offer(&self, now: u64, ms: u64, frames: u64, out: &mut Vec<TrimCandidate>) {
+        for (&since, &name) in &self.kept {
+            let Some(s) = self.by_name.get(&name) else { continue };
+            if s.users != 0 || s.bytes == 0 {
+                continue;
+            }
+            let (kept_moment, back) = self.kept_meta.get(&name).copied().unwrap_or((0, false));
+            let tenths = (now & 0xffff_ffff).saturating_sub(kept_moment & 0xffff_ffff);
+            if (now >> 32).saturating_sub(kept_moment >> 32) < frames || tenths.saturating_mul(100) < ms {
+                continue;
+            }
+            let held = Arc::strong_count(&s.hosted) > 1 || !s.hosted.settled();
+            out.push(TrimCandidate {
+                key: [since, s.hosted.heap()],
+                used: kept_moment,
+                bytes: s.bytes,
+                held,
+                back,
+            });
+        }
+    }
+
+    /// Detaches proactively-chosen kept mip textures and records them for `made_again` feedback.
+    /// Caller drops/retires the returned `Arc<Hosted>` strictly outside the `MIPS` lock.
+    #[allow(dead_code)] // Wired by crate::vram_trim
+    fn trim_let_go(&mut self, chosen: &[TrimCandidate], frame: u64, now: u64) -> Vec<(u64, Arc<Hosted>)> {
+        let mut evicted = Vec::new();
+        for c in chosen {
+            let since = c.key[0];
+            let Some(&name) = self.kept.get(&since) else { continue };
+            let kept_moment = self.kept_meta.get(&name).map_or(0, |&(m, _)| m);
+            let eligible = self.by_name.get(&name).is_some_and(|s| {
+                s.users == 0
+                    && s.bytes == c.bytes
+                    && kept_moment == c.used
+                    && Arc::strong_count(&s.hosted) == 1
+                    && s.hosted.settled()
+            });
+            if !eligible {
+                continue;
+            }
+            self.kept.remove(&since);
+            self.kept_meta.remove(&name);
+            if let Some(s) = self.by_name.remove(&name) {
+                Self::account_drop(&mut self.kept_bytes, &mut self.going, frame, s.bytes);
+                if self.trimmed_recent.len() >= TRIMMED_RECENT_CAP {
+                    self.trimmed_recent.clear();
+                }
+                self.trimmed_recent.insert(name, now);
+                evicted.push((s.bytes, s.hosted));
+            }
+        }
+        evicted
+    }
+}
+
+/// Non-blocking candidate scan of idle kept mip textures for `crate::vram_trim`.
+#[allow(dead_code)] // Wired by crate::vram_trim
+pub(crate) fn trim_offer(ms: u64, frames: u64, out: &mut Vec<TrimCandidate>) {
+    let guard = match MIPS.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(m) = guard.as_ref() {
+        m.store.trim_offer(crate::host::moment(), ms, frames, out);
+    }
+}
+
+/// Non-blocking detachment of proactively-chosen kept mip textures for `crate::vram_trim`.
+/// Returned `(bytes, Arc<Hosted>)` pairs must be retired outside all locks.
+#[allow(dead_code)] // Wired by crate::vram_trim
+pub(crate) fn trim_let_go(chosen: &[TrimCandidate]) -> Vec<(u64, Arc<Hosted>)> {
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+    let mut guard = match MIPS.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    let Some(m) = guard.as_mut() else { return Vec::new() };
+    let evicted = m.store.trim_let_go(chosen, crate::frame::current(), crate::host::moment());
+    sync_kept_bytes(m);
+    evicted
+}
+
+/// Drains `(made_again, back_soon)` counters since the last call for `crate::vram_trim`.
+#[allow(dead_code)] // Wired by crate::vram_trim
+pub(crate) fn trim_take_feedback() -> (u64, u64) {
+    (
+        TRIM_FEEDBACK[0].swap(0, Relaxed),
+        TRIM_FEEDBACK[1].swap(0, Relaxed),
+    )
+}
+
+/// Non-blocking immediate budget trim of the kept mip cache (retires outside the lock).
+#[allow(dead_code)] // Wired by crate::vram_trim
+pub(crate) fn trim_kept_now() {
+    let guard = match MIPS.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    trim_locked(&MIPS, guard);
 }
 
 /// Keep legacy hole credit on by default on all cards; disabling it on 8 GB
@@ -5555,6 +5727,60 @@ mod kept_limit_tests {
         });
         store.kept.insert(tick, name);
         store.kept_bytes += bytes;
+    }
+
+    #[test]
+    fn proactive_trim_offers_settled_idle_mips_evicts_and_tracks_recreation_feedback() {
+        let mut store = super::Store::default();
+        let name = super::Name { path: 7, index: 11, first: 0 };
+        let hosted = super::Hosted::for_compaction_test(3);
+        hosted.set_sent(1);
+        assert!(hosted.settled());
+        let kept_at = (10u64 << 32) | 50; // frame 10, t = 5.0 s
+        store.by_name.insert(
+            name,
+            super::Stored {
+                hosted,
+                key: [0; 14],
+                users: 0,
+                since: 1,
+                bytes: 4 << 20,
+                hashes: None,
+            },
+        );
+        store.kept.insert(1, name);
+        store.kept_meta.insert(name, (kept_at, false));
+        store.kept_bytes = 4 << 20;
+
+        // Too fresh (only 4.9 s elapsed vs 5.0 s threshold).
+        let mut offered = Vec::new();
+        store.trim_offer((20u64 << 32) | 99, 5_000, 0, &mut offered);
+        assert!(offered.is_empty());
+
+        // Old enough (5.0 s elapsed): offered with `held == false`.
+        let now = (20u64 << 32) | 100;
+        store.trim_offer(now, 5_000, 0, &mut offered);
+        assert_eq!(offered.len(), 1);
+        assert!(!offered[0].held);
+        assert_eq!(offered[0].bytes, 4 << 20);
+        assert_eq!(offered[0].key, [1, 3]);
+
+        // Evict chosen candidate and verify accounting + `trimmed_recent` tracking.
+        let evicted = store.trim_let_go(&offered, 20, now);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, 4 << 20);
+        assert_eq!(store.kept_bytes, 0);
+        assert!(store.kept.is_empty());
+        assert_eq!(store.trimmed_recent.get(&name), Some(&now));
+
+        // Re-requesting the evicted name marks `back = true` on re-entry and feeds `made_again`.
+        let _ = super::trim_take_feedback();
+        assert!(store.find(name, &[0; 14], 0).is_none());
+        let (made_again, _back_soon) = super::trim_take_feedback();
+        assert_eq!(made_again, 1);
+        let reentered = super::Hosted::for_compaction_test(3);
+        assert!(store.enter(name, [0; 14], &reentered, None));
+        assert_eq!(store.kept_meta.get(&name), Some(&(0, true)));
     }
 
     #[test]

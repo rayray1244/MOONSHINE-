@@ -2,6 +2,8 @@
 // VODKA Continued, 2026-12-26. Qualify the generation sample with the host present result.
 // VODKA Continued, 2026-12-26. Apply frame generation Off at present.
 // VODKA Continued, 2026-12-26. Skip the monitor lookup when waiting for a refresh.
+// MOONSHINE v0.13.0: Non-4K FG HUD scaling (BUFFER_UI_COLOR_AND_ALPHA) and immediate DLSS-G
+// teardown settle adapted from Larp More Better v0.9.1 (8e9044a), GPL-3.0-or-later. See ATTRIBUTION.md and LICENSE.
 //! The screen: what the engine shows goes into the buffer its window shows next (`docs/PC_RENDER.md`, "Present").
 //!
 //! The engine presents its picture and, in most modes, a second one over it: the interface, in a size of its own, its colours multiplied by how
@@ -119,6 +121,7 @@ struct State {
     nr: nr::State,
     /// For frame generation.
     bare: Option<framegen::Bare>,
+    ui: Option<framegen::Ui>,
     fsr: fsrfg::Generator,
     chain: Option<Chain>,
     /// The window is gone, and the run ends.
@@ -151,6 +154,7 @@ impl Screen {
             air: Air::new(device)?,
             nr: nr::State::default(),
             bare: None,
+            ui: None,
             fsr: fsrfg::Generator::default(),
             chain: None,
             lost: false,
@@ -284,6 +288,7 @@ impl State {
             for flight in &mut self.air.all {
                 flight.warp = None;
             }
+            self.ui = None;
             framewarp::resized();
             chain.change(&self.device, size, format)?;
             self.fsr.reset();
@@ -295,15 +300,37 @@ impl State {
             Some(Generator::Dlss(count)) if streamline::ready() => count,
             _ => 0,
         };
+        if dlss == 0 && streamline::wants_free_on_off() {
+            // Drain GPU flight before Streamline frees DLSS-G resources.
+            self.air.settle(&self.queue)?;
+            self.ui = None;
+            if generator.is_none() && chain.intel.is_none() {
+                self.bare = None;
+            }
+        }
         // Shut down the previous generator before even the first of a manual pair.
-        let mut sample = dlss == 0 && framegen::present(number, 0, None, None, None, size, buffers());
+        let mut sample = dlss == 0 && framegen::present(number, 0, None, None, None, None, size, buffers());
         let fsr = generator == Some(Generator::Fsr) && streamline::generating() == 0;
         let wants_bare = fsr || (chain.intel.is_some() && generator.is_some()) || (dlss != 0 && over.is_some());
+        if !wants_bare && !streamline::retain_wanted() {
+            self.bare = None;
+            self.ui = None;
+        }
         let bare = if wants_bare && inputs.is_some() {
             framegen::Bare::next(&mut self.bare, &self.device, size, format).map_err(|why| note(&mut self.whys, why)).ok()
         } else {
             None
         };
+        let wants_ui = dlss != 0
+            && inputs.is_some()
+            && bare.is_some()
+            && !bright
+            && chain.white == 0.0
+            && streamline::ui_alpha_enabled()
+            && over.as_ref().is_some_and(|(_, f, over_bright)| !over_bright && framegen::is_premultiplied_ui(*f));
+        if !wants_ui && !streamline::retain_wanted() {
+            self.ui = None;
+        }
         if !fsr {
             // In-flight lists still hold their own context, including all UAVs.
             self.fsr = fsrfg::Generator::default();
@@ -316,6 +343,7 @@ impl State {
         let mut due = None;
         let mut shown = 1;
         let mut warped = framewarp::Picture::default();
+        let mut ui_capture = None;
         let n = loop {
             let n = self.air.open(&self.device)?;
             let flight = &mut self.air.all[n];
@@ -355,6 +383,17 @@ impl State {
                     // A failed dispatch can already have recorded work.
                     flight.fsr = self.fsr.context.clone();
                 }
+            }
+            if due.is_none() && wants_ui && let Some((ui_tex, ui_fmt, false)) = &over {
+                // Capture or bilinear-scale the premultiplied SDR UI overlay to the back buffer size
+                // so DLSS-G UI recomposition stays sharp on non-4K (1080p/1440p) outputs.
+                // SAFETY: `ui_tex.resource` rests in `COMMON` and is held on `flight.pictures`.
+                ui_capture = unsafe {
+                    framegen::Ui::record(&mut self.ui, &self.device, &list, n, IN_THE_AIR, &ui_tex.resource, *ui_fmt, size)
+                }
+                .map_err(|why| note(&mut self.whys, why))
+                .ok();
+                flight.ui = ui_capture.as_ref().map(|(t, _)| t.clone());
             }
             // SAFETY: the submitter holds both engine planes through the two submissions.
             // Each flight retains its resources, sheets and private descriptor slots.
@@ -428,7 +467,7 @@ impl State {
             break n;
         };
         if dlss != 0 {
-            sample = framegen::present(number, dlss, inputs, bare.map(|(t, _)| t), warped.field, size, buffers());
+            sample = framegen::present(number, dlss, inputs, bare.map(|(t, _)| t), ui_capture, warped.field, size, buffers());
         }
         if let Some(intel) = &mut chain.intel && let Err(why) = intel.before_present() {
             intel.warn(why);
@@ -668,6 +707,7 @@ struct Flight {
     until: u64,
     pictures: Vec<Arc<Tex>>,
     inputs: Option<(Arc<framegen::Copies>, ID3D12Resource)>,
+    ui: Option<ID3D12Resource>,
     fsr: Option<fsrfg::Held>,
     nr: Option<nr::Held>,
     warp: Option<framewarp::Slot>,
@@ -732,7 +772,7 @@ impl Air {
                     list.Close().map_err(err("the present's list"))?;
                     (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
                 };
-                self.all.push(Flight { warp: None, copies: None, nr: None, allocator, list, open: false, until: 0, pictures: Vec::new(), inputs: None, fsr: None });
+                self.all.push(Flight { warp: None, copies: None, nr: None, allocator, list, open: false, until: 0, pictures: Vec::new(), inputs: None, ui: None, fsr: None });
                 self.all.len() - 1
             }
         };
@@ -741,6 +781,7 @@ impl Air {
         f.copies = None;
         f.pictures.clear();
         f.inputs = None;
+        f.ui = None;
         f.fsr = None;
         f.nr = None;
         // SAFETY: the card is through with both.

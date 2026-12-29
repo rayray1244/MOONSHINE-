@@ -2709,4 +2709,12 @@ export default {
   "Reset Progress": "Reset Progress",
   "Achievement progress has been reset.": "Achievement progress has been reset.",
   "Set a Data Directory in Settings first to save toast preferences.": "Set a Data Directory in Settings first to save toast preferences.",
+  "Ultra+": "極致+",
+  "Ambient lighting quality": "環境光照品質",
+  "Particle lighting quality": "粒子光照品質",
+  "Volumetric ray-march quality": "體積光線步進品質",
+  "Quality of the ambient lighting.": "環境光照的品質。",
+  "Quality of the ray-tracing structures (ultra+ uses full-detail BVH geometry).": "光線追蹤結構的品質（ultra+ 使用完整細節的 BVH 幾何體）。",
+  "Quality of the lighting of particles.": "粒子光照的品質。",
+  "Quality of the ray marching of volumetric effects.": "體積效果光線步進的品質。",
 } satisfies Record<string, string>

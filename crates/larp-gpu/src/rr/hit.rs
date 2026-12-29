@@ -55,43 +55,36 @@ unsafe impl Send for Slot {}
 unsafe impl Sync for Slot {}
 
 #[derive(Default)]
-pub(super) struct Pool(Vec<Arc<Slot>>);
+struct Pool(Vec<Arc<Slot>>);
 
 fn idle<T>(slots: &mut [Arc<T>]) -> Option<usize> {
     slots.iter_mut().position(|s| Arc::get_mut(s).is_some())
 }
 
-// Never shrink the working set just because the pressure level changed.
-// Keep three warm slots for the normal frames in flight. Only an unused
-// fourth slot may be trimmed, and never the one reserved for this frame.
+// Cap each hit-distance pool at 2 slots (matching `Recent`'s 2 entries) to cut
+// RR hit-copy VRAM in half with zero flicker; under critical pressure (>= 3),
+// trim an unreferenced spare down to 1 slot.
 fn reuse<T>(slots: &mut Vec<Arc<T>>, pressure: u32, matches: impl Fn(&T) -> bool) -> Option<Arc<T>> {
     // A busy old allocation can retire after retain. Check compatibility
     // at selection as well, before handing it to a copy or UAV write.
     let index = slots.iter_mut().position(|s| matches(s) && Arc::get_mut(s).is_some())?;
     let slot = slots[index].clone();
-    if pressure >= 3 && slots.len() > 3 && let Some(i) = idle(slots) {
+    if pressure >= 3 && slots.len() > 1 && let Some(i) = idle(slots) {
         slots.swap_remove(i);
     }
     Some(slot)
 }
 
-// A partial working set can flicker between fallback and reflection
-// motion every time a list stays in flight. Budget only the spare.
+// Keep at most 2 slots per hit-distance pool (current upscale + next resolve);
+// under critical VRAM pressure (>= 3), budget the second slot.
 fn can_grow(count: usize, pressure: u32, fits_budget: impl FnOnce() -> bool) -> bool {
-    count < 3 || (count == 3 && pressure == 0 && fits_budget())
+    count == 0 || (count == 1 && (pressure < 3 || fits_budget()))
 }
 
 impl Pool {
-    pub(super) fn output(&mut self, list: &HostList, size: [u32; 2]) -> Option<ID3D12Resource> {
-        let slot = self.reserve(Key::new(size, DXGI_FORMAT_R16G16_FLOAT))?;
-        let texture = slot.texture.clone();
-        list.hold(Box::new(slot));
-        Some(texture)
-    }
-
     fn reserve(&mut self, key: Key) -> Option<Arc<Slot>> {
         // Keep busy slots charged even across resizes. Do not grow past
-        // four live allocations or wait for a list to retire.
+        // two live allocations or wait for a list to retire.
         self.0.retain(|s| s.key == key || Arc::strong_count(s) > 1);
         let pressure = crate::cardmem::pressure_level();
         if let Some(slot) = reuse(&mut self.0, pressure, |s| s.key == key) {
@@ -613,34 +606,32 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_pool_can_fill_under_pressure_but_only_a_spare_needs_headroom() {
-        for level in [3, 2, 1, 0, 4] {
-            for count in 0..3 {
-                assert!(can_grow(count, level, || false));
-            }
-            assert!(!can_grow(3, level, || false));
-            assert_eq!(can_grow(3, level, || true), level == 0);
-            assert!(!can_grow(4, level, || true));
+    fn a_cold_pool_can_fill_under_pressure_but_caps_at_two_slots() {
+        for level in [0, 1, 2, 3, 4] {
+            assert!(can_grow(0, level, || false));
+            assert_eq!(can_grow(1, level, || false), level < 3);
+            assert!(can_grow(1, level, || true));
+            assert!(!can_grow(2, level, || true));
+            assert!(!can_grow(3, level, || true));
         }
     }
 
     #[test]
-    fn pressure_only_trims_a_spare_and_never_revokes_an_idle_slot() {
-        let mut slots: Vec<_> = (0..4).map(Arc::new).collect();
+    fn pressure_only_trims_an_unreferenced_extra_slot_beyond_one() {
+        let mut slots: Vec<_> = (0..2).map(Arc::new).collect();
         let busy = slots[0].clone();
         for level in [0, 1, 2, 1, 2] {
             let slot = reuse(&mut slots, level, |_| true).unwrap();
             assert_ne!(slot, busy);
-            assert_eq!(slots.len(), 4);
+            assert_eq!(slots.len(), 2);
         }
-        for level in [3, 4, 1, 3, 0] {
-            let slot = reuse(&mut slots, level, |_| true).unwrap();
-            assert_ne!(slot, busy);
-            assert_eq!(slots.len(), 3);
-        }
-        let _in_flight = slots.clone();
+        // Dropping `busy` leaves a genuinely idle second slot; critical pressure trims it.
+        drop(busy);
+        let slot = reuse(&mut slots, 3, |_| true).unwrap();
+        assert_eq!(slots.len(), 1);
+        let _in_flight = slot;
         assert!(reuse(&mut slots, 3, |_| true).is_none());
-        assert_eq!(slots.len(), 3);
+        assert_eq!(slots.len(), 1);
     }
 
     #[test]

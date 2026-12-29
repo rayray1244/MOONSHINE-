@@ -188,6 +188,11 @@ pub(super) fn upscale(list: usize, objects: [usize; 7], rr: Option<super::rr::Re
     done
 }
 
+/// Runs `f` with the graphics recorder of engine context `ctx`, on the thread that owns it.
+pub(super) fn with_graphics(ctx: usize, what: &'static str, f: impl FnOnce(&mut Recorder)) {
+    with(ctx, false, what, f);
+}
+
 /// Runs `f` for a hook that is not about a context.
 fn listening(what: &str, f: impl FnOnce(&State)) {
     if let Some(s) = STATE.get()
@@ -239,7 +244,7 @@ own! {
     clear(ctx: usize, targets: u32, depth: u64, stencil: u64) of ctx, false, |r| r.clear(targets, yes(depth), yes(stencil));
     query_begins(ctx: usize, q: usize, i: u32) of ctx, false, |r| r.begin_query(q, i);
     queries_resolved(ctx: usize, q: usize) of ctx, false, |r| r.resolve_queries(q);
-    caches_flushed(ctx: usize) of ctx, false, |r| r.tracker.memory();
+    caches_flushed(ctx: usize) of ctx, false, |r| r.caches_flushed();
     segment_queries_end(ctx: usize) of ctx, false, |r| through_queries(place::OPEN_QUERIES_END, query_ends_at, r, ctx);
     segment_queries_begin(ctx: usize) of ctx, false, |r| through_queries(place::OPEN_QUERIES_BEGIN, query_begins_at, r, ctx);
 }

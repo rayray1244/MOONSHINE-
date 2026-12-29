@@ -37,6 +37,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -304,21 +305,98 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
-/// Whether the pools' heaps hold enough free space for their textures to be
-/// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
-/// heaps, `taken` of them in pieces. Past [`COMPACT_SLACK_BLOCKS`] heaps'
-/// worth and a quarter of the heaps, the free space is stranded in heaps
-/// that hold a few textures each. With the card past its target
-/// (`card_over`), the quarter is not waited for: the streaming pressure
-/// thins textures then. Only past the budget do we accept two blocks
-/// of slack, leaving one spare after reclaiming a whole block.
-/// (LarpCity PR #5691: heap compaction.)
-pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
-    compaction_wanted_with(heaps, taken, block, card_over, || {
-        crate::cardmem::figures().is_some_and(|f| f.over_budget())
-    })
+/// Hysteresis bands for streamed-texture heap compaction, adapted from
+/// Larp More Better v0.9.1 (`texheap.rs`, `8e9044a`, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE).
+/// Entering compaction requires more stranded free space than staying in it so
+/// compaction drains sparse blocks cleanly instead of oscillating around one threshold.
+struct Slack {
+    enter_blocks: u64,
+    enter_share: u64,
+    stop_blocks: u64,
+    stop_share: u64,
 }
 
+const PRESSED_SLACK: Slack = Slack { enter_blocks: 3, enter_share: 5, stop_blocks: 2, stop_share: 8 };
+const ROOMY_SLACK: Slack = Slack { enter_blocks: 8, enter_share: 8, stop_blocks: 4, stop_share: 16 };
+
+pub(crate) fn roomy(block: u64, over_target: bool) -> bool {
+    block >= BLOCK && !over_target
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COMPACT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn load_compact_active() -> bool {
+    TEST_COMPACT_ACTIVE.get()
+}
+
+#[cfg(test)]
+fn store_compact_active(active: bool) {
+    TEST_COMPACT_ACTIVE.set(active);
+}
+
+#[cfg(not(test))]
+static COMPACT_ACTIVE_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resets compaction hysteresis once compaction finds nothing more to move.
+#[allow(dead_code)]
+pub(crate) fn compaction_cool_down() {
+    #[cfg(not(test))]
+    COMPACT_ACTIVE_STATE.store(false, Ordering::Relaxed);
+    #[cfg(test)]
+    store_compact_active(false);
+}
+
+/// Cooldown between pre-growth pressure trim notifications (500 ms), adapted from
+/// Larp More Better v0.9.1 (`texheap.rs`, `8e9044a`, GPL-3.0-or-later).
+const PRESSURE_TRIM_COOLDOWN_MS: u64 = 500;
+#[allow(dead_code)]
+static LAST_PRESSURE_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn should_trim_for_pressure(now_ms: u64, last_trim_ms: &AtomicU64, alias_draining: bool) -> bool {
+    if alias_draining {
+        return false;
+    }
+    let now = now_ms.max(1);
+    loop {
+        let prev = last_trim_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < PRESSURE_TRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_trim_ms.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return true;
+        }
+    }
+}
+
+/// Stateful hysteresis decision for streamed-texture heap compaction (`crate::mips` `compact`).
+/// Enters at [`PRESSED_SLACK`] (3 blocks and 1/5th free, or 3 blocks when `card_over`, or 2 blocks
+/// when past budget) and stays active down to 2 blocks and 1/8th free so sparse blocks drain completely.
+pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    compaction_hysteresis(heaps, taken, block, card_over)
+}
+
+/// Hysteresis compaction decision, matching Larp More Better v0.9.1 `texheap::compaction_hysteresis`.
+pub(crate) fn compaction_hysteresis(heaps: u64, taken: u64, block: u64, over_target: bool) -> bool {
+    #[cfg(not(test))]
+    let active = COMPACT_ACTIVE_STATE.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let active = load_compact_active();
+    let next = compaction_step_with(active, heaps, taken, block, over_target, || {
+        crate::cardmem::figures().is_some_and(|f| f.over_budget())
+    });
+    #[cfg(not(test))]
+    COMPACT_ACTIVE_STATE.store(next, Ordering::Relaxed);
+    #[cfg(test)]
+    store_compact_active(next);
+    next
+}
+
+#[cfg(test)]
 fn compaction_wanted_with(
     heaps: u64,
     taken: u64,
@@ -326,20 +404,34 @@ fn compaction_wanted_with(
     card_over: bool,
     over_budget: impl FnOnce() -> bool,
 ) -> bool {
-    let free = heaps.saturating_sub(taken);
-    if block == 0 || free < 2 * block {
-        return false;
-    }
-    if free >= block * COMPACT_SLACK_BLOCKS {
-        return card_over || free * 4 >= heaps;
-    }
-    // The caller reports crossing the target. Only query the budget in
-    // the narrow range where the answer changes the decision.
-    card_over && over_budget()
+    compaction_step_with(false, heaps, taken, block, card_over, over_budget)
 }
 
-/// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
-const COMPACT_SLACK_BLOCKS: u64 = 3;
+fn compaction_step_with(
+    active: bool,
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    over_target: bool,
+    over_budget: impl FnOnce() -> bool,
+) -> bool {
+    if block == 0 || heaps == 0 {
+        return false;
+    }
+    let slack = if roomy(block, over_target) { ROOMY_SLACK } else { PRESSED_SLACK };
+    let free = heaps.saturating_sub(taken);
+    if active {
+        return free >= block * slack.stop_blocks && (over_target || free * slack.stop_share >= heaps);
+    }
+    if free < block * slack.stop_blocks {
+        return false;
+    }
+    if free >= block * slack.enter_blocks {
+        return over_target || free * slack.enter_share >= heaps;
+    }
+    // Narrow [2*block, 3*block) band when over target: query budget only where it decides.
+    over_target && over_budget()
+}
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
@@ -591,5 +683,48 @@ mod tests {
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+    }
+
+    #[test]
+    fn hysteresis_enters_at_a_fifth_and_three_heaps_and_leaves_under_an_eighth_or_two_heaps() {
+        const B: u64 = BLOCK_COMPACT;
+        let step = |active, heaps, taken, over| compaction_step_with(active, heaps, taken, B, over, || false);
+        let cases: [(bool, u64, u64, bool, bool); 14] = [
+            (false, 20 * B, 20 * B, false, false),
+            (false, 20 * B, 19 * B, false, false),
+            (false, 15 * B, 12 * B, false, true),
+            (false, 16 * B, 13 * B, false, false),
+            (false, 15 * B, 13 * B, false, false),
+            (false, 37 * B, 16 * B, false, true),
+            (false, 40 * B, 37 * B, false, false),
+            (false, 40 * B, 37 * B, true, true),
+            (false, 40 * B, 38 * B, true, false),
+            (true, 16 * B, 14 * B, false, true),
+            (true, 17 * B, 15 * B, false, false),
+            (true, 40 * B, 38 * B, true, true),
+            (true, 40 * B, 39 * B, true, false),
+            (true, 40 * B, 35 * B, false, true),
+        ];
+        for (i, (active, heaps, taken, over, want)) in cases.into_iter().enumerate() {
+            assert_eq!(step(active, heaps, taken, over), want, "case {i}");
+        }
+        // Stateful hysteresis holds between enter and stop bars and cools down cleanly.
+        compaction_cool_down();
+        assert!(!compaction_hysteresis(16 * B, 14 * B, B, false));
+        assert!(compaction_hysteresis(15 * B, 12 * B, B, false));
+        assert!(compaction_hysteresis(16 * B, 14 * B, B, false));
+        compaction_cool_down();
+        assert!(!compaction_hysteresis(16 * B, 14 * B, B, false));
+        assert!(compaction_hysteresis(15 * B, 12 * B, B, false));
+        assert!(!compaction_hysteresis(17 * B, 15 * B, B, false));
+    }
+
+    #[test]
+    fn pressure_trim_cooldown_respects_alias_drain_and_500ms_window() {
+        let last = AtomicU64::new(0);
+        assert!(!should_trim_for_pressure(1_000, &last, true));
+        assert!(should_trim_for_pressure(1_000, &last, false));
+        assert!(!should_trim_for_pressure(1_499, &last, false));
+        assert!(should_trim_for_pressure(1_500, &last, false));
     }
 }

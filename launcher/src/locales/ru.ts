@@ -2725,4 +2725,12 @@ export default {
   "Reset Progress": "Сбросить прогресс",
   "Achievement progress has been reset.": "Прогресс достижений сброшен.",
   "Set a Data Directory in Settings first to save toast preferences.": "Сначала укажите папку данных в Настройках, чтобы сохранить параметры уведомлений.",
+  "Ultra+": "Ультра+",
+  "Ambient lighting quality": "Качество фонового освещения",
+  "Particle lighting quality": "Качество освещения частиц",
+  "Volumetric ray-march quality": "Качество объёмного реймарчинга",
+  "Quality of the ambient lighting.": "Качество фонового освещения.",
+  "Quality of the ray-tracing structures (ultra+ uses full-detail BVH geometry).": "Качество структур трассировки лучей (ultra+ использует полную детализацию геометрии BVH).",
+  "Quality of the lighting of particles.": "Качество освещения частиц.",
+  "Quality of the ray marching of volumetric effects.": "Качество объёмного реймарчинга эффектов.",
 } satisfies Record<string, string>

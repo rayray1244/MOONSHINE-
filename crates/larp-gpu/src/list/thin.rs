@@ -538,6 +538,9 @@ fn discard_words(words: &[u64]) {
         } else if op == RR_EVALUATE {
             // SAFETY: defer_rr_evaluate records each owned call once.
             unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
+        } else if op == FOREIGN_PASS {
+            // SAFETY: defer_foreign_pass wrote this pair together to a private chunk.
+            unsafe { finish_foreign(args, None) };
         }
     }
 }
@@ -3730,6 +3733,76 @@ pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce
     true
 }
 
+// One sized allocation for an inline foreign pass callback. The drop path uses the
+// very same monomorphized function with no back list on abandonment.
+// Adapted from Larp More Better v0.9.1 (8e9044a), GPL-3.0-or-later.
+type FinishForeign = unsafe fn(usize, Option<This>);
+
+unsafe fn finish_foreign(args: &[u64], back: Option<This>) {
+    // SAFETY: defer_foreign_pass wrote this pair together to a private chunk.
+    let finish: FinishForeign = unsafe { std::mem::transmute(args[0] as usize) };
+    unsafe { finish(args[1] as usize, back) };
+}
+
+impl crate::host::HostList {
+    /// Whether `this` is a non-null DIRECT (kind 0) title command list.
+    ///
+    /// # Safety
+    /// A non-null pointer must be a live title list. Its kind is immutable.
+    #[allow(dead_code)]
+    pub(crate) unsafe fn direct_title_list(this: This) -> bool {
+        !this.is_null() && super::list_type(this) == 0
+    }
+
+    /// Record in program order on a DIRECT back list without splitting the
+    /// stream or arming the RR tail. Non-thin callers already own their list
+    /// and run the same command synchronously.
+    ///
+    /// # Safety
+    /// `this` is null or a live title list owned by this recording thread.
+    #[allow(dead_code)]
+    pub(crate) unsafe fn defer_foreign_pass<F>(this: This, resources: &[This], run: F) -> bool
+    where
+        F: FnOnce(This) + Send + 'static,
+    {
+        unsafe fn finish<F: FnOnce(This)>(ptr: usize, back: Option<This>) {
+            // SAFETY: the matching F is transferred exactly once by Front::put.
+            let owned = unsafe { Box::from_raw(ptr as *mut F) };
+            if let Some(back) = back {
+                owned(back);
+            }
+        }
+        // SAFETY: caller owns a title List; kind is immutable.
+        if !unsafe { Self::direct_title_list(this) } {
+            return false;
+        }
+        if !is_front(this) {
+            let open = {
+                let recorded = super::locked_recording(this);
+                recorded.host.is_some() && !recorded.closed
+            };
+            if !open {
+                return false;
+            }
+            run(this);
+            return true;
+        }
+        let mut front = locked_front(this);
+        if front.closed || front.recording.is_none() {
+            return false;
+        }
+        if let Some(recording) = &front.recording {
+            recording.solo.store(true, Relaxed);
+        }
+        for &resource in resources {
+            front.retain(resource);
+        }
+        let finish: FinishForeign = finish::<F>;
+        front.put([FOREIGN_PASS, finish as usize as u64, Box::into_raw(Box::new(run)) as u64]);
+        true
+    }
+}
+
 /// The list a submission of `this` will name in its place ([`submitted`]):
 /// the list of ours of its recording so far (no wait), else `this`.
 pub(crate) fn submitted_as(this: This) -> This {
@@ -5004,6 +5077,8 @@ const ROOT_VIEW: u64 = after(18);
 const COPY_TEXTURE_SNAPSHOT: u64 = after(22);
 /// An evaluate that waited for the submission ([`defer_rr_evaluate`]).
 const RR_EVALUATE: u64 = after(23);
+/// An inline foreign pass recorded in stream order (`HostList::defer_foreign_pass`).
+const FOREIGN_PASS: u64 = after(24);
 
 struct HairCopySnapshot(Box<[u8]>);
 
@@ -5560,6 +5635,9 @@ fn translate_run<'a>(
             } else if op == RR_EVALUATE {
                 // SAFETY: defer_rr_evaluate records each owned call once.
                 unsafe { drop(Box::from_raw(w[0] as *mut RrEvaluate)) };
+            } else if op == FOREIGN_PASS {
+                // SAFETY: defer_foreign_pass wrote this pair together to a private chunk.
+                unsafe { finish_foreign(w, None) };
             }
             continue;
         }
@@ -5790,6 +5868,10 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
             // SAFETY: defer_rr_evaluate records each owned call once.
             let run = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
             run(list);
+        }
+        FOREIGN_PASS => {
+            // SAFETY: defer_foreign_pass wrote this pair together to a private chunk.
+            unsafe { finish_foreign(w, Some(list)) };
         }
         BARRIER => {
             super::barrier(list, n as u32, at_or(w, 1));
@@ -11867,5 +11949,64 @@ mod order_tests {
         assert!(!freed.load(Acquire), "shared carrier back must keep the earliest guest's live place");
         super::super::tables_done(&[back_ptr]);
         assert!(freed.load(Acquire), "ending the shared back releases the held memory");
+    }
+
+    #[test]
+    fn foreign_pass_runs_inline_and_drops_cleanly_on_abandon() {
+        let mut compute = boxed(2, NULL, Made::Front);
+        let compute_ptr = (&raw mut *compute).cast_const().cast();
+        assert!(!unsafe { crate::host::HostList::direct_title_list(compute_ptr) });
+        assert!(!unsafe { crate::host::HostList::defer_foreign_pass(compute_ptr, &[], |_| panic!("ran on compute list")) });
+        assert!(!unsafe { crate::host::HostList::direct_title_list(NULL) });
+        assert!(!unsafe { crate::host::HostList::defer_foreign_pass(NULL, &[], |_| panic!("ran on null list")) });
+
+        // Thin front list: inline execution via translate_call and cleanup via discard_words.
+        let mut list = boxed(0, NULL, Made::Front);
+        let front_ptr = (&raw mut *list).cast_const().cast();
+        assert!(unsafe { crate::host::HostList::direct_title_list(front_ptr) });
+        list.thin.get_mut().unwrap().begin(0, NULL);
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Release);
+            }
+        }
+        let ran_clone = ran.clone();
+        let flag = DropFlag(dropped.clone());
+        assert!(unsafe {
+            crate::host::HostList::defer_foreign_pass(front_ptr, &[], move |_back| {
+                let _flag = flag;
+                ran_clone.store(true, Release);
+            })
+        });
+        assert!(list.thin.get_mut().unwrap().recording.as_ref().unwrap().solo.load(Relaxed));
+        // Abandon before translation: callback must drop without running.
+        list.thin.get_mut().unwrap().leave();
+        assert!(!ran.load(Acquire));
+        assert!(dropped.load(Acquire));
+
+        // Now record again and execute via translate_call.
+        list.thin.get_mut().unwrap().begin(0, NULL);
+        let ran2 = Arc::new(AtomicBool::new(false));
+        let ran2_clone = ran2.clone();
+        let front_addr = front_ptr as usize;
+        assert!(unsafe {
+            crate::host::HostList::defer_foreign_pass(front_ptr, &[], move |back| {
+                assert_eq!(back as usize, front_addr);
+                ran2_clone.store(true, Release);
+            })
+        });
+        let words = std::mem::take(&mut list.thin.get_mut().unwrap().words);
+        let rec = list.thin.get_mut().unwrap().recording.clone().unwrap();
+        for (op, args) in commands(&words) {
+            if op == FOREIGN_PASS {
+                assert!(!translate_call(front_ptr, op, args, &rec));
+            }
+        }
+        assert!(ran2.load(Acquire));
+        list.thin.get_mut().unwrap().leave();
     }
 }

@@ -199,6 +199,7 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_movies = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -212,10 +213,10 @@ pub fn run(
         }
     };
     for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+        show(name, dll.bind_imports(&with_movies, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(&with_movies, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -380,6 +381,8 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     // SAFETY: the image matches the original hash and the title has not started.
     unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
+    crate::audio_cmd_ring::start(image.base());
+    crate::hooks::ultra_plus_structures(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
@@ -398,6 +401,8 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
+    crate::hooks::upscaler_mip_bias(&hash, image.base());
+    crate::hooks::reflection_target_exemption(&hash, image.base());
     // SAFETY: image is mapped and no title thread has started yet.
     unsafe { crate::scale::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     // The upscaler is optional. The GPU is required for CPU-addressed
@@ -427,7 +432,7 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
-    unsafe { gi_ultra::full_reflections(&hash, image.base()) };
+    unsafe { gi_ultra::full_reflections_for(&hash, image.base(), rr_at_start) };
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
@@ -463,6 +468,7 @@ pub fn run(
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
     larp_gpu::dlss::nr::clean_exit(code);
+    crate::char_graph::report();
     if code == 0 {
         crate::evidence::end();
     }
@@ -693,6 +699,7 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

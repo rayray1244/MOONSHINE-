@@ -30,6 +30,43 @@ use crate::pipeline::host::{HostPipeline, QuadVariant, RectMode, ViewGroup, View
 use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
+// `LARP_ASYNC_NARROW_UNTOLD` (`open_picks` vs `open_textures`) and
+// `LARP_PLANE_MAIN_HEAP` (`PassLeft::HeapsKept`) integration adapted from
+// Larp More Better v0.9.1 (commit `8e9044a`), GPL-3.0-or-later (see
+// `ATTRIBUTION.md` and `LICENSE`).
+
+/// Sentinel keys inserted into `HostList`'s `deferred.textures` via
+/// [`HostList::first_use`] to separate open buffer/memory picks
+/// (`SLOT_MEMORY`, `SLOT_STRIDES`, `SLOT_SHIFTS`, aliasing barriers) from
+/// open texture reads (replaced shaders, heap-structure/texture picks,
+/// foreign passes) for `LARP_ASYNC_NARROW_UNTOLD`.
+pub(crate) const OPEN_PICKS_KEY: usize = usize::MAX - 0x5d;
+pub(crate) const OPEN_TEXTURES_KEY: usize = usize::MAX - 0x5c;
+
+/// Marks `list` as performing open buffer/memory picks (`open_picks`).
+#[inline]
+pub(crate) fn note_open_picks_on(list: &HostList) {
+    list.first_use(OPEN_PICKS_KEY);
+}
+
+/// Marks `list` as potentially reading untracked textures (`open_textures`).
+#[inline]
+pub(crate) fn note_open_textures_on(list: &HostList) {
+    list.first_use(OPEN_TEXTURES_KEY);
+}
+
+/// Whether a stage that indexes `ResourceHeap` (`SLOT_STRIDES`) may also read
+/// or write arbitrary textures from the view heap rather than buffers alone.
+#[inline]
+fn stage_may_pick_textures(stage: &crate::pipeline::host::Stage, t: &crate::pipeline::Translated) -> bool {
+    t.replaced
+        || stage.heap_structures
+        || t.stores_images
+        || !t.host.samplers.is_empty()
+        || !stage.promoted_samplers.is_empty()
+        || t.used.iter().any(|u| u.kind == ResourceType::Sampler)
+}
+
 mod inline_bind;
 mod water;
 
@@ -937,6 +974,10 @@ pub(crate) struct State {
     /// [`State::view_shifts`] last resolved: matching `(list_id, self.heaps)`
     /// returns immediately without dereferencing the heap or locking the list.
     heap_tables: [(u64, [usize; 2], u64); 2],
+    /// Per-list deduplication ids for [`note_open_picks_on`] / [`note_open_textures_on`]
+    /// so each recording touches `HostList::first_use` at most once.
+    open_picks_list: u64,
+    open_textures_list: u64,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -7320,6 +7361,8 @@ impl State {
             sent: _,
             host_heaps,
             heap_tables,
+            open_picks_list,
+            open_textures_list,
             dynamic,
             held,
             held_raw_bufs,
@@ -7439,6 +7482,8 @@ impl State {
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0, 0], 0); 2];
+        *open_picks_list = 0;
+        *open_textures_list = 0;
         dynamic.reuse();
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
@@ -7546,8 +7591,15 @@ impl State {
         // A pass of the layer's recorded behind the last draw of the
         // recording before left the list with a state of its own, and no
         // draw has seen it yet.
-        if list.pass_state_left() {
-            self.mark_replay_needed(true);
+        match crate::descriptor::host::take_list_pass_left(list) {
+            crate::descriptor::host::PassLeft::Nothing => {}
+            crate::descriptor::host::PassLeft::OwnHeap => {
+                self.mark_replay_needed_with(true, false);
+                crate::descriptor::host::clear_list_views_bound(list.id());
+            }
+            crate::descriptor::host::PassLeft::HeapsKept => {
+                self.mark_replay_needed_with(true, true);
+            }
         }
         self.begin_segment_state(pipeline);
     }
@@ -7601,6 +7653,8 @@ impl State {
             sent: _,
             host_heaps: _,
             heap_tables: _,
+            open_picks_list: _,
+            open_textures_list: _,
             // Held for the list's commands until it has run.
             dynamic: _,
             held: _,
@@ -8427,18 +8481,47 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and graphics fixed-function state is replayed before the next
     /// graphics draw.
-    pub(crate) fn after_foreign(&mut self, _list: &HostList) {
-        self.mark_replay_needed(true);
+    pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        self.mark_replay_needed_with(true, false);
+        let list_id = list.id();
+        crate::descriptor::host::clear_list_views_bound(list_id);
+        self.note_open_textures(list, list_id);
+    }
+
+    #[inline]
+    fn note_open_picks(&mut self, list: &HostList, list_id: u64) {
+        if self.open_picks_list != list_id {
+            self.open_picks_list = list_id;
+            note_open_picks_on(list);
+        }
+    }
+
+    #[inline]
+    fn note_open_textures(&mut self, list: &HostList, list_id: u64) {
+        if self.open_textures_list != list_id {
+            self.open_textures_list = list_id;
+            note_open_textures_on(list);
+        }
     }
 
     /// Marks host pipeline/roots/heaps/inputs invalid and defers graphics
     /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
+        self.mark_replay_needed_with(dirty_targets, false);
+    }
+
+    /// Like [`Self::mark_replay_needed`], preserving `host_heaps` when a
+    /// depth-twin plane pass ran in the main shader-visible view heap ring
+    /// (`LARP_PLANE_MAIN_HEAP`) so the next draw avoids a mid-list
+    /// `SetDescriptorHeaps` GPU flush.
+    fn mark_replay_needed_with(&mut self, dirty_targets: bool, heaps_kept: bool) {
         self.rect_indirect_cache = None;
         self.clamp_run = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+        if !heaps_kept {
+            self.host_heaps = [0; 2];
+        }
         self.input_vertex = None;
         self.input_index = None;
         self.host_topology = None;
@@ -8976,8 +9059,15 @@ impl State {
         self.clamp_run = None;
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
-        if list.pass_state_left() {
-            self.mark_replay_needed(true);
+        match crate::descriptor::host::take_list_pass_left(list) {
+            crate::descriptor::host::PassLeft::Nothing => {}
+            crate::descriptor::host::PassLeft::OwnHeap => {
+                self.mark_replay_needed_with(true, false);
+                crate::descriptor::host::clear_list_views_bound(list.id());
+            }
+            crate::descriptor::host::PassLeft::HeapsKept => {
+                self.mark_replay_needed_with(true, true);
+            }
         }
         if !compute {
             self.flush_replay(list);
@@ -9011,13 +9101,31 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if !self.bind_heaps(
-            |h| Some(crate::descriptor::heap(h as This).host()?.heap.clone()),
-            |heaps| {
-                for heap in heaps.iter().flatten() {
-                    list.keep(heap);
+            |h| {
+                let host_heap = crate::descriptor::heap(h as This).host()?;
+                let view_meta = (!host_heap.is_sampler())
+                    .then(|| (host_heap.heap.as_raw() as usize, host_heap.plane_ring()));
+                Some((host_heap.heap.clone(), view_meta))
+            },
+            |entries| {
+                let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+                let mut bound_view_raw = None;
+                let mut bound_ring = None;
+                for (slot, entry) in heaps.iter_mut().zip(entries.iter()) {
+                    if let Some((heap, view_meta)) = entry {
+                        list.keep(heap);
+                        if let Some((raw, ring)) = view_meta {
+                            bound_view_raw = Some(*raw);
+                            if bound_ring.is_none() {
+                                bound_ring = ring.clone();
+                            }
+                        }
+                        *slot = Some(heap.clone());
+                    }
                 }
                 // SAFETY: an open list and all the requested shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(heaps) };
+                unsafe { l.SetDescriptorHeaps(&heaps[..entries.len()]) };
+                crate::descriptor::host::note_list_views_bound(list_id, bound_view_raw, bound_ring);
             },
         ) {
             once!("draw or dispatch dropped: a requested descriptor heap is unavailable");
@@ -9186,6 +9294,9 @@ impl State {
             // dropped before the host side is ready.
             if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
                 return false;
+            }
+            if t.replaced || stage.heap_structures {
+                self.note_open_textures(list, list_id);
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
@@ -9688,6 +9799,7 @@ impl State {
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
+                        self.note_open_picks(list, list_id);
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
                             // SAFETY: an open list; the directory lives as
@@ -9743,6 +9855,10 @@ impl State {
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
+                        self.note_open_picks(list, list_id);
+                        if stage_may_pick_textures(stage, t) {
+                            self.note_open_textures(list, list_id);
+                        }
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
@@ -9754,6 +9870,7 @@ impl State {
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_SHIFTS {
+                        self.note_open_picks(list, list_id);
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
@@ -23472,5 +23589,35 @@ mod promoted_stage_cache_tests {
         state.set_heaps(&[]);
         assert_eq!(state.heaps, [0, 0]);
         assert_eq!(state.heap_tables, [(0, [0, 0], 0); 2]);
+    }
+
+    #[test]
+    fn mark_replay_needed_with_heaps_kept_preserves_host_heaps() {
+        let mut state = Box::<State>::default();
+        state.host_heaps = [0x1111, 0x2222];
+        state.host_roots = [0x3333, 0x4444];
+        state.host_pipeline = 0x5555;
+        state.pending_replay = false;
+
+        state.mark_replay_needed_with(true, true);
+        assert_eq!(state.host_heaps, [0x1111, 0x2222], "heaps kept must skip SetDescriptorHeaps");
+        assert_eq!(state.host_roots, [0, 0]);
+        assert_eq!(state.host_pipeline, 0);
+        assert!(state.pending_replay && state.dirty_targets);
+
+        state.mark_replay_needed_with(true, false);
+        assert_eq!(state.host_heaps, [0, 0], "own-heap plane pass must invalidate host_heaps");
+    }
+
+    #[test]
+    fn open_keys_are_distinct_from_legacy_dynamic_sentinels() {
+        const DYNAMIC_HEAP_KEY: usize = usize::MAX - 0x5e;
+        const DYNAMIC_MEMORY_KEY: usize = usize::MAX - 0x6d;
+        let keys = [OPEN_PICKS_KEY, OPEN_TEXTURES_KEY, DYNAMIC_HEAP_KEY, DYNAMIC_MEMORY_KEY];
+        for i in 0..keys.len() {
+            for j in i + 1..keys.len() {
+                assert_ne!(keys[i], keys[j]);
+            }
+        }
     }
 }

@@ -1,3 +1,4 @@
+// VODKA Continued (MOONSHINE v0.13.0), 2026-12-29. Cross-frame lock-free pinned raw-view cache adapted from Larp More Better v0.9.1 (8e9044a, crates/larp-gpu/src/descriptor/host/rawviews.rs), GPL-3.0-or-later. See ATTRIBUTION.md and LICENSE.
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Check piece extents without cloning the heap.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
@@ -60,7 +61,13 @@ pub(crate) const NULL: u32 = 606_782;
 pub(crate) const ARENA: u32 = 606_783;
 /// t252..t255 of every root signature.
 pub(crate) const SYSTEM: u32 = 606_784;
-const RING: u32 = SYSTEM + 4;
+/// Dedicated cross-frame slots for lock-free pinned stable raw buffer views (carved behind `SYSTEM`).
+const PINNED_START: u32 = SYSTEM + 4;
+const PINNED_SLOTS: u32 = 4096;
+/// Open-addressed hash table length (2x slot capacity -> <= 50% load factor for 1-2 probe hits).
+const PINNED_TABLE: usize = (PINNED_SLOTS as usize) * 2;
+const PIN_PROBES: usize = 8;
+const RING: u32 = PINNED_START + PINNED_SLOTS;
 pub(crate) const SLOTS: u32 = 1_000_000;
 /// Views a recorder takes at a time.
 pub(crate) const BLOCK: u32 = 256;
@@ -375,6 +382,116 @@ struct Shown {
     turn: u32,
 }
 
+/// `LARP_PC_PINNED_RAW_VIEWS=0` disables cross-frame pinning of stable non-arena raw buffer views.
+#[inline]
+fn pinned_raw_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PC_PINNED_RAW_VIEWS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Immutable identity of a read-only raw buffer SRV in [`Views`].
+/// Keying on the resolved GPU virtual address `va` makes the cache automatically immune to
+/// `Shown <-> Window` backing migrations (`Space::hold` / `Space::show` / `Views::moved`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawPinKey {
+    va: u64,
+    count: u32,
+    shift: u32,
+    stride: u32,
+}
+
+impl RawPinKey {
+    #[inline]
+    fn hash(self) -> usize {
+        let a = self.va.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let b = (u64::from(self.count) | (u64::from(self.stride) << 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let c = u64::from(self.shift).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let h = a ^ b ^ c;
+        ((h ^ (h >> 32)) >> 16) as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinInsert {
+    Hit(u32),
+    Created(u32),
+    Full,
+    InitFailed,
+}
+
+/// Lock-free open-addressed cache of cross-frame pinned raw buffer descriptors,
+/// adapted from Larp More Better v0.9.1 `Pinned` (`rawviews.rs`).
+/// Reads acquire zero locks (bounded 8-slot linear probe over `OnceLock` cells).
+/// Insertions serialize under `insert_lock` and write the D3D12 descriptors strictly
+/// before publishing via `OnceLock::set` (`Release`), guaranteeing every lock-free
+/// reader observes fully initialized descriptors, shifts, strides, and GPU VAs.
+struct PinnedRawCache {
+    entries: Box<[OnceLock<(RawPinKey, u32)>]>,
+    insert_lock: Mutex<u32>,
+    start: u32,
+    capacity: u32,
+}
+
+impl PinnedRawCache {
+    fn new(start: u32, capacity: u32, table_len: usize) -> Self {
+        debug_assert!(table_len.is_power_of_two() && table_len >= capacity as usize);
+        Self {
+            entries: (0..table_len).map(|_| OnceLock::new()).collect(),
+            insert_lock: Mutex::new(0),
+            start,
+            capacity,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: RawPinKey) -> Option<u32> {
+        let mask = self.entries.len() - 1;
+        let base = key.hash();
+        for probe in 0..PIN_PROBES.min(self.entries.len()) {
+            let cell = &self.entries[(base + probe) & mask];
+            let (k, slot) = cell.get()?;
+            if *k == key {
+                return Some(*slot);
+            }
+        }
+        None
+    }
+
+    fn get_or_insert(&self, key: RawPinKey, init: impl FnOnce(u32) -> bool) -> PinInsert {
+        let mut next = self.insert_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mask = self.entries.len() - 1;
+        let base = key.hash();
+        let mut vacancy = None;
+        for probe in 0..PIN_PROBES.min(self.entries.len()) {
+            let cell = &self.entries[(base + probe) & mask];
+            match cell.get() {
+                Some((k, slot)) if *k == key => return PinInsert::Hit(*slot),
+                Some(_) => {}
+                None => {
+                    vacancy = Some(cell);
+                    break;
+                }
+            }
+        }
+        let Some(cell) = vacancy else {
+            return PinInsert::Full;
+        };
+        if *next >= self.capacity {
+            return PinInsert::Full;
+        }
+        let slot = self.start + *next;
+        if !init(slot) {
+            return PinInsert::InitFailed;
+        }
+        *next += 1;
+        let _ = cell.set((key, slot));
+        PinInsert::Created(slot)
+    }
+}
+
 /// Different recorders usually take different blocks of the ring. Keep their
 /// counters on separate cache lines. Blocks can share a counter.
 #[derive(Default)]
@@ -387,6 +504,9 @@ pub(crate) struct Counts {
     /// Buffers and transient views both exclude the fresh buffers counted in reused.
     buffers: AtomicU64,
     reused: [DrawBuffers; 16],
+    /// Cross-frame pinned raw buffer views created and saturation misses.
+    pinned_created: AtomicU64,
+    pinned_full: AtomicU64,
     constants: AtomicU64,
     ours: AtomicU64,
     files: AtomicU64,
@@ -433,6 +553,10 @@ impl Counts {
     fn reuse(&self, slot: u32) {
         let block = slot.wrapping_sub(RING) / BLOCK;
         self.reused[block as usize % self.reused.len()].0.fetch_add(1, Relaxed);
+    }
+
+    fn reuse_pinned(&self, slot: u32) {
+        self.reused[slot as usize % self.reused.len()].0.fetch_add(1, Relaxed);
     }
 
     pub(super) fn reused_buffers(&self) -> u64 {
@@ -501,6 +625,7 @@ pub(crate) struct Views {
     frame: AtomicU64,
     /// [`Views::let_go_of`].
     went: AtomicU64,
+    pinned: PinnedRawCache,
     pub(crate) blocks: Blocks,
     copies: Mutex<Copies>,
     /// The card's address of their memory, and the short one.
@@ -557,6 +682,7 @@ impl Views {
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
+            pinned: PinnedRawCache::new(PINNED_START, PINNED_SLOTS, PINNED_TABLE),
             blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK)),
             copies_at: (copies.va, copies.short),
             copies: Mutex::new(Copies {
@@ -1355,6 +1481,53 @@ impl Views {
         true
     }
 
+    /// Resolves a cross-frame lock-free pinned descriptor slot for a stable, read-only, non-arena
+    /// raw buffer view (`Form::Raw`). Returns `Some((slot, va, cache_hit))` on hit or fresh pin,
+    /// or `None` if ineligible (disabled, typed, UAV, arena, ephemeral `may_go`, retired owner,
+    /// unbacked/outside space, or pinned table full) so the caller falls back to the per-frame ring.
+    pub(super) fn pinned_raw_buffer(&self, decoded: &DrawBuffer) -> Option<(u32, u64, bool)> {
+        if !pinned_raw_enabled() {
+            return None;
+        }
+        let v = decoded.view;
+        if v.unordered || v.form != Form::Raw || self.space.may_go(v.address) || self.space.in_arena(v.address) {
+            return None;
+        }
+        if !decoded.live() {
+            return None;
+        }
+        self.back_draw(v.address, v.own_bytes());
+        // Re-check `may_go` after `back_draw`: if the address was previously unbacked and
+        // `back_draw` mapped a `Wants::Always` (`NAMED`) `Shown` block, it can later be replaced
+        // by `Space::hold` and must stay on the per-frame ring instead of a permanent pinned slot.
+        if self.space.may_go(v.address) {
+            return None;
+        }
+        let (_, at, room, va) = self.space.window_place_room_va(v.address)?;
+        if !at.is_multiple_of(4) || va == 0 {
+            return None;
+        }
+        let count = u64::from(v.count).min(room / 4) as u32;
+        let key = RawPinKey { va, count, shift: v.shift, stride: v.stride };
+        let result_va = va + u64::from(v.shift);
+        if let Some(slot) = self.pinned.get(key) {
+            return Some((slot, result_va, true));
+        }
+        match self.pinned.get_or_insert(key, |slot| self.buffer(slot, &v)) {
+            PinInsert::Hit(slot) => Some((slot, result_va, true)),
+            PinInsert::Created(slot) => {
+                self.counts.reuse_pinned(slot);
+                self.counts.pinned_created.fetch_add(1, Relaxed);
+                Some((slot, result_va, false))
+            }
+            PinInsert::Full => {
+                self.counts.pinned_full.fetch_add(1, Relaxed);
+                None
+            }
+            PinInsert::InitFailed => None,
+        }
+    }
+
     /// The raw bytes for a draw, from the same record snapshot used to check for constants.
     /// Offer a reusable shader buffer (including typed views) to the immediate caller.
     ///
@@ -1771,7 +1944,7 @@ impl Views {
         let (structures, empty) = self.structures().values().fold((0, 0), |(n, none), s| (n + 1, none + usize::from(s.shows == nothing)));
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {structures} of structures for rays ({empty} of them lead to nothing), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
+            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {structures} of structures for rays ({empty} of them lead to nothing), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; pinned raw: {} of {} ({} full); showing nothing: {n:?}",
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),
@@ -1803,6 +1976,9 @@ impl Views {
             self.blocks.most.load(Relaxed),
             self.blocks.count,
             self.blocks.over.load(Relaxed),
+            c.pinned_created.load(Relaxed),
+            PINNED_SLOTS,
+            c.pinned_full.load(Relaxed),
         )
     }
 }
@@ -1981,6 +2157,84 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
+
+    #[test]
+    fn pinned_raw_cache_hits_lock_free_and_dedups_concurrent_inserts() {
+        let cache = Arc::new(PinnedRawCache::new(PINNED_START, 128, 256));
+        let inits = Arc::new(AtomicU32::new(0));
+        let keys: Vec<RawPinKey> = (0..64u64)
+            .map(|i| RawPinKey { va: 0x10_0000_0000 + i * 256, count: 64 + i as u32, shift: ((i as u32) & 3) * 4, stride: 16 })
+            .collect();
+        let results: Vec<Vec<u32>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let cache = cache.clone();
+                    let inits = inits.clone();
+                    let keys = keys.clone();
+                    scope.spawn(move || {
+                        keys.iter()
+                            .map(|&k| {
+                                if let Some(slot) = cache.get(k) {
+                                    slot
+                                } else {
+                                    match cache.get_or_insert(k, |_| {
+                                        inits.fetch_add(1, Relaxed);
+                                        true
+                                    }) {
+                                        PinInsert::Hit(s) | PinInsert::Created(s) => s,
+                                        other => panic!("unexpected pin result: {other:?}"),
+                                    }
+                                }
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(inits.load(Relaxed), 64);
+        for thread_slots in &results {
+            assert_eq!(thread_slots, &results[0]);
+            for (&k, &s) in keys.iter().zip(thread_slots) {
+                assert!((PINNED_START..PINNED_START + 128).contains(&s));
+                assert_eq!(cache.get(k), Some(s));
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_raw_cache_distinguishes_va_count_shift_stride_and_caps_cleanly() {
+        let cache = PinnedRawCache::new(PINNED_START, 4, 16);
+        let base = RawPinKey { va: 0x20_0000_0000, count: 16, shift: 0, stride: 4 };
+        let diff_va = RawPinKey { va: 0x30_0000_0000, ..base };
+        let diff_count = RawPinKey { count: 32, ..base };
+        let diff_shift = RawPinKey { shift: 4, ..base };
+        let diff_stride = RawPinKey { stride: 16, ..base };
+        assert_eq!(cache.get_or_insert(base, |_| false), PinInsert::InitFailed);
+        assert_eq!(cache.get(base), None);
+        let s0 = match cache.get_or_insert(base, |_| true) {
+            PinInsert::Created(s) => s,
+            other => panic!("{other:?}"),
+        };
+        let s1 = match cache.get_or_insert(diff_va, |_| true) {
+            PinInsert::Created(s) => s,
+            other => panic!("{other:?}"),
+        };
+        let s2 = match cache.get_or_insert(diff_count, |_| true) {
+            PinInsert::Created(s) => s,
+            other => panic!("{other:?}"),
+        };
+        let s3 = match cache.get_or_insert(diff_shift, |_| true) {
+            PinInsert::Created(s) => s,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!([s0, s1, s2, s3], [PINNED_START, PINNED_START + 1, PINNED_START + 2, PINNED_START + 3]);
+        // Existing keys still hit after capacity is reached; a 5th distinct key reports Full cleanly.
+        assert_eq!(cache.get(base), Some(s0));
+        assert_eq!(cache.get(diff_va), Some(s1));
+        assert_eq!(cache.get_or_insert(base, |_| unreachable!("must hit")), PinInsert::Hit(s0));
+        assert_eq!(cache.get_or_insert(diff_stride, |_| unreachable!("must not init when full")), PinInsert::Full);
+    }
 
     #[test]
     fn changed_structures_skip_replaced_slots_and_defer_writes() {

@@ -6,6 +6,8 @@
 // VODKA Continued, 2026-12-26. Report unavailable NVIDIA settings in the Picture menu.
 // VODKA Continued, 2026-12-26. Keep accepted frame generation options on resize failure.
 // VODKA Continued, 2026-12-27. Go on when Streamline warns that the card's memory is full, after Darner b7aeb708 by TrustNo1 (GPL-3.0-or-later).
+// MOONSHINE v0.13.0: Immediate slFreeResources(FEATURE_DLSS_G) on FG off and BUFFER_UI_COLOR_AND_ALPHA
+// HUD recomposition adapted from Larp More Better v0.9.1 (8e9044a), GPL-3.0-or-later. See ATTRIBUTION.md and LICENSE.
 //! NVIDIA Streamline: DLSS frame generation and Reflex, as larp-dilih 1.2.2 drives them (GPL-3.0; its way is Darner's).
 //!
 //! Streamline shows the frames: the window's buffers are its proxy, and one present of ours becomes the generated frames and the engine's own, at
@@ -110,6 +112,7 @@ struct Sl {
     get_new_frame_token: abi::SlGetNewFrameToken,
     set_d3d_device: abi::SlSetD3DDevice,
     evaluate_feature: abi::SlEvaluateFeature,
+    free_resources: abi::SlFreeResources,
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
@@ -240,6 +243,10 @@ enum Raise {
 /// A later capability report does not change the options already given.
 struct Given {
     field: bool,
+    ui_tagged: bool,
+    ui_format: u32,
+    minimal_options: bool,
+    resources_kept: bool,
     requested: u32,
     applied: u32,
     resize: Resize,
@@ -249,10 +256,31 @@ struct Given {
 }
 
 impl Given {
-    const OFF: Self = Self { field: false, requested: 0, applied: 0, resize: Resize::Stable, retry: None, raise: Raise::None };
+    const OFF: Self = Self {
+        field: false,
+        ui_tagged: false,
+        ui_format: 0,
+        minimal_options: false,
+        resources_kept: false,
+        requested: 0,
+        applied: 0,
+        resize: Resize::Stable,
+        retry: None,
+        raise: Raise::None,
+    };
 
     fn on(&self) -> bool {
         self.applied != 0
+    }
+
+    /// Returns true once when DLSS-G is off, retention is not wanted, and Streamline still holds
+    /// DLSS-G VRAM that should be freed via `slFreeResources`.
+    fn take_free_when_off(&mut self, retain: bool) -> bool {
+        self.resources_kept |= self.on();
+        if retain || self.on() || !std::mem::take(&mut self.resources_kept) {
+            return false;
+        }
+        true
     }
 
     // Changing the request cancels any pending fallback, even if the last
@@ -331,7 +359,20 @@ impl Given {
         } else {
             Raise::None
         };
-        *self = Self { field: self.field, requested, applied, resize: Resize::Stable, retry: None, raise };
+        let resources_kept = self.resources_kept || self.applied != 0 || applied != 0;
+        let ui_format = if applied != 0 { self.ui_format } else { 0 };
+        *self = Self {
+            field: self.field,
+            ui_tagged: self.ui_tagged,
+            ui_format,
+            minimal_options: self.minimal_options,
+            resources_kept,
+            requested,
+            applied,
+            resize: Resize::Stable,
+            retry: None,
+            raise,
+        };
         true
     }
 }
@@ -613,6 +654,7 @@ fn load(path: &Path) -> Result<Sl, String> {
         get_new_frame_token: get!(c"slGetNewFrameToken", abi::SlGetNewFrameToken),
         set_d3d_device: get!(c"slSetD3DDevice", abi::SlSetD3DDevice),
         evaluate_feature: get!(c"slEvaluateFeature", abi::SlEvaluateFeature),
+        free_resources: get!(c"slFreeResources", abi::SlFreeResources),
     })
 }
 
@@ -886,6 +928,48 @@ pub(crate) struct Frame<'a> {
     /// in the state given; tagged where there is one.
     pub distortion: Option<(&'a ID3D12Resource, [u32; 2])>,
     pub hudless: Option<(&'a ID3D12Resource, u32)>,
+    /// Premultiplied SDR UI overlay at the back buffer's size: `(resource, state, dxgi_format)`.
+    pub ui: Option<(&'a ID3D12Resource, u32, u32)>,
+}
+
+fn ui_alpha_enabled_from(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+/// Whether `BUFFER_UI_COLOR_AND_ALPHA` tagging + UI recomposition is enabled (`LARP_FG_UI_ALPHA=0` disables).
+pub(super) fn ui_alpha_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = ui_alpha_enabled_from(std::env::var("LARP_FG_UI_ALPHA").ok().as_deref());
+        if !on {
+            tracing::info!("Streamline: LARP_FG_UI_ALPHA=0; UI recomposition tagging disabled");
+        }
+        on
+    })
+}
+
+/// Kill switch (`LARP_SL_RETAIN_ON_OFF=1`) to retain DLSS-G VRAM even when frame generation is turned off.
+fn retain_on_off() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("LARP_SL_RETAIN_ON_OFF")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Whether the player still wants DLSS frame generation active (e.g. transiently paused in a menu).
+pub(super) fn retain_wanted() -> bool {
+    requested() != 0 && super::dlss::active_dlss() && super::framegen::allows_dlss()
+}
+
+/// Whether turning DLSS-G off on this present will also release its VRAM (`slFreeResources`),
+/// so the caller should settle in-flight presentation lists first.
+pub(super) fn wants_free_on_off() -> bool {
+    if !ready() || retain_on_off() || retain_wanted() {
+        return false;
+    }
+    let given = given();
+    given.on() || given.resources_kept
 }
 
 /// The title's camera as Streamline takes it (row vectors, its layout):
@@ -1115,7 +1199,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         }
         fit
     });
-    let tagged = match frame {
+    let (tagged, ui_format) = match frame {
         Some(f) if count > 0 => {
             let sizes = [f.render, f.vectors_size, size];
             let mut last_sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1138,6 +1222,11 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                 Some(r) => abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
                 None => abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
             };
+            let ui_input = f.ui.filter(|_| ui_alpha_enabled() && f.hudless.is_some());
+            let mut ui = ui_input.map(|(t, state, _)| abi::Resource::texture(t.as_raw(), state));
+            let ui_ptr = ui.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
+            let ui_extent = if ui.is_some() { abi::Extent::sized(size) } else { abi::Extent::sized([0, 0]) };
+            let ui_fmt = ui_input.map_or(0, |(_, _, fmt)| fmt);
             let mut distortion = f.distortion.map(|(t, _)| abi::Resource::texture(t.as_raw(), INPUT_STATE));
             let field = distortion.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
             let extent = f.distortion.map_or(size, |(_, extent)| extent);
@@ -1146,11 +1235,16 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
                 hudless_tag,
                 abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+                abi::ResourceTag::new(ui_ptr, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, ui_extent),
                 abi::ResourceTag::new(field, abi::BUFFER_DISTORTION, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(extent)),
             ];
             let mut tag_count = 3usize;
             if let Some(bb) = backbuffer_tag(size) {
                 tags[tag_count] = bb;
+                tag_count += 1;
+            }
+            if given.ui_tagged || ui.is_some() {
+                tags[tag_count] = abi::ResourceTag::new(ui_ptr, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, ui_extent);
                 tag_count += 1;
             }
             // Clear a previous field exactly once before presenting an unwarped frame.
@@ -1164,6 +1258,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let tagged = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
             if tagged == abi::RESULT_OK {
                 given.field = distortion.is_some();
+                given.ui_tagged = ui.is_some();
             } else {
                 if distortion.is_some() {
                     super::framewarp::refused();
@@ -1183,53 +1278,76 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                 mvec_scale = ?constants.mvec_scale,
                 camera = camera_of(f).is_some(),
                 hudless = f.hudless.is_some(),
+                ui_alpha = ui.is_some(),
                 "Streamline frame generation: the first frame with depth and motion vectors tagged"
             );
-            // Said once each, when the title's camera or the colour without
-            // the interface comes or goes.
+            // Said once each, when the title's camera, HUD-less colour, or UI alpha comes or goes.
             static HAD: AtomicU32 = AtomicU32::new(u32::MAX);
-            let has = u32::from(camera_of(f).is_some()) | (u32::from(f.hudless.is_some()) << 1);
+            let has = u32::from(camera_of(f).is_some())
+                | (u32::from(f.hudless.is_some()) << 1)
+                | (u32::from(ui.is_some()) << 2);
             if HAD.swap(has, Relaxed) != has {
                 tracing::info!(
                     camera = camera_of(f).is_some(),
                     hudless = f.hudless.is_some(),
-                    "Streamline: the title's camera (else a still one at the origin) and the colour without the interface, as given now"
+                    ui_alpha = ui.is_some(),
+                    "Streamline: the title's camera, HUD-less colour and UI alpha, as given now"
                 );
             }
             let done = code == abi::RESULT_OK && tagged == abi::RESULT_OK;
             if done {
                 *last_sizes = Some(sizes);
             }
-            done
+            (done, if done { ui_fmt } else { 0 })
         }
         _ => {
-            if given.on() || given.field {
+            if given.on() || given.field || given.ui_tagged {
                 // What was tagged may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER, abi::BUFFER_DISTORTION]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-                let count = if given.field { 5 } else { 4 };
+                let mut tags = [abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)); 6];
+                let mut tag_count = 0usize;
+                for kind in [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER] {
+                    tags[tag_count] = abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size));
+                    tag_count += 1;
+                }
+                if given.ui_tagged {
+                    tags[tag_count] = abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([0, 0]));
+                    tag_count += 1;
+                }
+                if given.field {
+                    tags[tag_count] = abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_DISTORTION, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size));
+                    tag_count += 1;
+                }
                 // SAFETY: null tags.
-                if unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) } == abi::RESULT_OK {
+                if unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tag_count as u32, std::ptr::null_mut()) } == abi::RESULT_OK {
                     given.field = false;
+                    given.ui_tagged = false;
                 }
             }
-            false
+            (false, 0)
         }
     };
     let on = tagged && count > 0;
     let wanted = if on { count } else { 0 };
+    let retain = count > 0 || retain_on_off() || retain_wanted();
     let change = given.needs(wanted);
-    if change || matches!(given.raise, Raise::Try(_)) {
+    let mut want_ui_format = if on && !given.minimal_options { ui_format } else { 0 };
+    let ui_change = on && given.ui_format != want_ui_format;
+    if change || ui_change || matches!(given.raise, Raise::Try(_)) {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = if on || retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
         options.num_back_buffers = buffers;
         options.color_width = size[0];
         options.color_height = size[1];
+        options.ui_buffer_format = want_ui_format;
+        options.enable_user_interface_recomposition = abi::boolean(on && want_ui_format != 0);
         options.on_error_callback = Some(present_error);
         options.num_frames_to_generate = 1;
         let mut said = 1;
         if !change && let Raise::Try(next) = given.raise {
             options.num_frames_to_generate = next;
+        } else if !change && ui_change && given.on() {
+            options.num_frames_to_generate = given.applied;
+            said = given.applied;
         } else if on {
             // The most the driver makes for these back buffers and size.
             let mut state = abi::DlssgState::default();
@@ -1243,6 +1361,21 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         }
         // SAFETY: filled options for the viewport, on the presenting thread.
         let mut code = unsafe { (functions.set_options)(&viewport, &options) };
+        // External unlockers or legacy plugins may reject explicit UI recomposition fields.
+        if on && !fine(code) && want_ui_format != 0 && !given.minimal_options {
+            let mut minimal = options;
+            minimal.ui_buffer_format = 0;
+            minimal.enable_user_interface_recomposition = abi::FALSE;
+            // SAFETY: as above.
+            let retry = unsafe { (functions.set_options)(&viewport, &minimal) };
+            if fine(retry) {
+                options = minimal;
+                code = retry;
+                want_ui_format = 0;
+                given.minimal_options = true;
+                tracing::info!("Streamline: slDLSSGSetOptions accepted minimal options without UI recomposition (compatibility fallback)");
+            }
+        }
         // A count the driver refuses although the Unlocker is loaded: its own most, for the rest of the run.
         if on && UNLOCKED.load(Relaxed) && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM && options.num_frames_to_generate > said {
             tracing::warn!(asked = options.num_frames_to_generate, said, "Streamline frame generation: the unlocked count was refused");
@@ -1257,12 +1390,26 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             on,
             requested = wanted,
             generated_each = applied,
+            ui_recomposition = want_ui_format != 0,
+            retain,
             code,
             result = abi::result_name(code),
             "Streamline frame generation options submitted"
         );
-        if given.accepted(wanted, applied, code) && !on {
-            SHOWN.store(0, Relaxed);
+        if given.accepted(wanted, applied, code) {
+            given.ui_format = if on { want_ui_format } else { 0 };
+            if !on {
+                SHOWN.store(0, Relaxed);
+            }
+        }
+    }
+    if given.take_free_when_off(retain) {
+        // SAFETY: DLSS-G is off and no longer retained; free its internal GPU allocations.
+        let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS_G, &viewport) };
+        if code == abi::RESULT_OK {
+            tracing::info!("Streamline: DLSS Frame Generation is off; its memory is given back");
+        } else {
+            once!(warn, "Streamline: slFreeResources(DLSS_G): {} ({code})", abi::result_name(code));
         }
     }
     if given.on() {
@@ -1392,11 +1539,13 @@ pub(crate) fn shown_for_one() -> Option<f32> {
     Some(now.2.saturating_sub(all) as f32 / of as f32)
 }
 
-/// Even with the setting switched Off, finish a pending resize at present.
+/// Even with the setting switched Off, finish a pending resize or release retained DLSS-G VRAM.
 pub(crate) fn needs_off() -> bool {
     let mut given = given();
     // Cancel a pending lower trial even when no On request has succeeded.
-    given.needs(0) || given.resize == Resize::HoldOff
+    given.needs(0)
+        || given.resize == Resize::HoldOff
+        || (given.resources_kept && !retain_on_off() && !retain_wanted())
 }
 
 /// Extra frames in the last accepted options (0 off). See [`shown_each`] for actual output.
@@ -1793,5 +1942,37 @@ mod tests {
         assert_eq!(tag.kind, abi::BUFFER_BACKBUFFER);
         assert_eq!(tag.lifecycle, abi::VALID_UNTIL_PRESENT);
         assert_eq!(tag.extent, abi::Extent::sized([3840, 2160]));
+    }
+
+    #[test]
+    fn dlssg_resources_free_once_when_unasked_and_stay_retained_during_pause() {
+        let mut g = Given::OFF;
+        assert!(!g.take_free_when_off(false));
+        assert!(g.accepted(2, 2, abi::RESULT_OK));
+        assert!(!g.take_free_when_off(true));
+        assert!(!g.take_free_when_off(false), "never free while still on");
+        // Pause menu turns DLSS-G off with retain=true: keep VRAM for instant resume.
+        assert!(g.accepted(0, 0, abi::RESULT_OK));
+        assert!(!g.take_free_when_off(true));
+        assert!(g.resources_kept);
+        // User turns FG off while paused (retain=false): free exactly once.
+        assert!(g.take_free_when_off(false));
+        assert!(!g.take_free_when_off(false));
+        // Re-enabling re-arms free on the next user disable.
+        assert!(g.accepted(1, 1, abi::RESULT_OK));
+        assert!(g.accepted(0, 0, abi::RESULT_OK));
+        assert!(g.take_free_when_off(false));
+        assert!(!g.take_free_when_off(false));
+    }
+
+    #[test]
+    fn ui_alpha_tagging_defaults_on_and_respects_opt_out() {
+        assert!(ui_alpha_enabled_from(None));
+        assert!(ui_alpha_enabled_from(Some("")));
+        assert!(ui_alpha_enabled_from(Some("1")));
+        assert!(ui_alpha_enabled_from(Some("on")));
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!ui_alpha_enabled_from(Some(off)), "{off}");
+        }
     }
 }

@@ -446,10 +446,11 @@ pub fn resetting() {
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
-    if upscaler_of(asked) != DLSS {
-        // Only a DLSS dispatch would let them go, and none comes now.
+    if upscaler_of(asked) != DLSS || !crate::rr::ready() {
+        // Only an active RR dispatch uses these guides.
         crate::rr::release_guides();
     }
+    crate::full_pt::release_if_off();
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -2113,14 +2114,13 @@ impl SrBackoff {
     }
 
     /// Return the next hold only if this sample warrants releasing SR.
+    /// Adapted from Larp More Better v0.9.1 (8e9044a, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE):
+    /// release idle NGX SR after the 3 s / 4-frame grace window so only one NGX upscaler feature
+    /// stays resident in VRAM during RR, while keeping backoff holds against rapid fallback thrash
+    /// and explicit `LARP_DLSS_KEEP_SR=1` overrides.
     fn next_hold(&self, now: Instant, memory: SrMemory) -> Option<Duration> {
         let figures = memory.valid();
         let over_target = figures.is_some_and(|m| m.used > m.target());
-        // A title-pool refusal alone can raise pressure to level 4 even
-        // when the card has ample room for the resident fallback.
-        if !over_target && figures.is_some_and(|m| keep_sr_room(m.budget, m.used)) {
-            return None;
-        }
         if over_target || memory.pressure >= crate::cardmem::MOST_PRESSURE {
             // Protect quick recreations through brief fades. A pressure-driven
             // eviction must not lengthen the next hold.
@@ -2131,8 +2131,6 @@ impl SrBackoff {
             }
             return Some(SR_HOLD_LEAST);
         }
-        // Without a usable budget, wait for the next sample.
-        figures?;
         match *self {
             Self::Held { since, hold } => {
                 (now.saturating_duration_since(since) >= hold).then_some((hold * 2).min(SR_HOLD_MOST))
@@ -2152,7 +2150,7 @@ struct SrIdle {
 
 impl SrIdle {
     // Brief fades can alternate RR and SR (Xmarc / @recompdev). Require
-    // both elapsed time and consecutive successes before querying DXGI.
+    // both elapsed time and consecutive successes before releasing SR.
     fn after_rr(
         &mut self,
         dispatch: u64,
@@ -2185,13 +2183,19 @@ impl SrIdle {
     }
 }
 
-// A resident feature needs less spare memory than a speculative creation.
-fn keep_sr_room(budget: u64, used: u64) -> bool {
-    budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
+/// `LARP_RR_PREWARM_SR`: opt-in (default OFF, matching Larp More Better v0.9.1) so NGX SR
+/// is not speculatively allocated alongside NGX RR. `plain_upscale` handles menu gaps without SR.
+fn prewarm_sr_for(raw: Option<&str>) -> bool {
+    larp_core::switch::is_on(raw)
+}
+
+fn prewarm_sr_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| prewarm_sr_for(std::env::var("LARP_RR_PREWARM_SR").ok().as_deref()))
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
-// SR on that creation if there's room and the fallback slot is vacant.
+// SR on that creation only when opted in, there's room and the fallback slot is vacant.
 // Check vacancy under the same lock as creation so a concurrent SR
 // evaluation can never lose its feature or its refusal history.
 fn standby_request(sr: FeatureRequest, resident: bool, refused: Option<FeatureRequest>) -> Option<FeatureRequest> {
@@ -3042,7 +3046,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                         idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, SrMemory::fresh)
                     }) {
                         tracing::info!("DLSS: released idle SR while RR is active");
-                    } else if keep != Some(false) && made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
+                    } else if keep != Some(false) && made && prewarm_sr_enabled() {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
                             && should_prewarm_sr(SrMemory::fresh(), Instant::now(), &SR_BACKOFF)
@@ -3117,7 +3121,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         }
 
         if evaluated_reset.is_none() {
-            if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
+            if !crate::rr::ready() {
+                let _ = release_idle(&ctx.rr_feature, |_| true);
                 crate::rr::release_guides();
             }
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, request);
@@ -3902,29 +3907,26 @@ mod tests {
     }
 
     #[test]
-    fn sr_on_12gb_stays_until_headroom_changes() {
-        use super::{keep_sr_room, prewarm_room};
+    fn sr_on_all_cards_releases_after_rr_grace_and_prewarm_defaults_off() {
+        use super::{prewarm_room, prewarm_sr_for};
         let gb = 1u64 << 30;
-        let (budget, used) = (101 * gb / 10, 88 * gb / 10);
-        assert!(keep_sr_room(budget, used));
-        assert!(!prewarm_room(budget, used));
-        assert!(keep_sr_room(10 * gb, 9 * gb));
-        assert!(!keep_sr_room(10 * gb - 1, 0));
-        assert!(!keep_sr_room(budget, budget + 1));
+        let (budget, used) = (15 * gb, 8 * gb);
+        assert!(prewarm_room(budget, used));
+        assert!(!prewarm_sr_for(None));
+        assert!(!prewarm_sr_for(Some("")));
+        assert!(!prewarm_sr_for(Some("0")));
+        assert!(prewarm_sr_for(Some("1")));
+        assert!(prewarm_sr_for(Some("true")));
         let mut idle = SrIdle::default();
         let backoff = Mutex::new(SrBackoff::Armed);
         let start = Instant::now();
-        let mut queries = 0;
-        for dispatch in 0..=60 {
-            let now = start + Duration::from_millis(dispatch * 100);
-            assert!(!idle.after_rr(dispatch + 1, None, now, &backoff, || {
-                queries += 1;
+        for dispatch in 1..=3 {
+            assert!(!idle.after_rr(dispatch, None, start + Duration::from_secs(dispatch - 1), &backoff, || {
                 sr_memory(budget, used, 0)
             }));
         }
-        assert_eq!(queries, 1);
-        assert!(idle.after_rr(62, None, start + Duration::from_millis(6100), &backoff, || {
-            sr_memory(budget, budget - gb + 1, 0)
+        assert!(idle.after_rr(4, None, start + Duration::from_secs(3), &backoff, || {
+            sr_memory(budget, used, 0)
         }));
     }
 
@@ -3946,7 +3948,7 @@ mod tests {
             assert_eq!(sr_run(made + Duration::from_secs(10), &backoff, tight), !held);
         }
         // Each quick return doubles the hold up to ten minutes, and SR is
-        // released once a hold has passed with the card short of room.
+        // released once the hold has passed regardless of card headroom.
         let mut backoff = Mutex::new(SrBackoff::Armed);
         let mut now = start;
         assert!(sr_run(now, &backoff, tight));
@@ -3957,11 +3959,10 @@ mod tests {
             now = made + Duration::from_secs(hold);
             assert!(sr_run(now, &backoff, tight), "hold {hold} s never ended");
         }
-        // With room, a passed hold still keeps SR.
+        // After a hold expires, roomy cards release idle SR as well.
         let made = now + Duration::from_secs(4);
         backoff.get_mut().unwrap().created(made);
-        assert!(!sr_run(made + Duration::from_secs(700), &backoff, sr_memory(11 << 30, 9 << 30, 0)));
-        assert!(sr_run(made + Duration::from_secs(710), &backoff, tight));
+        assert!(sr_run(made + Duration::from_secs(700), &backoff, sr_memory(15 << 30, 9 << 30, 0)));
     }
 
     #[test]
@@ -3976,7 +3977,7 @@ mod tests {
             sr_memory(budget, target + 1, 0),
             sr_memory(budget, target + 1, 4),
             sr_memory(40 << 30, 39 << 30, 4), // Over target with a full GiB free.
-            sr_memory(budget, (14 << 30) + 1, 4), // Below target, but less than 1 GiB free.
+            sr_memory(budget, (14 << 30) + 1, 4), // Below target, but critical pressure.
             SrMemory { figures: None, pressure: 4 },
             sr_memory(0, 0, 4),
         ] {
@@ -3996,17 +3997,16 @@ mod tests {
     }
 
     #[test]
-    fn sr_pool_pressure_respects_card_headroom_and_the_normal_hold() {
+    fn sr_hold_respects_normal_duration_under_subcritical_pressure() {
         let since = Instant::now();
         let held = SrBackoff::Held { since, hold: SR_HOLD_MOST };
-        let roomy = sr_memory(15 << 30, 10 << 30, 4);
-        assert_eq!(SrBackoff::Armed.next_hold(since, roomy), None);
-        assert_eq!(held.next_hold(since + SR_HOLD_MOST, roomy), None);
-
-        // Level 3 below target cannot shorten a hold even with little room.
+        // Level 3 below target cannot shorten an active hold.
         let tight = sr_memory(15 << 30, (14 << 30) + 1, 3);
         assert_eq!(held.next_hold(since + SrBackoff::RECREATE_WINDOW, tight), None);
         assert_eq!(held.next_hold(since + SR_HOLD_MOST, tight), Some(SR_HOLD_MOST));
+        // Armed releases immediately after the grace window even on a roomy card.
+        let roomy = sr_memory(15 << 30, 10 << 30, 0);
+        assert_eq!(SrBackoff::Armed.next_hold(since, roomy), Some(super::SR_HOLD_LEAST));
     }
 
     #[test]
@@ -4020,7 +4020,7 @@ mod tests {
     }
 
     #[test]
-    fn sr_samples_during_a_hold_and_defers_eviction_without_a_budget() {
+    fn sr_samples_during_a_hold_and_releases_when_hold_expires() {
         let start = Instant::now();
         let backoff = Mutex::new(SrBackoff::Held { since: start, hold: SR_HOLD_MOST });
         let mut idle = SrIdle::default();
@@ -4033,9 +4033,7 @@ mod tests {
         }
         assert_eq!(queries, 2);
         let expired = start + SR_HOLD_MOST;
-        assert!(!sr_run(expired, &backoff, SrMemory { figures: None, pressure: 0 }));
-        assert!(!sr_run(expired + Duration::from_secs(4), &backoff, sr_memory(0, 1, 2)));
-        assert!(sr_run(expired + Duration::from_secs(8), &backoff, sr_memory(11 << 30, (10 << 30) + 1, 0)));
+        assert!(sr_run(expired, &backoff, SrMemory { figures: None, pressure: 0 }));
     }
 
     #[test]

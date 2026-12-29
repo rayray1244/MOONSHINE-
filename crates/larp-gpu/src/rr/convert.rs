@@ -1179,6 +1179,7 @@ fn run_with(
         list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table.gpu);
         if let Some(world) = world {
+            list.keep(world);
             list.list.SetComputeRootUnorderedAccessView(2, world.GetGPUVirtualAddress());
         }
         list.list.Dispatch(words[0].div_ceil(GROUP), words[1].div_ceil(GROUP), 1);
@@ -1230,7 +1231,7 @@ pub(super) fn record(
     let mut outputs = targets(&host.device, render, [hit, color.is_some()])?;
     let drown = paths.is_some() && crate::full_pt::drowns();
     outputs.color = color.filter(|_| raw || drown).and_then(|color| color_target(&host.device, render, color));
-    let quick = paths.and(crate::full_pt::quick());
+    let quick = paths.as_ref().and_then(|_| crate::full_pt::quick());
     outputs.quick = quick.and_then(|_| quick_target(&host.device, render));
     let present = [
         Some(&outputs.albedo),
@@ -1271,7 +1272,7 @@ pub(super) fn record(
         words[15] |= 1 << 10 | ((quick * 255.0) as u32).min(255) << 16;
     }
     let world = paths.or_else(crate::full_pt::buffer);
-    run_with(list, (&made.root, &made.pso), &table, &words, &writes, world);
+    run_with(list, (&made.root, &made.pso), &table, &words, &writes, world.as_ref());
     drop(writes);
     Ok(outputs)
 }

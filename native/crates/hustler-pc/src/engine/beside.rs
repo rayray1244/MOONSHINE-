@@ -1,3 +1,6 @@
+// MOONSHINE v0.13.0, 2026-12-29. Surgical KIND_04 async rays (0x1847) and P42 (0xCE_F7E0)
+// 0x3B00->0x2300 async context fix adapted from Larp More Better v0.9.1 (8e9044a),
+// GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE.
 //! Dispatches beside the drawing, with more recording threads than the engine was built with.
 //!
 //! The engine can record some of a frame's dispatches into lists for queues of their own, and the card does them while it draws. Each of its recording
@@ -28,7 +31,8 @@
 //! context it stays with the drawing ([`general_beside`]).
 use std::arch::x86_64::cmpxchg16b;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use larp_game::mips::CallSite;
@@ -36,6 +40,53 @@ use larp_game::subrender::{self, Site};
 
 /// How many places: more than a frame has jobs.
 const COUNT: usize = 256;
+
+/// Async-compute work kind bits used by surgical `KIND_04` async rays (`0x1847`)
+/// and the P42 (`0xCE_F7E0`) `0x3B00 -> 0x2300` async context fix.
+const KIND_04: u32 = 0x0004;
+const KIND_40: u32 = 0x0040;
+const KIND_1800: u32 = 0x1800;
+const GOOD_KINDS_BASE: u32 = 0x1843;
+const GOOD_KINDS_SURGICAL_K4: u32 = GOOD_KINDS_BASE | KIND_04; // 0x1847
+
+/// Phase function RVAs for P42 (`0xCE_F7E0`) and surgical `KIND_04` consumers.
+/// - P42 (`0xCE_F7E0`): its `0x1800` tail calls return immediately unless phase == `0x3A`
+///   (`0xC0_2530`), so stripping `0x1800` (`0x3B00 -> 0x2300`) prevents wasted context loans.
+/// - `P01` Lighting (`0x15B_4AA0`), `P1B` (`0x6B_6700`), `P1C` (`0xD2_99F0`): kept on
+///   graphics under surgical `KIND_04` so only chained async-ray producer `P52` (`0xC4_CE50`)
+///   borrows a lent context for `KIND_04`.
+const P42_FN_RVA: usize = 0xCE_F7E0;
+const P01_LIGHTING_FN_RVA: usize = 0x15B_4AA0;
+const P1B_FN_RVA: usize = 0x6B_6700;
+const P1C_FN_RVA: usize = 0xD2_99F0;
+
+// Verified retail 1.0.2.1 RVAs and instruction bytes for surgical `KIND_04` async rays.
+const ASYNC_PRED_RVA: usize = 0x0522_DDA0;
+const KIND40_CALL_SITE: CallSite = CallSite { rva: 0x0325_EDD8, bytes: [0xE8, 0x23, 0x2C, 0xD3, 0xFE] }; // call 0x01F9_1A00
+const K4_PRED_JMP_SITE: Site = Site { rva: 0x006B_6DA5, old: &[0xE9, 0xF6, 0x6F, 0xB7, 0x04] }; // jmp 0x0522_DDA0
+const KIND04_MODE_BYTE_RVA: usize = 0x09DD_8F30; // written by 0x0577_9E44 -> 0x0577_9E49
+const KIND04_LATCH_CALL_SITE: Site = Site { rva: 0x0577_9E44, old: &[0xE8, 0x57, 0xCF, 0xF3, 0xFA] }; // call 0x006B_6DA0
+const KIND04_LATCH_MOV_SITE: Site = Site { rva: 0x0577_9E49, old: &[0x88, 0x05, 0xE1, 0xF0, 0x65, 0x04] }; // mov [0x09DD_8F30], al
+const X_READY_FN_RVA: usize = 0x04FD_8550;
+/// 4 kind-4-only call sites to `0x04FD_8550(0)` (the other 42 callers stay untouched).
+const K4_X_READY_SITES: [CallSite; 4] = [
+    CallSite { rva: 0x006B_6CF8, bytes: [0xE8, 0x53, 0x18, 0x92, 0x04] },
+    CallSite { rva: 0x006B_6D56, bytes: [0xE8, 0xF5, 0x17, 0x92, 0x04] },
+    CallSite { rva: 0x00C4_CF8B, bytes: [0xE8, 0xC0, 0xB5, 0x38, 0x04] },
+    CallSite { rva: 0x015B_4E0F, bytes: [0xE8, 0x3C, 0x37, 0xA2, 0x03] },
+];
+/// Loan-aware backstop at `0x0337_5DB3 -> call 0x006B_6DA0` inside `0x0337_5C50`:
+/// keeps any unloaned thread from dereferencing null `TLS+0x1108` at `0x0337_5E26`.
+const K4_LOCAL_FB_SITE: CallSite = CallSite { rva: 0x0337_5DB3, bytes: [0xE8, 0xE8, 0x0F, 0x34, 0xFD] };
+/// Keeps graphics ray-input release intact when `KIND_04` is lent (`call 0x006B_6D90` -> `xor eax, eax; nop3`).
+const K4_RAY_INPUTS_RELEASE_SITE: Site = Site { rva: 0x00C4_CFBA, old: &[0xE8, 0xD1, 0x9D, 0xA6, 0xFF] };
+const K4_RAY_INPUTS_RELEASE_FALSE: [u8; 5] = [0x31, 0xC0, 0x0F, 0x1F, 0x00];
+/// Graphics ray-return wait at `0x0337_6049 -> call 0x04E3_9D60`: transitions borrowed
+/// inputs (`borrowed & 1 != 0`, e.g. depth) on graphics before updating tracked state.
+const K4_RAY_RETURN_WAIT_SITE: CallSite = CallSite { rva: 0x0337_6049, bytes: [0xE8, 0x12, 0x3D, 0xAC, 0x01] };
+const LIST_WAIT_FN_RVA: usize = 0x04E3_9D60;
+const LIST_TRANSITION_FN_RVA: usize = 0x008C_F630;
+const RAY_INPUT_LIST_FN_RVA: usize = 0x004E_69F0;
 
 /// No queue chosen, in a place or in a mark.
 const NONE: u8 = 0xFF;
@@ -89,12 +140,93 @@ pub(super) struct Beside {
     /// The kinds of work that may; with several of these each has its stretch of frames ([`Self::stretch_ends`]).
     may: Vec<u32>,
     turn: AtomicUsize,
+    /// Whether surgical `KIND_04` async rays (`0x1847`) hooks were verified and installed.
+    surgical_k4: bool,
 }
 
 static BESIDE: OnceLock<Beside> = OnceLock::new();
 
+/// Base address for surgical `KIND_04` hooks (and unit tests).
+static K4_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Per-frame latch sampled once per frame at `0x0325_EDD8`: keeps `pred(4)` (`0x006B_6DA0`),
+/// `[0x09DD_8F30]`, and the 4 `K4_X_READY_SITES` (`0x04FD_8550(0)`) consistent for the whole frame.
+static K4_FRAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Telemetry counters for surgical `KIND_04` async rays.
+static K4_LOCAL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static K4_RAY_RETURNS: AtomicU64 = AtomicU64::new(0);
+
 /// How often general work would have gone beside the drawing in a job without a second context ([`general_beside`]).
 static STAYED: AtomicU32 = AtomicU32::new(0);
+
+/// Kill switch for surgical `KIND_04` async rays (`LARP_PC_BESIDE_SURGICAL_K4=0|off|false|no` disables).
+fn surgical_k4_enabled(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Promotes the unset default `[0x1843]` to `[0x1847]` when surgical `KIND_04` is enabled,
+/// rejects `KIND_04` without `KIND_40`, and strips `KIND_04` cleanly if disabled.
+/// Returns `true` when at least one stretch requests `KIND_04` and requires surgical hooks.
+fn resolve_surgical_k4_plan(may: &mut [u32], explicit_env: bool, surgical_enabled: bool, all_kinds: u32) -> bool {
+    if !explicit_env && surgical_enabled && may == [GOOD_KINDS_BASE] && (all_kinds & GOOD_KINDS_SURGICAL_K4) == GOOD_KINDS_SURGICAL_K4 {
+        may[0] = GOOD_KINDS_SURGICAL_K4;
+    }
+    let mut wants_k4 = false;
+    for kinds in may.iter_mut() {
+        if (*kinds & KIND_04) != 0 {
+            if !surgical_enabled || (*kinds & KIND_40) == 0 {
+                *kinds &= !KIND_04;
+            } else {
+                wants_k4 = true;
+            }
+        }
+    }
+    wants_k4
+}
+
+/// Effective async-compute kind bits for which `job` actually requires a lent second context:
+/// - P42 (`0xCE_F7E0`): strips `0x1800` (`0x3B00 -> 0x2300`) because its `0x1800` tail calls
+///   are no-ops unless phase == `0x3A` (`0xC0_2530`), avoiding wasted context loans.
+/// - Surgical `KIND_04` consumers (`P01` Lighting `0x15B_4AA0`, `P1B` `0x6B_6700`,
+///   `P1C` `0xD2_99F0`): strips `KIND_04` (`0x4`) when `surgical_k4` is active so only `P52`
+///   (`0xC4_CE50`) borrows a context for `KIND_04`, while `0x0337_5DB3` and `0x0337_5E31` keep
+///   unloaned consumers safely on graphics.
+#[inline]
+fn effective_uses(job: usize, kinds: u32, surgical_k4: bool) -> u32 {
+    let mut eff = if job == P42_FN_RVA { kinds & !KIND_1800 } else { kinds };
+    if surgical_k4 && matches!(job, P01_LIGHTING_FN_RVA | P1B_FN_RVA | P1C_FN_RVA) {
+        eff &= !KIND_04;
+    }
+    eff
+}
+
+/// Computes the per-frame `KIND_04` latch sampled once per frame at `0x0325_EDD8`.
+#[inline]
+fn k4_frame_latch_value(prepared_kinds: u32, switch_on: bool, kind40_on: bool, x_ready: bool) -> bool {
+    switch_on && kind40_on && x_ready && (prepared_kinds & (KIND_04 | KIND_40)) == (KIND_04 | KIND_40)
+}
+
+/// Pure predicate for the `0x0337_5DB3` loan-aware kind-`0x4` context-pick backstop.
+/// Returns `(allow_async_ctx, count_local_fallback)`.
+#[inline]
+fn k4_local_fallback_decision(pred4: bool, has_second: bool) -> (bool, bool) {
+    if !pred4 {
+        return (false, false);
+    }
+    if has_second { (true, false) } else { (false, true) }
+}
+
+/// Pure predicate for the surgical `0x0337_5E31` (`structures_beside`) consumer guard.
+#[inline]
+fn consumer_d940_decision(structures: u8, rays: u8, surgical_k4: bool, k4_frame_active: bool, has_second: bool) -> u8 {
+    if structures == 0 || rays == 0 {
+        return 0;
+    }
+    if surgical_k4 && (!k4_frame_active || !has_second) {
+        return 0;
+    }
+    1
+}
 
 /// `None`: every recording thread has a second context of its own, or none does.
 pub(super) fn get() -> Option<&'static Beside> {
@@ -205,7 +337,7 @@ impl Beside {
         let job = unsafe { self.function(record) };
         let uses = self.table.uses;
         match uses.binary_search_by_key(&job, |u| u.0) {
-            Ok(k) => uses[k].1 & self.in_use() != 0,
+            Ok(k) => effective_uses(job, uses[k].1, self.surgical_k4) & self.in_use() != 0,
             Err(_) => self.table.drawing.binary_search(&job).is_err(),
         }
     }
@@ -446,12 +578,30 @@ fn handed_over(_: usize, _: usize) {
 
 /// In place of the engine's question whether the ray structures are built beside the drawing, where the pass that shoots the lighting's rays asks it. With a yes
 /// that has its second context wait for them, even if its rays go with the first: a wait for nothing, and the job may have no second one then.
+/// Under surgical `KIND_04`, also verifies `K4_FRAME_ACTIVE` and that the calling thread actually holds a live second context (`TLS+0x1108 != 0`), keeping
+/// unloaned consumer phases (`P01`, `P1B`, `P1C`) on the graphics `D938` wait arm.
 extern "system" fn structures_beside() -> u8 {
     let b = BESIDE.get().expect("set before the call comes here");
     // SAFETY: two questions of the engine's, which take nothing: the one the call was to, and whether this pass's rays go there.
     let [structures, rays] =
         [goes_to(b.base, &b.table.structures), b.base + b.table.rays].map(|at| unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(at) }());
-    structures & rays
+    let has_second = if b.surgical_k4 {
+        let block = super::thread_block();
+        // SAFETY: the calling thread's own TLS block when non-zero.
+        block != 0 && unsafe { has_second_context(b.table, block) }
+    } else {
+        true
+    };
+    consumer_d940_decision(structures, rays, b.surgical_k4, K4_FRAME_ACTIVE.load(Acquire), has_second)
+}
+
+/// Whether the thread with this static block currently holds a live second context (`TLS+0x1108 != 0`).
+///
+/// # Safety
+/// A live title TLS block of the engine's.
+unsafe fn has_second_context(table: &subrender::Beside, block: usize) -> bool {
+    // SAFETY: the caller's.
+    unsafe { get_at::<usize>(block + table.second) != 0 }
 }
 
 /// Whether the thread with this static block records a job without a second context.
@@ -460,7 +610,186 @@ extern "system" fn structures_beside() -> u8 {
 /// A block of the engine's.
 unsafe fn has_none(table: &subrender::Beside, block: usize) -> bool {
     // SAFETY: the caller's.
-    unsafe { get_at::<u8>(block + table.thread_flags) & table.records != 0 && get_at::<usize>(block + table.second) == 0 }
+    unsafe { get_at::<u8>(block + table.thread_flags) & table.records != 0 && !has_second_context(table, block) }
+}
+
+/// Replaces `0x0325_EDD8 -> call 0x01F9_1A00`: samples `X_READY_FN_RVA(0)` once per frame
+/// to latch `K4_FRAME_ACTIVE` and keeps `[0x09DD_8F30]` in lockstep.
+extern "system" fn k40_frame_latch() -> u8 {
+    let Some(b) = BESIDE.get() else { return 0 };
+    // SAFETY: verified retail zero-arg kind-0x40 predicate `0x01F9_1A00`.
+    let kind40_on = unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(goes_to(b.base, &KIND40_CALL_SITE)) }();
+    if b.surgical_k4 {
+        // SAFETY: engine's prepared-frame kinds word and verified `0x04FD_8550(0)` readiness query.
+        let prepared = unsafe { get_at::<u32>(b.kinds_at) };
+        let k4_frame = if kind40_on != 0 && b.on() && (prepared & (KIND_04 | KIND_40)) == (KIND_04 | KIND_40) {
+            let x_ready = unsafe { std::mem::transmute::<usize, extern "system" fn(u32) -> u8>(b.base + X_READY_FN_RVA) }(0) != 0;
+            k4_frame_latch_value(prepared, true, true, x_ready)
+        } else {
+            false
+        };
+        K4_FRAME_ACTIVE.store(k4_frame, Release);
+        // SAFETY: retail kind-4 mode byte `[0x09DD_8F30]` verified by `KIND04_LATCH_MOV_SITE`.
+        unsafe { put_at(b.base + KIND04_MODE_BYTE_RVA, u8::from(k4_frame)) };
+    }
+    kind40_on
+}
+
+/// Tail-jump replacement for `0x006B_6DA5` (`0x006B_6DA0`: `mov ecx, 4; jmp 0x0522_DDA0`):
+/// keeps `pred(4)` strictly consistent with the per-frame `K4_FRAME_ACTIVE` latch while
+/// delegating active frames to retail `0x0522_DDA0(req_mask)`.
+extern "system" fn k4_pred(req_mask: u32) -> u8 {
+    if !K4_FRAME_ACTIVE.load(Acquire) {
+        return 0;
+    }
+    let base = K4_BASE.load(Acquire);
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: retail `0x0522_DDA0(req_mask)` is left unpatched and takes `u32 -> u8`.
+    let pred: extern "system" fn(u32) -> u8 = unsafe { std::mem::transmute(base + ASYNC_PRED_RVA) };
+    pred(req_mask)
+}
+
+/// Call-site replacement for the 4 kind-4-only `0x04FD_8550(0)` sites:
+/// serves `K4_FRAME_ACTIVE` when `KIND_04` is active in the frame, else forwards transparently
+/// to retail `0x04FD_8550(arg)`.
+extern "system" fn k4_x_ready(arg: u32) -> u8 {
+    let Some(b) = BESIDE.get() else { return 0 };
+    if b.surgical_k4 && b.on() && (b.in_use() & KIND_04) != 0 {
+        return u8::from(K4_FRAME_ACTIVE.load(Acquire));
+    }
+    // SAFETY: verified retail read-only readiness function `0x04FD_8550`.
+    let ready: extern "system" fn(u32) -> u8 = unsafe { std::mem::transmute(b.base + X_READY_FN_RVA) };
+    ready(arg)
+}
+
+/// Loan-aware backstop replacement for `0x0337_5DB3 -> call 0x006B_6DA0` inside `0x0337_5C50`.
+/// Keeps any unloaned thread (such as `P01`/`P1B`/`P1C` or inline render calls) from
+/// dereferencing null `TLS+0x1108` at `0x0337_5E26`.
+extern "system" fn k4_local_fallback() -> u8 {
+    let Some(b) = BESIDE.get() else { return 0 };
+    let pred4 = k4_pred(KIND_04) != 0;
+    let has_second = if pred4 {
+        let block = super::thread_block();
+        // SAFETY: calling thread's own TLS block when non-zero.
+        block != 0 && unsafe { has_second_context(b.table, block) }
+    } else {
+        false
+    };
+    let (allow, count_fb) = k4_local_fallback_decision(pred4, has_second);
+    if count_fb {
+        K4_LOCAL_FALLBACKS.fetch_add(1, Relaxed);
+    }
+    u8::from(allow)
+}
+
+type StateEntryFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u16, u8);
+type StateListFn = unsafe extern "system" fn(*const *mut c_void, *mut StateSink);
+
+#[repr(C)]
+struct StateSink {
+    target: *mut c_void,
+    entry: StateEntryFn,
+}
+
+unsafe extern "system" fn forward_borrowed_input(
+    sink: *mut c_void,
+    resource: *mut c_void,
+    range: *const c_void,
+    state: u16,
+    borrowed: u8,
+) {
+    if borrowed & 1 != 0 {
+        // SAFETY: `sink` points to our stack `StateSink` created in `transition_borrowed_ray_inputs`.
+        let sink = unsafe { &*sink.cast::<StateSink>() };
+        // SAFETY: forwards verbatim to the engine's transition callback.
+        unsafe { (sink.entry)(sink.target, resource, range, state, borrowed) };
+    }
+}
+
+unsafe extern "system" fn transition_borrowed_ray_inputs(rays: *const *mut c_void, sink: *mut StateSink) {
+    let base = K4_BASE.load(Acquire);
+    // SAFETY: verified retail ray-input list walker `0x004E_69F0`.
+    let ray_inputs: unsafe extern "system" fn(*mut c_void, *mut StateSink) = unsafe { std::mem::transmute(base + RAY_INPUT_LIST_FN_RVA) };
+    let mut borrowed_only = StateSink { target: sink.cast(), entry: forward_borrowed_input };
+    // SAFETY: `*rays` is the engine's ray-pass input object passed to `0x0337_6049`.
+    unsafe { ray_inputs(*rays, &mut borrowed_only) };
+}
+
+/// Replaces `0x0337_6049 -> call 0x04E3_9D60` (`LIST_WAIT_FN_RVA`):
+/// transitions borrowed inputs (e.g. depth moved to `READ_WITH_DEPTH_TEST` while async rays ran)
+/// on the graphics list before `wait` updates the engine's state tracker to `READ`, leaving
+/// compute-written ray outputs untouched.
+unsafe extern "system" fn k4_ray_return(
+    fence: *mut c_void,
+    graphics: *mut c_void,
+    rays: *const *mut c_void,
+    returned: StateListFn,
+) {
+    let base = K4_BASE.load(Acquire);
+    // SAFETY: verified retail list transition (`0x008C_F630`) and wait (`0x04E3_9D60`) helpers.
+    let transition: unsafe extern "system" fn(*mut c_void, *const *mut c_void, StateListFn) = unsafe { std::mem::transmute(base + LIST_TRANSITION_FN_RVA) };
+    let wait: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, StateListFn) = unsafe { std::mem::transmute(base + LIST_WAIT_FN_RVA) };
+    // SAFETY: engine arguments from `0x0337_6049`.
+    unsafe {
+        transition(graphics, rays, transition_borrowed_ray_inputs);
+        wait(fence, graphics, rays, returned);
+    }
+    K4_RAY_RETURNS.fetch_add(1, Relaxed);
+}
+
+/// Pre-verifies all retail 1.0.2.1 byte signatures required for surgical `KIND_04` async rays
+/// before patching any byte so a mismatch degrades cleanly without partial patches.
+///
+/// # Safety
+/// Mapped title image at `base` with no title thread running yet.
+unsafe fn verify_surgical_k4_sites(base: usize) -> Result<(), String> {
+    let check = |name: &str, rva: usize, expected: &[u8]| -> Result<(), String> {
+        // SAFETY: mapped image code at `base + rva`, caller's contract.
+        let actual = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(format!("surgical KIND_04 {name} at +{rva:#x} bytes mismatch"))
+        }
+    };
+    check("kind40_call", KIND40_CALL_SITE.rva, &KIND40_CALL_SITE.bytes)?;
+    check("k4_pred_jmp", K4_PRED_JMP_SITE.rva, K4_PRED_JMP_SITE.old)?;
+    check("k4_latch_call", KIND04_LATCH_CALL_SITE.rva, KIND04_LATCH_CALL_SITE.old)?;
+    check("k4_latch_mov", KIND04_LATCH_MOV_SITE.rva, KIND04_LATCH_MOV_SITE.old)?;
+    for (i, site) in K4_X_READY_SITES.iter().enumerate() {
+        check(&format!("k4_x_ready[{i}]"), site.rva, &site.bytes)?;
+    }
+    check("k4_local_fb", K4_LOCAL_FB_SITE.rva, &K4_LOCAL_FB_SITE.bytes)?;
+    check("k4_ray_inputs_release", K4_RAY_INPUTS_RELEASE_SITE.rva, K4_RAY_INPUTS_RELEASE_SITE.old)?;
+    check("k4_ray_return_wait", K4_RAY_RETURN_WAIT_SITE.rva, &K4_RAY_RETURN_WAIT_SITE.bytes)?;
+    Ok(())
+}
+
+/// Installs all pre-verified surgical `KIND_04` hooks.
+///
+/// # Safety
+/// `verify_surgical_k4_sites(base)` succeeded and no title thread is running yet.
+unsafe fn install_surgical_k4_hooks(base: usize) -> Result<(), String> {
+    // SAFETY: all sites pre-verified by `verify_surgical_k4_sites`; program not running yet.
+    unsafe {
+        larp_loader::call_site(base + KIND40_CALL_SITE.rva, &KIND40_CALL_SITE.bytes, k40_frame_latch as *const () as usize)
+            .map_err(|e| format!("at +{:#x}: {e}", KIND40_CALL_SITE.rva))?;
+        larp_loader::replace(base + K4_PRED_JMP_SITE.rva, K4_PRED_JMP_SITE.old, k4_pred as *const () as usize)
+            .map_err(|e| format!("at +{:#x}: {e}", K4_PRED_JMP_SITE.rva))?;
+        for site in &K4_X_READY_SITES {
+            larp_loader::call_site(base + site.rva, &site.bytes, k4_x_ready as *const () as usize)
+                .map_err(|e| format!("at +{:#x}: {e}", site.rva))?;
+        }
+        larp_loader::call_site(base + K4_LOCAL_FB_SITE.rva, &K4_LOCAL_FB_SITE.bytes, k4_local_fallback as *const () as usize)
+            .map_err(|e| format!("at +{:#x}: {e}", K4_LOCAL_FB_SITE.rva))?;
+        larp_loader::patch(base + K4_RAY_INPUTS_RELEASE_SITE.rva, K4_RAY_INPUTS_RELEASE_SITE.old, &K4_RAY_INPUTS_RELEASE_FALSE)
+            .map_err(|e| format!("at +{:#x}: {e}", K4_RAY_INPUTS_RELEASE_SITE.rva))?;
+        larp_loader::call_site(base + K4_RAY_RETURN_WAIT_SITE.rva, &K4_RAY_RETURN_WAIT_SITE.bytes, k4_ray_return as *const () as usize)
+            .map_err(|e| format!("at +{:#x}: {e}", K4_RAY_RETURN_WAIT_SITE.rva))?;
+    }
+    Ok(())
 }
 
 /// In place of the engine's question whether work without a kind of its own goes beside the drawing, where whoever asks records it into the thread's second
@@ -494,6 +823,10 @@ extern "system" fn make(descriptor: usize) -> usize {
             // (Then nothing is recorded into such lists; the threads do not run yet.)
             tracing::warn!("the engine: no context for dispatches beside the drawing: there are none");
             put_at(b.switch, 0u8);
+            K4_FRAME_ACTIVE.store(false, Release);
+            if b.surgical_k4 {
+                put_at(b.base + KIND04_MODE_BYTE_RVA, 0u8);
+            }
             return 0;
         }
         let first = get_at::<usize>(second + b.table.pair);
@@ -511,13 +844,26 @@ extern "system" fn make(descriptor: usize) -> usize {
 ///
 /// # Safety
 /// The engine's program is mapped at `base` and does not run yet.
-pub(super) unsafe fn install(table: &'static subrender::Beside, base: usize, threads: usize, may: Vec<u32>) -> Result<u32, String> {
+pub(super) unsafe fn install(table: &'static subrender::Beside, base: usize, threads: usize, mut may: Vec<u32>) -> Result<u32, String> {
     let contexts = left(table.contexts, threads);
     if contexts == 0 {
         return Err("no contexts are left for it".into());
     }
     if !std::is_x86_feature_detected!("cmpxchg16b") {
         return Err("the processor cannot change sixteen bytes at once".into());
+    }
+    let explicit_env = std::env::var_os("LARP_PC_BESIDE").is_some();
+    let k4_switch = surgical_k4_enabled(std::env::var("LARP_PC_BESIDE_SURGICAL_K4").ok().as_deref());
+    let mut surgical_k4 = resolve_surgical_k4_plan(&mut may, explicit_env, k4_switch, table.all_kinds);
+    if surgical_k4 {
+        // SAFETY: mapped image at `base`, no title thread running yet.
+        if let Err(why) = unsafe { verify_surgical_k4_sites(base) } {
+            tracing::warn!("beside: {why}; stripping KIND_04 and falling back cleanly");
+            for kinds in &mut may {
+                *kinds &= !KIND_04;
+            }
+            surgical_k4 = false;
+        }
     }
     // SAFETY: the functions at these places of this program (the table's).
     let sender = unsafe {
@@ -549,6 +895,16 @@ pub(super) unsafe fn install(table: &'static subrender::Beside, base: usize, thr
     unsafe { larp_loader::call_after(base + table.handed.rva, &table.handed.bytes, handed_over, 0) }.map_err(|e| format!("at +{:#x}: {e}", table.handed.rva))?;
     // `nop word [rax + rax]`: a thread without one is as good as any.
     patch(&table.without, &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00])?;
+    K4_BASE.store(base, Release);
+    K4_FRAME_ACTIVE.store(false, Release);
+    if surgical_k4 {
+        // SAFETY: all sites pre-verified by `verify_surgical_k4_sites(base)` above.
+        unsafe { install_surgical_k4_hooks(base) }?;
+        tracing::info!(
+            kinds = format_args!("{:#x}", may[0]),
+            "beside: surgical KIND_04 async rays installed (P52 producer, P01/P1B/P1C graphics, P42 0xCE_F7E0 -> 0x2300)"
+        );
+    }
     let _ = BESIDE.set(Beside {
         table,
         base,
@@ -562,6 +918,7 @@ pub(super) unsafe fn install(table: &'static subrender::Beside, base: usize, thr
         free: Mutex::default(),
         may,
         turn: AtomicUsize::new(0),
+        surgical_k4,
     });
     Ok(contexts)
 }
@@ -615,6 +972,7 @@ pub(super) mod tests {
             free: Mutex::new(contexts),
             may: vec![table.all_kinds, 0x40],
             turn: AtomicUsize::new(0),
+            surgical_k4: true,
         }))
     }
 
@@ -836,5 +1194,229 @@ pub(super) mod tests {
         assert_eq!(needs([0; 2]), [false, false, false, false, false, true]);
         // What may in one of two frames only.
         assert_eq!((needs([0x40, 0x8]), needs([0x8, 0x40])), ([false, false, true, true, false, true], [false, false, true, true, false, true]));
+    }
+
+    #[test]
+    fn p42_strips_1800_and_surgical_k4_keeps_consumers_on_graphics() {
+        assert_eq!(effective_uses(P42_FN_RVA, 0x3B00, false), 0x2300);
+        assert_eq!(effective_uses(P42_FN_RVA, 0x3B00, true), 0x2300);
+        assert_eq!(effective_uses(P01_LIGHTING_FN_RVA, 0x820C, true), 0x8208);
+        assert_eq!(effective_uses(P01_LIGHTING_FN_RVA, 0x820C, false), 0x820C);
+        assert_eq!(effective_uses(P1B_FN_RVA, KIND_04, true), 0);
+        assert_eq!(effective_uses(P1C_FN_RVA, KIND_04, true), 0);
+        assert_eq!(effective_uses(0xC4_CE50, 0x205, true), 0x205);
+
+        let b = fake(0x1_4000_0000, vec![]);
+        let needs_at = |mask: u32, job: usize| {
+            // SAFETY: test's own words and record buffer.
+            unsafe {
+                put_at(b.kinds_at, [mask, mask]);
+                b.needs([0usize, 0x1_4000_0000 + job].as_ptr() as usize)
+            }
+        };
+        // P42 (0xCE_F7E0) never steals a context under 0x1843 or 0x1847, but still gets one under 0x200 / all_kinds.
+        assert!(!needs_at(0x1843, P42_FN_RVA));
+        assert!(!needs_at(0x1847, P42_FN_RVA));
+        assert!(needs_at(0x0200, P42_FN_RVA));
+        assert!(needs_at(b.table.all_kinds, P42_FN_RVA));
+        // Under surgical 0x1847: P52, P4E/P25, P3A, P53..59 need a context; P01 Lighting, P1B, P1C stay on graphics.
+        assert!(needs_at(0x1847, 0xC4_CE50));
+        assert!(needs_at(0x1847, 0x93_CD10));
+        assert!(needs_at(0x1847, 0xC0_2530));
+        assert!(needs_at(0x1847, 0x47_DF60));
+        assert!(!needs_at(0x1847, P01_LIGHTING_FN_RVA));
+        assert!(!needs_at(0x1847, P1B_FN_RVA));
+        assert!(!needs_at(0x1847, P1C_FN_RVA));
+    }
+
+    #[test]
+    fn surgical_k4_plan_promotes_default_and_respects_kill_switch_and_overrides() {
+        const ALL: u32 = 0xDE4F;
+        // Default unset env promotes 0x1843 -> 0x1847 when surgical K4 is enabled.
+        let mut may = vec![0x1843];
+        assert!(resolve_surgical_k4_plan(&mut may, false, true, ALL));
+        assert_eq!(may, [0x1847]);
+
+        // Explicit LARP_PC_BESIDE=1843 is never promoted.
+        let mut may = vec![0x1843];
+        assert!(!resolve_surgical_k4_plan(&mut may, true, true, ALL));
+        assert_eq!(may, [0x1843]);
+
+        // Explicit LARP_PC_BESIDE=1847 enables surgical K4.
+        let mut may = vec![0x1847];
+        assert!(resolve_surgical_k4_plan(&mut may, true, true, ALL));
+        assert_eq!(may, [0x1847]);
+
+        // Kill switch disables surgical K4 and strips KIND_04 safely.
+        let mut may = vec![0x1847];
+        assert!(!resolve_surgical_k4_plan(&mut may, true, false, ALL));
+        assert_eq!(may, [0x1843]);
+        assert!(!surgical_k4_enabled(Some("0")));
+        assert!(!surgical_k4_enabled(Some(" off ")));
+        assert!(surgical_k4_enabled(None));
+        assert!(surgical_k4_enabled(Some("1")));
+
+        // KIND_04 without KIND_40 has zero overlap window and is stripped.
+        let mut may = vec![0x1807];
+        assert!(!resolve_surgical_k4_plan(&mut may, true, true, ALL));
+        assert_eq!(may, [0x1803]);
+    }
+
+    #[test]
+    fn surgical_k4_predicates_and_retail_call_targets_match() {
+        assert!(k4_frame_latch_value(0x1847, true, true, true));
+        assert!(!k4_frame_latch_value(0x1847, true, true, false));
+        assert!(!k4_frame_latch_value(0x1847, true, false, true));
+        assert!(!k4_frame_latch_value(0x1847, false, true, true));
+        assert!(!k4_frame_latch_value(0x1843, true, true, true));
+
+        assert_eq!(k4_local_fallback_decision(true, true), (true, false));
+        assert_eq!(k4_local_fallback_decision(true, false), (false, true));
+        assert_eq!(k4_local_fallback_decision(false, true), (false, false));
+
+        assert_eq!(consumer_d940_decision(1, 1, true, true, true), 1);
+        assert_eq!(consumer_d940_decision(1, 1, true, true, false), 0);
+        assert_eq!(consumer_d940_decision(1, 1, true, false, true), 0);
+        assert_eq!(consumer_d940_decision(1, 0, true, true, true), 0);
+        assert_eq!(consumer_d940_decision(1, 1, false, false, false), 1);
+
+        let target5 = |rva: usize, bytes: &[u8]| -> usize {
+            let rel = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+            (rva + 5).wrapping_add_signed(rel as isize)
+        };
+        assert_eq!(KIND40_CALL_SITE.bytes[0], 0xE8);
+        assert_eq!(target5(KIND40_CALL_SITE.rva, &KIND40_CALL_SITE.bytes), 0x01F9_1A00);
+        assert_eq!(K4_PRED_JMP_SITE.old[0], 0xE9);
+        assert_eq!(target5(K4_PRED_JMP_SITE.rva, K4_PRED_JMP_SITE.old), ASYNC_PRED_RVA);
+        assert_eq!(KIND04_LATCH_CALL_SITE.old[0], 0xE8);
+        assert_eq!(target5(KIND04_LATCH_CALL_SITE.rva, KIND04_LATCH_CALL_SITE.old), 0x006B_6DA0);
+        let mov_disp = i32::from_le_bytes(KIND04_LATCH_MOV_SITE.old[2..6].try_into().unwrap());
+        assert_eq!((KIND04_LATCH_MOV_SITE.rva + 6).wrapping_add_signed(mov_disp as isize), KIND04_MODE_BYTE_RVA);
+        for site in &K4_X_READY_SITES {
+            assert_eq!(site.bytes[0], 0xE8);
+            assert_eq!(target5(site.rva, &site.bytes), X_READY_FN_RVA);
+        }
+        assert_eq!(K4_LOCAL_FB_SITE.bytes[0], 0xE8);
+        assert_eq!(target5(K4_LOCAL_FB_SITE.rva, &K4_LOCAL_FB_SITE.bytes), 0x006B_6DA0);
+        assert_eq!(K4_RAY_INPUTS_RELEASE_SITE.old[0], 0xE8);
+        assert_eq!(target5(K4_RAY_INPUTS_RELEASE_SITE.rva, K4_RAY_INPUTS_RELEASE_SITE.old), 0x006B_6D90);
+        assert_eq!(K4_RAY_RETURN_WAIT_SITE.bytes[0], 0xE8);
+        assert_eq!(target5(K4_RAY_RETURN_WAIT_SITE.rva, &K4_RAY_RETURN_WAIT_SITE.bytes), LIST_WAIT_FN_RVA);
+    }
+
+    #[test]
+    fn k4_ray_return_transitions_borrowed_depth_only_before_list_wait() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+
+        const READ: u16 = 1;
+        const WRITTEN: u16 = 5;
+        const READ_WITH_DEPTH_TEST: u16 = 0x13;
+        const DEPTH: usize = 0;
+        const RAY_OUTPUT: usize = 1;
+        const IMAGE_BYTES: usize = 0x04E4_0000;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Event {
+            Barrier { resource: usize, before: u16, after: u16 },
+            Wait { fence: usize, graphics: usize },
+        }
+
+        #[derive(Default)]
+        struct Title {
+            tracked: [u16; 2],
+            planes: [u16; 2],
+            events: Vec<Event>,
+        }
+
+        thread_local! {
+            static TITLE: RefCell<Title> = RefCell::default();
+        }
+
+        unsafe extern "system" fn barrier(_: *mut c_void, resource: *mut c_void, _: *const c_void, state: u16, _: u8) {
+            let r = resource as usize;
+            TITLE.with_borrow_mut(|t| {
+                let before = t.tracked[r];
+                if before == state {
+                    return;
+                }
+                t.planes[r] = state;
+                t.tracked[r] = state;
+                t.events.push(Event::Barrier { resource: r, before, after: state });
+            });
+        }
+
+        unsafe extern "system" fn assume_state(_: *mut c_void, resource: *mut c_void, _: *const c_void, state: u16, _: u8) {
+            TITLE.with_borrow_mut(|t| t.tracked[resource as usize] = state);
+        }
+
+        unsafe extern "system" fn ray_inputs(_: *mut c_void, sink: *mut StateSink) {
+            // SAFETY: test sink.
+            let sink = unsafe { &*sink };
+            for (res, st, borrowed) in [(RAY_OUTPUT, WRITTEN, 0u8), (DEPTH, READ, 1u8)] {
+                // SAFETY: test callback.
+                unsafe { (sink.entry)(sink.target, res as *mut c_void, std::ptr::null(), st, borrowed) };
+            }
+        }
+
+        unsafe extern "system" fn returned(rays: *const *mut c_void, sink: *mut StateSink) {
+            // SAFETY: test callbacks.
+            unsafe {
+                ray_inputs(*rays, sink);
+                let sink = &*sink;
+                for res in [RAY_OUTPUT, DEPTH] {
+                    (sink.entry)(sink.target, res as *mut c_void, std::ptr::null(), READ, 0);
+                }
+            }
+        }
+
+        unsafe extern "system" fn transition(graphics: *mut c_void, rays: *const *mut c_void, list: StateListFn) {
+            // SAFETY: test callback.
+            unsafe { list(rays, &mut StateSink { target: graphics, entry: barrier }) };
+        }
+
+        unsafe extern "system" fn wait(fence: *mut c_void, graphics: *mut c_void, rays: *const *mut c_void, list: StateListFn) {
+            TITLE.with_borrow_mut(|t| t.events.push(Event::Wait { fence: fence as usize, graphics: graphics as usize }));
+            // SAFETY: test callback.
+            unsafe { list(rays, &mut StateSink { target: graphics, entry: assume_state }) };
+        }
+
+        // SAFETY: reserved/committed test memory freed before return.
+        let image = unsafe { VirtualAlloc(std::ptr::null(), IMAGE_BYTES, MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(image, 0);
+        for (rva, target) in [
+            (RAY_INPUT_LIST_FN_RVA, ray_inputs as *const () as usize),
+            (LIST_TRANSITION_FN_RVA, transition as *const () as usize),
+            (LIST_WAIT_FN_RVA, wait as *const () as usize),
+        ] {
+            let mut jump = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0];
+            jump[2..10].copy_from_slice(&target.to_le_bytes());
+            let at = (image + rva) as *mut u8;
+            // SAFETY: committing small code stub inside reserved test region.
+            unsafe {
+                assert!(!VirtualAlloc(at.cast(), jump.len(), MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                std::ptr::copy_nonoverlapping(jump.as_ptr(), at, jump.len());
+            }
+        }
+        let prev_base = K4_BASE.swap(image, SeqCst);
+        let prev_returns = K4_RAY_RETURNS.load(Relaxed);
+        TITLE.set(Title { tracked: [READ_WITH_DEPTH_TEST, WRITTEN], planes: [READ_WITH_DEPTH_TEST, READ], events: Vec::new() });
+        let rays = std::ptr::null_mut();
+        // SAFETY: points to committed test stubs at `image`.
+        unsafe { k4_ray_return(0x40 as *mut c_void, 0x80 as *mut c_void, &rays, returned) };
+        let title = TITLE.take();
+        K4_BASE.store(prev_base, Release);
+        // SAFETY: frees `image` allocated above.
+        assert_ne!(unsafe { VirtualFree(image as *mut _, 0, MEM_RELEASE) }, 0);
+
+        assert_eq!(
+            title.events,
+            [
+                Event::Barrier { resource: DEPTH, before: READ_WITH_DEPTH_TEST, after: READ },
+                Event::Wait { fence: 0x40, graphics: 0x80 },
+            ]
+        );
+        assert_eq!(title.tracked, [READ, READ]);
+        assert_eq!(title.planes, [READ, READ]);
+        assert_eq!(K4_RAY_RETURNS.load(Relaxed) - prev_returns, 1);
     }
 }

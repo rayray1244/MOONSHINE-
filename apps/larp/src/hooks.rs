@@ -1295,6 +1295,7 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 /// Both serial and parallel recording go through here. Raise priority only
 /// for the call itself when requested, leaving deferred replay workers alone.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
+    crate::char_graph::claim_record_at(phase);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
@@ -1315,13 +1316,17 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority {
+    let fuse = crate::char_graph::enabled();
+    if !larp_tracy::ON && !priority && !fuse {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
+    if fuse {
+        crate::char_graph::set_base(base);
+    }
     if larp_tracy::ON {
         name_phases(phases);
     }
@@ -2326,6 +2331,129 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }
+    }
+}
+
+/// Sends `bvh_quality = 4` (`ultra+`) into level 3's 1,024-entry / 700 MiB structure pool
+/// (`cmp ecx, 3; je +0x3e` -> `jge +0x3e` at `0x0325_E744`) instead of falling through to
+/// the small 384-entry / 500 MiB pool. Adapted from Larp More Better v0.9.1 (`8e9044a`, GPL-3.0-or-later).
+pub fn ultra_plus_structures(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const RVA: usize = 0x0325_E744;
+    const OLD: &[u8] = &[0x83, 0xF9, 0x03, 0x74, 0x3E];
+    const NEW: &[u8] = &[0x83, 0xF9, 0x03, 0x7D, 0x3E];
+    if !RETAIL_BUILD.eq_ignore_ascii_case(blake3_hex) {
+        return;
+    }
+    // SAFETY: verified retail image mapped at `base` before title threads start.
+    match unsafe { larp_loader::patch(base + RVA, OLD, NEW) } {
+        Ok(()) => tracing::info!(
+            "hook: structure quality 4 (ultra+) uses level 3's structure pool (1,024 entries / 700 MiB)"
+        ),
+        Err(err) => tracing::warn!(
+            "hook: structure quality 4 keeps default pool: title+{RVA:#x} not patched: {err}"
+        ),
+    }
+}
+
+/// Installs the NVIDIA auto mip-bias curve hook (`0x28F_19D0`) and secondary sampler-key easing
+/// (`0x12B_9680`) in the retail title image. Adapted from Larp More Better v0.9.1 (`8e9044a`, GPL-3.0-or-later).
+pub fn upscaler_mip_bias(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const UPSCALER_MIP_BIAS_RVA: usize = 0x28F_19D0;
+    const UPSCALER_MIP_BIAS_ENTRY: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x2A, 0xC1];
+    const SAMPLER_KEY_BIAS_RVA: usize = 0x12B_9680;
+    const SAMPLER_KEY_BIAS_ENTRY: &[u8] = &[
+        0x80, 0x39, 0x00, 0x74, 0x14, 0xC5, 0xFA, 0x10, 0x05, 0x93, 0x9A, 0x2F, 0x06,
+    ];
+    const SAMPLER_ELIGIBILITY_RVA: usize = 0x75B_311C;
+    const SAMPLER_GLOBAL_BIAS_RVA: usize = 0x75B_3120;
+    static SAMPLER_TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn sampler_key_bias(key: *mut u8) {
+        let base = SAMPLER_TITLE_BASE.load(Ordering::Relaxed);
+        // SAFETY: matched retail function receives a writable 36-byte sampler key.
+        unsafe {
+            if key.read() == 0
+                || ((base + SAMPLER_ELIGIBILITY_RVA) as *const u8).read_volatile() == 1
+                    && key.add(8).read() & 0x20 == 0
+            {
+                return;
+            }
+            let global = ((base + SAMPLER_GLOBAL_BIAS_RVA) as *const f32).read_volatile();
+            let secondary = key.add(4).cast::<f32>();
+            let authored = secondary.read_unaligned();
+            if global != 0.0 {
+                secondary.write_unaligned(global);
+            } else if authored.is_finite() && authored < 0.0 {
+                secondary.write_unaligned((authored.max(-2.0) + 1.0).min(0.0));
+            }
+        }
+    }
+
+    if !RETAIL_BUILD.eq_ignore_ascii_case(blake3_hex) {
+        return;
+    }
+    if std::env::var("LARP_NVIDIA_MIP_BIAS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    {
+        tracing::info!("hook: stock title mip-bias curve kept (LARP_NVIDIA_MIP_BIAS=0)");
+        return;
+    }
+    let hook = larp_gpu::mip_bias::upscaler_mip_bias as *const () as usize;
+    // SAFETY: verified retail build mapped at `base` before title threads start.
+    match unsafe { larp_loader::replace(base + UPSCALER_MIP_BIAS_RVA, UPSCALER_MIP_BIAS_ENTRY, hook) } {
+        Ok(()) => {
+            tracing::info!("hook: upscaler mip bias at title+{UPSCALER_MIP_BIAS_RVA:#x} (NVIDIA auto curve)");
+            SAMPLER_TITLE_BASE.store(base, Ordering::Relaxed);
+            // SAFETY: verified retail build before title threads start.
+            if let Err(err) = unsafe {
+                larp_loader::replace(
+                    base + SAMPLER_KEY_BIAS_RVA,
+                    SAMPLER_KEY_BIAS_ENTRY,
+                    sampler_key_bias as *const () as usize,
+                )
+            } {
+                tracing::warn!("hook: sampler key bias easing at title+{SAMPLER_KEY_BIAS_RVA:#x} skipped: {err}");
+            }
+        }
+        Err(err) => tracing::warn!("hook: upscaler mip bias at title+{UPSCALER_MIP_BIAS_RVA:#x} skipped: {err}"),
+    }
+}
+
+/// Tags reflection pool textures created at `0x247_40D0 -> 0x131_A270` with
+/// `larp_gpu::rr::reflection_allocation` so only reflection targets stay exempt from
+/// tiled alias-pool placement. Adapted from Larp More Better v0.9.1 (`8e9044a`, GPL-3.0-or-later).
+pub fn reflection_target_exemption(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const CALL_RVA: usize = 0x0247_40D0;
+    const TARGET_RVA: usize = 0x0131_A270;
+    static REFLECTION_BASE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn place_reflection_texture(texture: usize, placement: usize) {
+        let base = REFLECTION_BASE.load(Ordering::Relaxed);
+        // SAFETY: verified retail target function at `base + TARGET_RVA`.
+        let place: unsafe extern "system" fn(usize, usize) =
+            unsafe { std::mem::transmute(base + TARGET_RVA) };
+        if texture != 0 {
+            larp_gpu::rr::reflection_allocation(|| unsafe { place(texture, placement) });
+        } else {
+            unsafe { place(texture, placement) };
+        }
+    }
+
+    if !RETAIL_BUILD.eq_ignore_ascii_case(blake3_hex) {
+        return;
+    }
+    let rel = (TARGET_RVA as i32) - (CALL_RVA as i32) - 5;
+    let mut expected = [0xE8u8; 5];
+    expected[1..].copy_from_slice(&rel.to_le_bytes());
+    REFLECTION_BASE.store(base, Ordering::Relaxed);
+    // SAFETY: verified call site in mapped retail image before title threads start.
+    match unsafe { larp_loader::call_site(base + CALL_RVA, &expected, place_reflection_texture as *const () as usize) } {
+        Ok(()) => tracing::info!("hook: reflection target alias-pool exemption armed at title+{CALL_RVA:#x} -> +{TARGET_RVA:#x}"),
+        Err(err) => tracing::warn!("hook: reflection target exemption at title+{CALL_RVA:#x} skipped: {err}"),
     }
 }
 

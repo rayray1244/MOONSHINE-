@@ -161,8 +161,8 @@ fn set(event: usize) -> bool {
 
 /// A list and the memory its commands are in.
 struct Pair {
-    // May own descriptors and pipelines referenced by this batch until the fence passes.
-    upscaler: Option<Arc<dyn Send + Sync>>,
+    // May own descriptors, command signatures, and pipelines referenced by this batch until the fence passes.
+    keep_alive: Vec<Arc<dyn Send + Sync>>,
     scene: Option<Arc<super::framegen::Copies>>,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
@@ -343,7 +343,9 @@ impl Submission {
                         let pair = &mut lock(&self.pairs)[open.number];
                         if pair.kind == card.kind {
                             pair.sent = true;
-                            pair.upscaler = open.upscaler.take();
+                            if let Some(kept) = open.take_keep_alive() {
+                                pair.keep_alive.push(kept);
+                            }
                             Some(pair.as_list.clone())
                         } else {
                             None
@@ -503,14 +505,14 @@ impl Submission {
     }
 
     fn give_back(&self, pair: usize) {
-        let (kind, scene, upscaler) = {
+        let (kind, scene, keep_alive) = {
             let pair = &mut lock(&self.pairs)[pair];
             (pair.begun, pair.sent) = (false, false);
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
-            (pair.kind, pair.scene.take(), pair.upscaler.take())
+            (pair.kind, pair.scene.take(), std::mem::take(&mut pair.keep_alive))
         };
         drop(scene);
-        drop(upscaler);
+        drop(keep_alive);
         lock(&self.free[kind]).push(pair);
         *lock(&self.more.0) = true;
         self.more.1.notify_one();
@@ -524,7 +526,7 @@ impl Submission {
         let now = Instant::now();
         let mut max_us = 0u64;
         let mut scenes = Vec::new();
-        let mut upscalers = Vec::new();
+        let mut keep_alive = Vec::new();
         let mut same_kind: Option<usize> = None;
         let mut mixed = false;
         {
@@ -534,8 +536,8 @@ impl Submission {
                 if let Some(scene) = p.scene.take() {
                     scenes.push(scene);
                 }
-                if let Some(upscaler) = p.upscaler.take() {
-                    upscalers.push(upscaler);
+                if !p.keep_alive.is_empty() {
+                    keep_alive.append(&mut p.keep_alive);
                 }
                 (p.begun, p.sent) = (false, false);
                 max_us = max_us.max(now.saturating_duration_since(p.since).as_micros() as u64);
@@ -550,7 +552,7 @@ impl Submission {
             self.counts.longest.fetch_max(max_us, Relaxed);
         }
         drop(scenes);
-        drop(upscalers);
+        drop(keep_alive);
         if !mixed {
             if let Some(kind) = same_kind {
                 lock(&self.free[kind]).extend(ran.iter().map(|r| r.pair));
@@ -682,6 +684,7 @@ impl Lists for Submission {
         };
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
+            debug_assert!(p.keep_alive.is_empty());
             (p.begun, p.since) = (true, Instant::now());
             return Ok(Open { list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None });
         }
@@ -694,7 +697,7 @@ impl Lists for Submission {
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?, as_list)
         };
         let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { scene: None, upscaler: None, allocator, list: list.clone(), as_list, kind, begun: true, sent: false, since: Instant::now() });
+        pairs.push(Pair { scene: None, keep_alive: Vec::new(), allocator, list: list.clone(), as_list, kind, begun: true, sent: false, since: Instant::now() });
         Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None })
     }
 

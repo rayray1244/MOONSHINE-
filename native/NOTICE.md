@@ -6,6 +6,19 @@ The native implementation comes from [Hustler by CoinTosser and contributors](ht
 
 Hustler declares GPL-3.0-or-later. New integration code uses GPL-3.0-or-later. Retain each file's own terms, including the GPL-3.0 notices where present. Use the common GPL version 3 terms for the combined work. This software comes without warranty. The title and separately obtained Microsoft and NVIDIA files have their own terms. They are excluded from this source and package.
 
+## MOONSHINE v0.13.0 changes on 2026-12-29
+
+* Fixed cloud/sky tile-list stride (`GATHER_CLASS 2`) and RTX 50 Blackwell `[branch]` cloud-shadow sampling across `CS_Gather_Classified_{0,2,4,18}` (`c7feccae4e01e454`, `8bbcbda6008eaa37`, `7c1419b5888b6d38`, `776d835da5ffa646`).
+* Selectively integrated GPL-3.0-or-later upgrades from **Larp More Better (LMB) v0.9.1** (`larp-more-better/larp-more-better`, commit `8e9044a`, built on `larp-frontier` by CuddlyBlanket, GPL-3.0-or-later; see root `ATTRIBUTION.md`):
+  * Single-slot NGX SR/RR VRAM savings (`-450..950 MiB`), immediate `slFreeResources` on FG off, RR Preset E default with `<580.00` driver gate for Preset F, NVIDIA `auto` mip-bias curve (`+0.05` ε + DLAA ramp + hooks `0x28F_19D0` & `0x12B_9680`), auto full-rate opaque reflections + resolve-pick patches (`0x004D_773E`, `0x004D_75D3`), and non-4K FG HUD scaling (`BUFFER_UI_COLOR_AND_ALPHA = 23`).
+  * Fused Character Network (`native/crates/hustler-pc/src/render/char_graph.rs` — `184 → 2` lossless IEEE-754 FP16 Dekker-FMA compute dispatches).
+  * Pure-D3D12 Mesh MultiDraw `ExecuteIndirect` batching (`native/crates/hustler-pc/src/render/multidraw.rs`) and cross-frame 4,096-slot Pinned Raw-View Cache (`native/crates/hustler-pc/src/render/views.rs`).
+  * Surgical `KIND_04` async rays (`0x1847`) and shared `P42` (`0xCE_F7E0`) async context fix in `native/crates/hustler-pc/src/render/beside.rs` and `engine/order.rs`.
+  * Per-frame 3 ms mip-streaming residency budget (`LARP_MIPS_FRAME_BUDGET_US`) in `native/crates/hustler-pc/src/engine/textures.rs` and `native/crates/larp-game/src/mips.rs` (`render_frame = 0xA94_37AC`).
+  * 8-slot per-frame audio command ring (`LARP_AUDIO_RING_8`) in `native/crates/hustler-sound/src/cmd_ring.rs` with 20-site byte verification and atomic rollback via `larp_loader::patch`.
+  * Settings safety audit in `native/crates/larp-game/src/settings.rs` (fixing live-crash `rt_local_shadows` `0x58C` and tessellation/boot-once `When::Start` guards, adding `ambient_lighting_quality`, `particle_lighting_quality`, `volumetrics_raymarch_quality`, and `bvh_quality = ultra+` with the `0x0325_E744` structure-pool fix).
+  * Optional startup Bink movie skipping (`LARP_SKIP_INTRO` / `LARP_SKIP_BINK`) with neutral broadcast-black plane fill in `native/crates/hustler-pc/src/system/movies.rs` (crediting **C-GDev**, fork PR #613 `75fe122c` / XCL PR #1053, and LMB contributors, GPL-3.0-or-later).
+
 ## MOONSHINE v0.11.0 changes on 2026-12-29
 
 * Full SM 6.6 shader-replace parity in the Native PC renderer (`native/crates/larp-gpu/{shader_replace.rs, packmake.rs}`, `native/crates/hustler-pc/src/render/{bindings.rs, plan.rs, rootsig.rs, rays.rs, recorder.rs}`, `shadermaker`, `vodka-native`) enabling all 73 active promoted SM 6.6 shaders and 164 HLSL replacements in Native mode.

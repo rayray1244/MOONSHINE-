@@ -613,7 +613,7 @@ options! {
             "Uses ray tracing for shadows cast by distant lights."),
         "rt_dynamic_shadows" => row("Ray-traced moving shadows", "Uses ray tracing for shadows of moving objects."),
         "bvh_quality" => row("Ray-tracing detail",
-            "Quality of the structures the game uses to trace rays through the scene."),
+            "Quality of the structures the game uses to trace rays through the scene. Ultra+ uses full-detail geometry."),
         "directional_screen_space_shadow_quality" => row("On-screen sun shadows",
             "Quality of sun shadows calculated from what is visible on screen."),
         "world_height_shadow_quality" => row("Terrain shadows",
@@ -627,10 +627,13 @@ options! {
     }
     LIGHTING("Lighting and fog") {
         "global_illumination_quality" => row("Global illumination", "Quality of light that bounces off surfaces."),
+        "ambient_lighting_quality" => row("Ambient lighting", "Quality of the ambient lighting in the scene."),
         "volumetrics_quality" => row("Fog and light shafts", "Quality of effects such as fog and shafts of light."),
         "lighting_quality" => row("Lighting", "Quality of the lighting in the scene."),
         "volumetrics_lighting_quality" => row("Fog lighting",
             "Quality of the lighting in fog and other effects in the air."),
+        "volumetrics_raymarch_quality" => row("Fog ray marching",
+            "Quality of ray marching through fog and other effects in the air."),
         "volumetrics_raymarch_resolution_unclamped" => row("Uncapped fog resolution",
             "Removes the resolution limit when tracing light through fog and similar effects."),
         "alpha_transmission" => row("Light through thin surfaces",
@@ -704,6 +707,8 @@ options! {
     }
     WORLD("World, vehicles and people") {
         "particle_quality" => row("Particles", "Quality of particles such as smoke, sparks and dust."),
+        "particle_lighting_quality" => row("Particle lighting",
+            "Quality of lighting on particles such as smoke, sparks and dust."),
         "tree_quality" => row("Trees", "Quality of the trees in the scene."),
         "vehicle_hd_count" => row("High-detail vehicles",
             "How many vehicles can appear in high detail at once.").slider(),
@@ -819,6 +824,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "medium") => "Medium",
         (_, "high") => "High",
         (_, "ultra") => "Ultra",
+        (_, "ultra+") => "Ultra+",
         (key, _) if key.starts_with("controller_") => return capital(text).into(),
         _ => text,
     })

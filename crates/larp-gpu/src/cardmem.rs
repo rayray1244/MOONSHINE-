@@ -985,11 +985,32 @@ fn placement_room() -> u64 {
     look.figures.map_or(0, |f| look.room(f))
 }
 
+fn parse_rr_alias_share(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+fn rr_alias_share() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| parse_rr_alias_share(std::env::var("LARP_RR_ALIAS_SHARE").ok().as_deref()));
+    *ON
+}
+
+/// Evaluates whether the alias pool should share memory for `f`, adapted from
+/// Larp More Better v0.9.1 (`cardmem.rs`, `8e9044a`, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE).
+/// Shares below [`SHARE_POOL_UNDER`] (14 GiB; 12 GiB if `LARP_RR_ALIAS_SHARE=0`), and also
+/// on 16 GiB-class cards (`< SHARE_BY_NEED_UNDER`) under RR when local VRAM usage already
+/// exceeds 85% of budget.
+fn share_pool_for(f: Figures, rr_active: bool, rr_share: bool) -> bool {
+    let limit = if rr_share { SHARE_POOL_UNDER } else { SHARE_POOL_LEGACY_UNDER };
+    f.budget < limit || (rr_active && rr_share && f.budget < SHARE_BY_NEED_UNDER && f.used > f.budget * 85 / 100)
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_POOL_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// budget is under [`SHARE_POOL_UNDER`] (14 GiB) or under high VRAM pressure
+/// on 16 GiB cards with Ray Reconstruction active. Sharing saves memory and
+/// nothing else, so a card with ample room keeps a host copy of its own for each resource.
+/// `LARP_ALIAS_SHARE=1` or `0` overrides it for the run; `LARP_RR_ALIAS_SHARE=0` restores the 12 GiB threshold.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
@@ -1000,7 +1021,14 @@ pub(crate) fn share_pool() -> bool {
     // By the first usable figures, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: OnceLock<bool> = OnceLock::new();
-    ASKED.unwrap_or_else(|| cached_budget_under(&BY_BUDGET, SHARE_POOL_UNDER, figures))
+    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+        Some(&share) => share,
+        None => pressure_figures(figures()).is_some_and(|f| {
+            let rr = crate::rr::asked();
+            let rr_share = rr_alias_share();
+            *BY_BUDGET.get_or_init(|| share_pool_for(f, rr, rr_share))
+        }),
+    })
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -1024,11 +1052,14 @@ fn cached_budget_under(cache: &OnceLock<bool>, limit: u64, sample: impl FnOnce()
 pub(crate) const SHARE_UNDER: u64 = 10 << 30;
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]). It covers 12 GB cards (a budget of 10.3 to 11 GB): as a
-/// Series X at 1440p, with a host copy each, one ran at its target of about
-/// 10 GB and paused Neural Rendering for memory. The rest of the tight policy,
-/// which moves copies to the PC's memory, stays at [`SHARE_UNDER`].
-const SHARE_POOL_UNDER: u64 = 12 << 30;
+/// ([`share_pool`]). Raised from 12 GiB to 14 GiB (matching Larp More Better
+/// v0.9.1 `RR_SHARE_BY_SIZE_UNDER`) so 12–16 GB cards with tight DXGI budgets
+/// save ~400–700 MiB under Ray Reconstruction. `LARP_RR_ALIAS_SHARE=0` reverts
+/// to [`SHARE_POOL_LEGACY_UNDER`] (12 GiB). The rest of the tight policy,
+/// which moves copies to the PC's memory, stays at [`SHARE_UNDER`] (10 GiB).
+const SHARE_POOL_UNDER: u64 = 14 << 30;
+const SHARE_POOL_LEGACY_UNDER: u64 = 12 << 30;
+const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -1162,11 +1193,24 @@ mod tests {
 
     #[test]
     fn twelve_gb_cards_share_the_alias_pool_without_the_tight_policy() {
-        for (budget_mb, shares, tight) in [(7_000, true, true), (10_265, true, false), (10_971, true, false), (15_000, false, false)] {
+        for (budget_mb, shares, tight) in [(7_000, true, true), (10_265, true, false), (10_971, true, false), (13_500, true, false), (15_000, false, false)] {
             let f = Figures { budget: budget_mb << 20, system: budget_mb << 20, used: GIB };
             let under = |limit| cached_budget_under(&OnceLock::new(), limit, || Some(f));
             assert_eq!((under(SHARE_POOL_UNDER), under(SHARE_UNDER)), (shares, tight), "{budget_mb} MB");
         }
+        // 16 GB-class cards (15 GiB budget) stay unshared when roomy, share by need under RR >85% used,
+        // and `LARP_RR_ALIAS_SHARE=0` reverts the size threshold to 12 GiB.
+        let sixteen_gb_calm = Figures { budget: 15 * GIB, system: 15 * GIB, used: 10 * GIB };
+        let sixteen_gb_tight = Figures { budget: 15 * GIB, system: 15 * GIB, used: 13 * GIB };
+        assert!(!share_pool_for(sixteen_gb_calm, true, true));
+        assert!(share_pool_for(sixteen_gb_tight, true, true));
+        assert!(!share_pool_for(sixteen_gb_tight, false, true));
+        assert!(!share_pool_for(sixteen_gb_tight, true, false));
+        let thirteen_gb = Figures { budget: 13 * GIB, system: 13 * GIB, used: GIB };
+        assert!(share_pool_for(thirteen_gb, false, true));
+        assert!(!share_pool_for(thirteen_gb, false, false));
+        assert!(parse_rr_alias_share(None));
+        assert!(!parse_rr_alias_share(Some("0")));
     }
 
     #[test]

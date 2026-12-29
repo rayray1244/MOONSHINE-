@@ -77,6 +77,8 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// Streamline `kBufferTypeUIColorAndAlpha` (23), adapted from Larp More Better v0.9.1 (`8e9044a`, GPL-3.0-or-later).
+const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
 const BUFFER_DISTORTION: u32 = 50;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBackbuffer.
@@ -341,6 +343,7 @@ struct Api {
     new_frame_token: unsafe extern "C" fn(*mut Token, *const u32) -> i32,
     set_constants: unsafe extern "C" fn(*const Constants, Token, *const Viewport) -> i32,
     set_tag_for_frame: unsafe extern "C" fn(Token, *const Viewport, *const ResourceTag, u32, *mut c_void) -> i32,
+    free_resources: Option<unsafe extern "C" fn(u32, *const Viewport) -> i32>,
     dlssg_set_options: unsafe extern "C" fn(*const Viewport, *const DlssgOptions) -> i32,
     dlssg_get_state: unsafe extern "C" fn(*const Viewport, *mut DlssgState, *const DlssgOptions) -> i32,
     reflex_set_options: unsafe extern "C" fn(*const ReflexOptions) -> i32,
@@ -728,9 +731,10 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
     type FeatureFunction = unsafe extern "C" fn(u32, *const c_char, *mut *mut c_void) -> i32;
     type FeatureSupported = unsafe extern "C" fn(u32, *const AdapterInfo) -> i32;
     type Shutdown = unsafe extern "C" fn() -> i32;
+    type FreeResources = unsafe extern "C" fn(u32, *const Viewport) -> i32;
     // SAFETY: each export is Streamline's function of that name, with its
     // signature from the SDK's `sl_core_api.h`.
-    let (sl_init, shutdown, supported, set_device, feature_function, upgrade_interface, new_frame_token, set_constants, set_tag_for_frame) = unsafe {
+    let (sl_init, shutdown, supported, set_device, feature_function, upgrade_interface, new_frame_token, set_constants, set_tag_for_frame, free_resources) = unsafe {
         (
             std::mem::transmute::<*mut c_void, Init>(export(c"slInit")?),
             std::mem::transmute::<*mut c_void, Shutdown>(export(c"slShutdown")?),
@@ -745,6 +749,7 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Token, *const Viewport, *const ResourceTag, u32, *mut c_void) -> i32>(
                 export(c"slSetTagForFrame")?,
             ),
+            export(c"slFreeResources").ok().map(|p| std::mem::transmute::<*mut c_void, FreeResources>(p)),
         )
     };
     // Kept for the run: Streamline may read the preferences' strings later.
@@ -825,6 +830,7 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
                 new_frame_token,
                 set_constants,
                 set_tag_for_frame,
+                free_resources,
                 dlssg_set_options: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const Viewport, *const DlssgOptions) -> i32>(
                     function(FEATURE_DLSS_G, c"slDLSSGSetOptions")?,
                 ),
@@ -1142,11 +1148,20 @@ fn backbuffer_tag(extent: Extent) -> Option<ResourceTag> {
     })
 }
 
-/// Tags frame `frame`'s depth, motion vectors and (if there is one) its
-/// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there. Rejects zero or out-of-bounds extents before calling
-/// into Streamline.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
+/// Tags frame `frame`'s depth, motion vectors, optional HUD-less picture, optional
+/// premultiplied SDR UI color+alpha plane (`BUFFER_UI_COLOR_AND_ALPHA = 23`), and
+/// optional distortion field on `list`, which runs before its present: Streamline
+/// copies each there. Rejects zero or out-of-bounds extents before calling into Streamline.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    ui: Option<Tag>,
+    distortion: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| -> Option<Resource> {
@@ -1188,15 +1203,18 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         return false;
     };
     let hudless_res = hudless.as_ref().and_then(|h| resource(h).map(|r| (r, h.extent)));
+    let ui_res = ui.as_ref().and_then(|u| resource(u).map(|r| (r, u.extent)));
     let distortion_res = distortion.as_ref().and_then(|d| resource(d).map(|r| (r, d.extent)));
     let backbuffer = hudless_res.as_ref().and_then(|(_, ext)| backbuffer_tag(*ext));
     let mut inputs = [
         Some((depth_res, BUFFER_DEPTH, depth.extent)),
         Some((vectors_res, BUFFER_MOTION_VECTORS, vectors.extent)),
         hudless_res.map(|(r, ext)| (r, BUFFER_HUDLESS, ext)),
+        ui_res.map(|(r, ext)| (r, BUFFER_UI_COLOR_AND_ALPHA, ext)),
         distortion_res.map(|(r, ext)| (r, BUFFER_DISTORTION, ext)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 5, _>(|_| empty_tag());
+    let has_ui = inputs[3].is_some();
+    let mut tags = std::array::from_fn::<ResourceTag, 6, _>(|_| empty_tag());
     let mut count = 0usize;
     for (r, kind, extent) in inputs.iter_mut().flatten() {
         tags[count] = ResourceTag {
@@ -1208,12 +1226,26 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         };
         count += 1;
     }
+    let viewport = viewport();
+    let mut sync = dlssg_sync();
+    // If UI was tagged on a previous frame and is absent now, clear the stale UI tag explicitly.
+    if !has_ui && sync.ui_tagged {
+        tags[count] = ResourceTag {
+            base: Base::new(RESOURCE_TAG_GUID, 1),
+            resource: std::ptr::null_mut(),
+            kind: BUFFER_UI_COLOR_AND_ALPHA,
+            lifecycle: ONLY_VALID_NOW,
+            extent: Extent::default(),
+        };
+        count += 1;
+        sync.ui_tagged = false;
+    } else if has_ui {
+        sync.ui_tagged = true;
+    }
     if let Some(bb) = backbuffer {
         tags[count] = bb;
         count += 1;
     }
-    let viewport = viewport();
-    let _sync = dlssg_sync();
     // SAFETY: tags of the SDK's layout over stack resources alive for the call;
     // an open list of ours.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
@@ -1243,10 +1275,11 @@ pub(crate) fn clear_tags(frame: u64) {
     }
     let Some(api) = api() else { return };
     let Some(token) = token(api, frame) else { return };
-    const KINDS: [u32; 5] = [
+    const KINDS: [u32; 6] = [
         BUFFER_DEPTH,
         BUFFER_MOTION_VECTORS,
         BUFFER_HUDLESS,
+        BUFFER_UI_COLOR_AND_ALPHA,
         BUFFER_DISTORTION,
         BUFFER_BACKBUFFER,
     ];
@@ -1258,13 +1291,14 @@ pub(crate) fn clear_tags(frame: u64) {
         extent: Extent::default(),
     });
     let viewport = viewport();
-    let _sync = dlssg_sync();
+    let mut sync = dlssg_sync();
+    sync.ui_tagged = false;
     // SAFETY: null resource tags instruct Streamline to release held tag references.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     said("slSetTagForFrame", result);
 }
 
-// Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
+// Adapted from larp-more-better v0.8.0 / v0.9.1 (8e9044a, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DlssgFormats {
     color: u32,
@@ -1272,9 +1306,22 @@ pub(crate) struct DlssgFormats {
     depth: u32,
     hudless: u32,
     ui: u32,
+    ui_recomp: bool,
 }
 
-pub(crate) fn normalize_dlssg_formats(color: DXGI_FORMAT, mvec: DXGI_FORMAT, depth: DXGI_FORMAT) -> DlssgFormats {
+impl DlssgFormats {
+    pub(crate) fn without_ui(mut self) -> Self {
+        self.ui_recomp = false;
+        self
+    }
+}
+
+pub(crate) fn normalize_dlssg_formats(
+    color: DXGI_FORMAT,
+    mvec: DXGI_FORMAT,
+    depth: DXGI_FORMAT,
+    ui: Option<DXGI_FORMAT>,
+) -> DlssgFormats {
     use windows::Win32::Graphics::Dxgi::Common::*;
     let color = match color {
         DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -1300,13 +1347,18 @@ pub(crate) fn normalize_dlssg_formats(color: DXGI_FORMAT, mvec: DXGI_FORMAT, dep
         other if other.0 > 0 => other,
         _ => DXGI_FORMAT_D32_FLOAT,
     };
-    // The HUD-less target matches the back buffer. No UI texture is tagged.
+    let (ui_fmt, ui_recomp) = match ui {
+        Some(DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_TYPELESS) => (DXGI_FORMAT_B8G8R8A8_UNORM, true),
+        Some(DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS) => (DXGI_FORMAT_R8G8B8A8_UNORM, true),
+        _ => (DXGI_FORMAT_R8G8B8A8_UNORM, false),
+    };
     DlssgFormats {
         color: color.0 as u32,
         mvec: mvec.0 as u32,
         depth: depth.0 as u32,
         hudless: color.0 as u32,
-        ui: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+        ui: ui_fmt.0 as u32,
+        ui_recomp,
     }
 }
 
@@ -1381,6 +1433,10 @@ struct DlssgSync {
     completion_fence: usize,
     completion_value: u64,
     async_active: bool,
+    /// True once DLSS-G has been enabled and still retains SDK VRAM until `slFreeResources`.
+    resources_kept: bool,
+    /// True when the preceding `tag()` call bound a non-null `BUFFER_UI_COLOR_AND_ALPHA`.
+    ui_tagged: bool,
 }
 
 impl DlssgSync {
@@ -1392,6 +1448,8 @@ impl DlssgSync {
             completion_fence: 0,
             completion_value: 0,
             async_active: false,
+            resources_kept: false,
+            ui_tagged: false,
         }
     }
 }
@@ -1513,9 +1571,17 @@ fn dlssg_key(on: bool, count: u32, retain: bool) -> u32 {
     1 + count + u32::from(on) * 8 + u32::from(!on && !retain) * 16
 }
 
+/// Returns true once when DLSS-G transitions permanently off (`!on && !retain`)
+/// after previously retaining SDK resources, triggering `slFreeResources(FEATURE_DLSS_G)`.
+/// Adapted from Larp More Better v0.9.1 (`slfg.rs`, `8e9044a`, GPL-3.0-or-later).
+fn should_free_dlssg(on: bool, retain: bool, resources_kept: &mut bool) -> bool {
+    *resources_kept |= on;
+    !on && !retain && std::mem::take(resources_kept)
+}
+
 /// DLSS-G on with the tagged formats, or off (`None`) using the last formats,
 /// for the presents after this; given only where it changes. Temporary pauses retain
-/// resources for a fast restart. Leaving DLSS-G releases them.
+/// resources for a fast restart. Leaving DLSS-G (`!retain`) releases them via `slFreeResources`.
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
 pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> Option<u32> {
@@ -1531,7 +1597,7 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
     let key = dlssg_key(on, effective, retain);
     let mut sync = dlssg_sync();
     let formats = formats.or(sync.given_formats)
-        .unwrap_or_else(|| normalize_dlssg_formats(DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0)));
+        .unwrap_or_else(|| normalize_dlssg_formats(DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), None));
     if sync.given_key == key && sync.given_formats == Some(formats) {
         return Some(effective);
     }
@@ -1558,7 +1624,7 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(on && formats.ui_recomp),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call, serialized
@@ -1576,7 +1642,19 @@ pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> 
             sync.given_key = dlssg_key(on, try_count, retain);
             sync.given_formats = Some(formats);
             sync.async_active = on;
-            tracing::debug!(on, retain, count = try_count, result, "Streamline: DLSS-G options given");
+            if should_free_dlssg(on, retain, &mut sync.resources_kept)
+                && let Some(free) = api.free_resources
+            {
+                // SAFETY: DLSS-G is now off with `!retain`, caller drained GPU queues/fences,
+                // and `DLSSG_SYNC` serializes the call against Present and other Streamline calls.
+                let freed = unsafe { free(FEATURE_DLSS_G, &viewport) };
+                if freed == RESULT_OK {
+                    tracing::info!("Streamline: DLSS Frame Generation is off; its memory is given back");
+                } else {
+                    tracing::warn!(result = freed, "Streamline: slFreeResources(FEATURE_DLSS_G) returned an error");
+                }
+            }
+            tracing::debug!(on, retain, count = try_count, ui_recomp = on && formats.ui_recomp, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
         if on && try_count > 1 {
@@ -1745,7 +1823,7 @@ mod tests {
             (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
         ] {
             for color in [raw, typed] {
-                let formats = super::normalize_dlssg_formats(color, DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R32_TYPELESS);
+                let formats = super::normalize_dlssg_formats(color, DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R32_TYPELESS, None);
                 assert_eq!(formats.color, typed.0 as u32);
                 assert_eq!(formats.hudless, formats.color);
                 assert_eq!(formats.ui, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
@@ -1759,7 +1837,7 @@ mod tests {
     fn normalize_dlssg_formats_handles_unknown_and_depth_stencil_views() {
         use windows::Win32::Graphics::Dxgi::Common::*;
         let unknown = DXGI_FORMAT_UNKNOWN;
-        let defaults = super::normalize_dlssg_formats(unknown, unknown, unknown);
+        let defaults = super::normalize_dlssg_formats(unknown, unknown, unknown, None);
         assert_eq!(defaults.color, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
         assert_eq!(defaults.depth, DXGI_FORMAT_D32_FLOAT.0 as u32);
         assert_eq!(defaults.mvec, DXGI_FORMAT_R16G16_FLOAT.0 as u32);
@@ -1768,7 +1846,7 @@ mod tests {
             (DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
             (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
         ] {
-            let formats = super::normalize_dlssg_formats(unknown, DXGI_FORMAT_R32G32_TYPELESS, raw);
+            let formats = super::normalize_dlssg_formats(unknown, DXGI_FORMAT_R32G32_TYPELESS, raw, None);
             assert_eq!(formats.mvec, DXGI_FORMAT_R32G32_FLOAT.0 as u32);
             assert_eq!(formats.depth, typed.0 as u32);
         }
@@ -2090,5 +2168,42 @@ mod tests {
             FenceWaitOutcome::TimedOut
         );
         assert_eq!(sleeps, [200, 200, 50]);
+    }
+
+    #[test]
+    fn dlssg_free_resources_triggers_once_when_leaving_fg_not_on_pause() {
+        let mut kept = false;
+        assert!(!super::should_free_dlssg(false, false, &mut kept));
+        assert!(!super::should_free_dlssg(true, true, &mut kept));
+        assert!(kept);
+        // Temporary pause keeps resources resident.
+        assert!(!super::should_free_dlssg(false, true, &mut kept));
+        assert!(kept);
+        // Leaving FG (`!retain`) frees resources exactly once.
+        assert!(super::should_free_dlssg(false, false, &mut kept));
+        assert!(!kept);
+        assert!(!super::should_free_dlssg(false, false, &mut kept));
+    }
+
+    #[test]
+    fn dlssg_formats_track_ui_recomposition_and_buffer_constant() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert_eq!(super::BUFFER_UI_COLOR_AND_ALPHA, 23);
+        let plain = super::normalize_dlssg_formats(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_D32_FLOAT,
+            None,
+        );
+        assert!(!plain.ui_recomp);
+        let bgra = super::normalize_dlssg_formats(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_D32_FLOAT,
+            Some(DXGI_FORMAT_B8G8R8A8_UNORM),
+        );
+        assert!(bgra.ui_recomp);
+        assert_eq!(bgra.ui, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32);
+        assert!(!bgra.without_ui().ui_recomp);
     }
 }

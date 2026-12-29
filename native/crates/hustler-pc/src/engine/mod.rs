@@ -14,6 +14,7 @@ pub mod crowds;
 pub mod effects;
 pub mod first_person;
 mod beside;
+mod char_graph;
 pub(crate) mod halves;
 pub(crate) mod jobs;
 mod latency;
@@ -86,6 +87,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         tables::install(base, hooks)?;
         textures::install(base)?;
         reflections::install(base)?;
+        crate::render::mip_bias::install(base)?;
         small::install(base, hooks)?;
         jobs::install(base)?;
         uploads::install(base)?;
@@ -98,7 +100,17 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         crowds::install(base, hooks)?;
         rain_range::install(base, hooks)?;
         latency::install(base, hooks)?;
+        // Sends `bvh_quality = 4` (`ultra+`) into level 3's 1,024-entry / 700 MiB structure pool
+        // (`cmp ecx, 3; je +0x3e` -> `jge +0x3e`; LMB v0.9.1 `8e9044a`, GPL-3.0-or-later).
+        change(
+            base,
+            0x0325_E744,
+            &[0x83, 0xF9, 0x03, 0x74, 0x3E],
+            &[0x83, 0xF9, 0x03, 0x7D, 0x3E],
+            "bvh ultra+ structure pool",
+        )?;
     }
+    char_graph::install(base);
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());

@@ -5,8 +5,11 @@
 
 mod achievements;
 mod agility;
+mod async_lend;
+mod audio_cmd_ring;
 mod batch_contexts;
 mod census;
+mod char_graph;
 mod copyback;
 mod evidence;
 mod first_person_fov;
@@ -321,7 +324,7 @@ fn main() -> Result<()> {
         .as_ref()
         .is_ok_and(|cli| cli.command.starts_title())
         .then(larp_hle::modules::xmem::reserve_low4g_cushion);
-    larp_gpu::overlay::set_version("0.12.0");
+    larp_gpu::overlay::set_version("0.13.0");
     larp_core::logging::init();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {

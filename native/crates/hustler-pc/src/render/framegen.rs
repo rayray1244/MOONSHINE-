@@ -1,17 +1,22 @@
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Finish the resize pause when switching Off.
 // VODKA Continued, 2026-12-26. Apply frame generation Off at present.
+// MOONSHINE v0.13.0: Non-4K FG HUD scaling (BUFFER_UI_COLOR_AND_ALPHA) and immediate input
+// release on FG off adapted from Larp More Better v0.9.1 (8e9044a), GPL-3.0-or-later. See ATTRIBUTION.md and LICENSE.
 //! What frame generation has to know of each of the engine's frames, from its upscaler's call to its present.
 //!
 //! The call comes on a thread that records, the present on the one that feeds the queues, and the next frame is recorded meanwhile. So copies of
 //! depth and motion are made where the upscaler is called ([`copies`]), they travel with the list that recorded them ([`recorded`])
 //! until that goes to the card ([`went`]), and the present takes them ([`present`]). (As in larp-dilih 1.2.2, whose code much of this is: GPL-3.0.)
 use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 
 use super::{dlss, framewarp, fsrfg, streamline, xefg};
 use crate::d3d::err;
@@ -399,21 +404,216 @@ impl Bare {
     }
 }
 
-type Given = Option<(Arc<Copies>, Option<ID3D12Resource>, Option<(ID3D12Resource, [u32; 2])>)>;
+/// Whether an SDR UI overlay format is premultiplied 8-bit UNORM eligible for Streamline UI recomposition.
+pub(super) fn is_premultiplied_ui(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+fn can_copy_ui(src_size: [u32; 2], dst_size: [u32; 2], mips: u16, array_size: u16) -> bool {
+    src_size == dst_size && mips == 1 && array_size == 1
+}
+
+/// Bilinear RGBA compute scaler (reuses `warp_resolve.dxil`) that downscales a 4K UI overlay to
+/// non-4K outputs (1080p/1440p/ultrawide) while preserving premultiplied alpha for DLSS-G.
+struct UiScaler {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    heap: ID3D12DescriptorHeap,
+    slots: usize,
+}
+
+impl UiScaler {
+    fn new(device: &ID3D12Device, slots: usize) -> Result<Self, String> {
+        let code = include_bytes!(concat!(env!("OUT_DIR"), "/warp_resolve.dxil"));
+        let slots = slots.max(1);
+        // SAFETY: the shader embeds its root signature; descriptors live for the calls.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, code).map_err(err("UI scale root signature"))?;
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pipeline = device.CreateComputePipelineState(&desc);
+            ManuallyDrop::drop(&mut desc.pRootSignature);
+            let pipeline = pipeline.map_err(err("UI scale pipeline"))?;
+            let heap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: (2 * slots) as u32,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(err("UI scale views"))?;
+            Ok(Self { root, pipeline, heap, slots })
+        }
+    }
+
+    /// # Safety
+    /// Open direct list; `src` is in `NON_PIXEL_SHADER_RESOURCE`, `dst` is in `UNORDERED_ACCESS`,
+    /// and `flight_index` is not simultaneously in flight on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dispatch(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        flight_index: usize,
+        src: &ID3D12Resource,
+        src_format: DXGI_FORMAT,
+        src_size: [u32; 2],
+        dst: &ID3D12Resource,
+        dst_size: [u32; 2],
+    ) {
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: src_format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV::default(),
+            },
+        };
+        let slot = (flight_index % self.slots) * 2;
+        let sizes = [src_size, dst_size];
+        // SAFETY: the caller's; descriptor pair belongs exclusively to this flight.
+        unsafe {
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.heap.GetCPUDescriptorHandleForHeapStart().ptr + slot * step };
+            let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
+            let gpu0 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.heap.GetGPUDescriptorHandleForHeapStart().ptr + (slot * step) as u64 };
+            device.CreateShaderResourceView(src, Some(&srv), cpu0);
+            device.CreateUnorderedAccessView(dst, None, Some(&uav), cpu1);
+            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pipeline);
+            list.SetComputeRoot32BitConstants(0, 4, sizes.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu0);
+            list.Dispatch(dst_size[0].div_ceil(8), dst_size[1].div_ceil(8), 1);
+        }
+    }
+}
+
+/// Picture-sized copies (or scaled copies for non-4K outputs) of the premultiplied SDR UI plane,
+/// tagged as `BUFFER_UI_COLOR_AND_ALPHA` so DLSS-G recomposes sharp HUD without tearing/warping.
+pub(super) struct Ui {
+    of: ([u32; 2], DXGI_FORMAT, bool),
+    all: Vec<ID3D12Resource>,
+    next: usize,
+    scaler: Option<UiScaler>,
+}
+
+impl Ui {
+    /// Records a picture-sized copy or alpha-preserving bilinear scale of `src` into this ring.
+    ///
+    /// # Safety
+    /// Open direct list; `src` enters in `COMMON` (layouts.rs) and lives until the list completes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn record(
+        there: &mut Option<Ui>,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        flight_index: usize,
+        max_flights: usize,
+        src: &ID3D12Resource,
+        src_format: DXGI_FORMAT,
+        size: [u32; 2],
+    ) -> Result<(ID3D12Resource, DXGI_FORMAT), String> {
+        if !is_premultiplied_ui(src_format) || size.contains(&0) {
+            return Err("ineligible UI plane for Streamline recomposition".into());
+        }
+        // SAFETY: description of a live texture.
+        let desc = unsafe { src.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.SampleDesc.Count != 1
+            || desc.Width == 0
+            || desc.Height == 0
+        {
+            return Err("unsupported UI plane geometry".into());
+        }
+        let src_size = [desc.Width as u32, desc.Height];
+        let copy = can_copy_ui(src_size, size, desc.MipLevels, desc.DepthOrArraySize);
+        let uav = !copy;
+        let target_format = if copy { src_format } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+        if there.as_ref().is_none_or(|u| u.of != (size, target_format, uav)) {
+            let scaler = there.take().and_then(|u| u.scaler);
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: size[0].into(),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: target_format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                ..Default::default()
+            };
+            let all = (0..SETS).map(|_| texture(device, &tex_desc, BARE_REST)).collect::<Result<Vec<_>, _>>()?;
+            *there = Some(Ui { of: (size, target_format, uav), all, next: 0, scaler });
+        }
+        let ring = there.as_mut().ok_or("just made")?;
+        ring.next = (ring.next + 1) % ring.all.len();
+        let target = ring.all[ring.next].clone();
+        if copy {
+            // SAFETY: `src` enters in `COMMON` and returns to `COMMON`; `target` rests in `BARE_REST`.
+            unsafe {
+                turn(list, src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                turn(list, &target, BARE_REST, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(&target, src);
+                turn(list, &target, D3D12_RESOURCE_STATE_COPY_DEST, BARE_REST);
+                turn(list, src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            }
+        } else {
+            if ring.scaler.is_none() {
+                ring.scaler = Some(UiScaler::new(device, max_flights)?);
+            }
+            let scaler = ring.scaler.as_ref().expect("created above");
+            // SAFETY: `src` enters in `COMMON` and returns to `COMMON`; `target` rests in `BARE_REST`.
+            unsafe {
+                turn(list, src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                turn(list, &target, BARE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                scaler.dispatch(device, list, flight_index, src, src_format, src_size, &target, size);
+                turn(list, &target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, BARE_REST);
+                turn(list, src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            }
+        }
+        Ok((target, target_format))
+    }
+}
+
+type Given = Option<(Arc<Copies>, Option<ID3D12Resource>, Option<ID3D12Resource>, Option<(ID3D12Resource, [u32; 2])>)>;
 static GIVEN: Mutex<VecDeque<Given>> = Mutex::new(VecDeque::new());
 static EARLIER: Mutex<Option<View>> = Mutex::new(None);
 
-/// Right before the present of the frame `number`: Streamline is given what there is of it. `bare`: its picture without the interface.
+/// Right before the present of the frame `number`: Streamline is given what there is of it.
+/// `bare`: its picture without the interface. `ui`: picture-sized premultiplied SDR UI overlay.
 /// Returns whether to ask Streamline for its counters after this present.
-pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Option<ID3D12Resource>, field: Option<(ID3D12Resource, [u32; 2])>, size: [u32; 2], buffers: u32) -> bool {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn present(
+    number: u64,
+    count: u32,
+    inputs: Option<Inputs>,
+    bare: Option<ID3D12Resource>,
+    ui: Option<(ID3D12Resource, DXGI_FORMAT)>,
+    field: Option<(ID3D12Resource, [u32; 2])>,
+    size: [u32; 2],
+    buffers: u32,
+) -> bool {
     if count == 0 {
-        // Finish the resize pause or retry Off while the last accepted options
-        // are still On, even if there is no new upscaler input.
+        // Finish the resize pause, retry Off, or release retained DLSS-G VRAM once FG is off.
         if !streamline::ready() || !streamline::needs_off() {
             return false;
         }
         *held(&EARLIER) = None;
         streamline::present(number, None, size, buffers, 0);
+        if !streamline::retain_wanted() {
+            held(&GIVEN).clear();
+        }
         return true;
     }
     if !streamline::reflex_ready() {
@@ -422,6 +622,7 @@ pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Opt
     let mut earlier = held(&EARLIER);
     let view = inputs.as_ref().and_then(Inputs::view);
     let camera = view.as_ref().map(|view| for_streamline(view, earlier.as_ref().unwrap_or(view)));
+    let ui_res = ui.as_ref().filter(|_| bare.is_some());
     let frame = inputs.as_ref().map(|i| streamline::Frame {
         depth: &i.copies.depth,
         vectors: &i.copies.motion,
@@ -438,11 +639,12 @@ pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Opt
         camera,
         distortion: field.as_ref().map(|(resource, size)| (resource, *size)),
         hudless: bare.as_ref().map(|t| (t, BARE_REST.0 as u32)),
+        ui: ui_res.map(|(t, fmt)| (t, BARE_REST.0 as u32, fmt.0 as u32)),
     });
     let generated = streamline::present(number, frame.as_ref(), size, buffers, count);
     *earlier = if generated { view } else { None };
     let mut given = held(&GIVEN);
-    given.push_back(inputs.map(|i| (i.copies, bare, field)));
+    given.push_back(inputs.map(|i| (i.copies, bare, ui.map(|(t, _)| t), field)));
     while given.len() > KEPT {
         given.pop_front();
     }
@@ -682,5 +884,21 @@ mod tests {
     fn a_camera_of_another_picture_is_none() {
         assert!(View::of(&at(0.0), [0.1, 500.0], 60f32.to_radians(), true).is_none());
         assert!(View::of(&at(0.0), [1000.0, 0.1], 50f32.to_radians(), true).is_none());
+    }
+
+    #[test]
+    fn ui_recomposition_accepts_only_premultiplied_sdr_and_scales_mismatched_sizes() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+        assert!(is_premultiplied_ui(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(is_premultiplied_ui(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(!is_premultiplied_ui(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert!(!is_premultiplied_ui(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(can_copy_ui([3840, 2160], [3840, 2160], 1, 1));
+        assert!(!can_copy_ui([3840, 2160], [1920, 1080], 1, 1));
+        assert!(!can_copy_ui([3840, 2160], [2560, 1440], 1, 1));
+        assert!(!can_copy_ui([1920, 1080], [1920, 1080], 2, 1));
+        assert!(!can_copy_ui([1920, 1080], [1920, 1080], 1, 2));
     }
 }

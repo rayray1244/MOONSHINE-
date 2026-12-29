@@ -99,10 +99,78 @@ fn render_ratio() -> Option<f32> {
     (bits != 0).then(|| f32::from_bits(bits))
 }
 
+/// NVIDIA `auto` mip-bias curve parameters adapted from Larp More Better v0.9.1
+/// (`8e9044a`, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE):
+/// - `0.0` at DLAA (`scale >= 0.99`) so native render avoids `-1.0` oversharpening.
+/// - Smooth linear ramp over `0.99..0.85` into `log2(scale) - (1.0 - 0.05)`.
+/// - `+0.05` epsilon (`DLSS_MIP_BIAS_EPSILON`) eliminates curved-surface mip-ring moire under RR.
+/// - Clamped at `SHARPEST_BIAS = -3.0` (Ultra Performance reaches `-2.535` instead of stock `-2.0`).
+pub const DLSS_MIP_BIAS_EPSILON: f32 = 0.05;
+const DLAA_SCALE: f32 = 0.99;
+const FULL_BIAS_SCALE: f32 = 0.85;
+const SHARPEST_BIAS: f32 = -3.0;
+
+/// Retail build (`b99f876b`) RVA and verified prologue of the title's upscaler mip-bias function.
+#[allow(dead_code)]
+pub const TITLE_MIP_BIAS_RVA: usize = 0x28F_19D0;
+#[allow(dead_code)]
+pub const TITLE_MIP_BIAS_ENTRY: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x2A, 0xC1];
+
+/// NVIDIA `auto` upscaler mip-bias curve for render/display width `ratio`.
+pub fn nvidia_mip_bias(ratio: f32) -> f32 {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return 0.0;
+    }
+    let scale = ratio.clamp(1.0 / 8.0, 1.0);
+    if scale >= DLAA_SCALE {
+        return 0.0;
+    }
+    let ramp = ((DLAA_SCALE - scale) / (DLAA_SCALE - FULL_BIAS_SCALE)).clamp(0.0, 1.0);
+    (scale.log2() - ramp * (1.0 - DLSS_MIP_BIAS_EPSILON)).max(SHARPEST_BIAS)
+}
+
+#[allow(dead_code)]
+fn title_mip_bias_uses_stock() -> bool {
+    static STOCK: OnceLock<bool> = OnceLock::new();
+    *STOCK.get_or_init(|| {
+        std::env::var("LARP_TITLE_MIP_BIAS").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "stock")
+        })
+    })
+}
+
+#[allow(dead_code)]
+fn compute_title_mip_bias(render_w: i32, output_w: i32, stock: bool) -> f32 {
+    if render_w <= 0 || output_w <= 0 {
+        return 0.0;
+    }
+    let ratio = render_w as f32 / output_w as f32;
+    if stock {
+        (ratio.log2() - 1.0).clamp(-2.0, 0.0)
+    } else {
+        nvidia_mip_bias(ratio)
+    }
+}
+
+/// Replacement for the title's upscaler mip-bias calculator at RVA `0x28F_19D0`.
+/// Applies the NVIDIA `auto` curve (`0.0` at DLAA, smooth ramp over `0.99..0.85`,
+/// `+0.05` epsilon, `-3.0` floor) so material samplers avoid DLAA oversharpening and
+/// curved-surface moire under DLSS Ray Reconstruction.
+/// Set `LARP_TITLE_MIP_BIAS=stock` (or `0`) to restore the stock `log2(r) - 1.0` formula.
+#[allow(dead_code)]
+pub extern "system" fn upscaler_mip_bias(render_w: i32, output_w: i32) -> f32 {
+    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+    let bias = compute_title_mip_bias(render_w, output_w, title_mip_bias_uses_stock());
+    if LAST.swap(bias.to_bits(), Relaxed) != bias.to_bits() {
+        tracing::info!(render_w, output_w, bias, "samplers: upscaler texture mip LOD bias");
+    }
+    bias
+}
+
 fn describe(mode: Mode) -> String {
     match mode {
         Mode::Off => "off, the title's own bias".into(),
-        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0; nothing where the title's own upscaler bias is used".into(),
+        Mode::Auto => "auto, NVIDIA curve (0 at DLAA, 0.99..0.85 ramp, +0.05 eps, -3.0 floor) with upscaler on, else 0; nothing where the title's own upscaler bias is used".into(),
         Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0; nothing where the title's own upscaler bias is used".into(),
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
@@ -114,7 +182,7 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0).map(f32::log2);
     let v = match mode {
         Mode::Off => 0.0,
-        Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
+        Mode::Auto => ratio.map_or(0.0, nvidia_mip_bias),
         Mode::AutoSoft => log(ratio).unwrap_or(0.0),
         Mode::Offset(v) => v,
     };
@@ -300,12 +368,24 @@ mod tests {
     fn the_offsets_follow_the_guide() {
         let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
         let r = |render: f32, display: f32| Some(render / display);
-        assert!(close(offset(Mode::Auto, r(720.0, 1080.0)), -1.585));
-        assert!(close(offset(Mode::Auto, r(720.0, 1440.0)), -2.0));
-        assert!(close(offset(Mode::Auto, r(720.0, 2160.0)), -2.585));
+        // NVIDIA auto curve: 0 at DLAA (>= 0.99), smooth 0.99..0.85 ramp, +0.05 eps, -3.0 floor.
+        assert_eq!(offset(Mode::Auto, r(2560.0, 2560.0)), 0.0);
+        assert_eq!(offset(Mode::Auto, r(99.0, 100.0)), 0.0);
+        assert!(close(offset(Mode::Auto, r(92.0, 100.0)), (0.92f32).log2() - 0.5 * 0.95));
+        assert!(close(offset(Mode::Auto, r(720.0, 1080.0)), -1.535));
+        assert!(close(offset(Mode::Auto, r(720.0, 1440.0)), -1.950));
+        assert!(close(offset(Mode::Auto, r(720.0, 2160.0)), -2.535));
+        assert_eq!(offset(Mode::Auto, r(1.0, 8.0)), -3.0);
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.585));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -1.0));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.585));
+        // Title hook computes identical curve and supports stock fallback.
+        assert_eq!(compute_title_mip_bias(2560, 2560, false), 0.0);
+        assert!(close(compute_title_mip_bias(1707, 2560, false), -1.535));
+        assert!(close(compute_title_mip_bias(1280, 2560, false), -1.950));
+        assert_eq!(compute_title_mip_bias(0, 2560, false), 0.0);
+        assert_eq!(compute_title_mip_bias(2560, 2560, true), -1.0);
+        assert_eq!(compute_title_mip_bias(640, 2560, true), -2.0);
         // Without upscaler, or an unusable ratio: nothing.
         for ratio in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
             assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");

@@ -268,7 +268,7 @@ mod tests {
 
         w[12] = (-2.0f32).to_bits();
         mip_bias::set_scale(Some(0.5));
-        for (mode, automatic) in [(MIP_BIAS_AUTO, -2.0), (MIP_BIAS_AUTO_SOFT, -1.0)] {
+        for (mode, automatic) in [(MIP_BIAS_AUTO, -1.95), (MIP_BIAS_AUTO_SOFT, -1.0)] {
             mip_bias::ask(mode);
             for (setting, expected) in [(0, -2.5), (1, -1.5), (2, -0.5 + automatic)] {
                 ask_texture_sharpness(setting);
@@ -382,7 +382,7 @@ mod tests {
         let mut w = described([1, 1, 2], 0, 0);
         w[10] = 12.0f32.to_bits();
         w[11] = 0;
-        mip_bias::set_scale(Some(0.5));
+        mip_bias::set_scale(Some(0.45));
         // SAFETY: the shader supplies its root signature. Each dispatch has
         // completed before we replace the sampler or read the four bytes.
         unsafe {

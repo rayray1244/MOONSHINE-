@@ -67,6 +67,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 use larp_game::hooks::Function;
 use larp_hle::mips::{self as layer, Kind, Range};
@@ -609,12 +610,117 @@ fn set_levels(handle: u64, first: u32) {
     }
 }
 
+// MOONSHINE v0.13.0, 2026-12-29. Per-frame residency budget adapted from Larp More Better
+// (larp-more-better) v0.9.1 (8e9044a), GPL-3.0-or-later (built on larp-frontier by CuddlyBlanket).
+// See ATTRIBUTION.md and LICENSE.
+
+/// Default per-frame render-thread budget for `residency_update` (microseconds).
+/// Override with `LARP_MIPS_FRAME_BUDGET_US` (`0` = unlimited / disabled).
+const DEFAULT_FRAME_BUDGET_US: u64 = 3_000;
+
+fn parse_frame_budget_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_FRAME_BUDGET_US)
+}
+
+fn frame_budget_us() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| parse_frame_budget_us(std::env::var("LARP_MIPS_FRAME_BUDGET_US").ok().as_deref()))
+}
+
+/// Lock-free per-frame `residency_update` time budget tracker.
+///
+/// Packs `(render_frame: u32, spent_us: u32)` into a single `AtomicU64` so
+/// checking and accumulating costs zero locks and zero heap allocations.
+struct FrameBudget {
+    state: AtomicU64,
+    jobs: AtomicU64,
+    deferred: AtomicU64,
+}
+
+impl FrameBudget {
+    const fn new() -> Self {
+        Self { state: AtomicU64::new(0), jobs: AtomicU64::new(0), deferred: AtomicU64::new(0) }
+    }
+
+    /// Records one completed job of `elapsed_us` on `render_frame` and returns
+    /// whether the *next* pending job should be deferred to `render_frame + 1`.
+    /// Always runs after the current job finishes, so at least one job per frame
+    /// makes forward progress unconditionally.
+    fn record_and_should_defer(&self, budget_us: u64, present_count: u64, render_frame: u32, elapsed_us: u64) -> bool {
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        if budget_us == 0 || present_count == 0 || render_frame == 0 {
+            return false;
+        }
+        let add = elapsed_us.min(u64::from(u32::MAX)) as u32;
+        let prev = self.state.load(Ordering::Relaxed);
+        let prev_frame = (prev >> 32) as u32;
+        let spent = if prev_frame == render_frame { (prev as u32).saturating_add(add) } else { add };
+        self.state.store((u64::from(render_frame) << 32) | u64::from(spent), Ordering::Relaxed);
+        u64::from(spent) >= budget_us
+    }
+
+    fn note_deferred(&self) {
+        self.deferred.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn counts(&self) -> (u64, u64) {
+        (self.jobs.load(Ordering::Relaxed), self.deferred.load(Ordering::Relaxed))
+    }
+}
+
+static FRAME_BUDGET: FrameBudget = FrameBudget::new();
+
+/// Defers `next_ready` (`*(u32*)(next_job + 0x88)`) to `render_frame + 1` when
+/// the next pending job would otherwise run in the current `0x4fd22d0(0)` tick.
+/// Preserves any existing future `ready_frame` (e.g. `render_frame + 2` GPU drop
+/// safety delay). Synchronous flushes (`0x4fd22d0(1)`) ignore `job + 0x88` and
+/// drain immediately regardless.
+fn defer_pending_next(next_ready: &mut u32, render_frame: u32) -> bool {
+    if *next_ready > render_frame {
+        return false;
+    }
+    let Some(target) = render_frame.checked_add(1) else {
+        return false;
+    };
+    *next_ready = target;
+    true
+}
+
+fn maybe_defer_next_pending_job(t: &At, elapsed_us: u64) {
+    let budget_us = frame_budget_us();
+    // SAFETY: `render_frame` is the title's global `u32` frame counter; `0x4fd22d0`
+    // holds `g_tex_mip_lock` across `residency_update`, guarding `jobs_pending`.
+    let render_frame = unsafe { get::<u32>(t.g(t.m.globals.render_frame)) };
+    let active_world = u64::from(larp_gpu::world_drawn_for().is_some());
+    if !FRAME_BUDGET.record_and_should_defer(budget_us, active_world, render_frame, elapsed_us) {
+        return;
+    }
+    let next = unsafe { get::<usize>(t.g(t.m.globals.jobs_pending)) };
+    if next == 0 {
+        return;
+    }
+    let mut ready = unsafe { get::<u32>(next + 0x88) };
+    if defer_pending_next(&mut ready, render_frame) {
+        unsafe { put::<u32>(next + 0x88, ready) };
+        FRAME_BUDGET.note_deferred();
+    }
+}
+
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
 /// with `tex_mip_drop_levels_q`, `tex_mip_commit_levels_q` and
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    let began = Instant::now();
+    let issued = update_residency(job);
+    let elapsed_us = began.elapsed().as_micros() as u64;
+    maybe_defer_next_pending_job(at(), elapsed_us);
+    issued
+}
+
+fn update_residency(job: u64) -> u64 {
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -2727,6 +2833,8 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
+    let budget_us = frame_budget_us();
+    tracing::info!(budget_us, "mips: per-frame residency budget (LARP_MIPS_FRAME_BUDGET_US)");
     Ok(())
 }
 
@@ -2818,5 +2926,56 @@ mod row_tests {
         assert_eq!(&*rows_memory(handle, 32).unwrap(), &[1; 32]);
         assert!(ROWS_MISSING.lock().unwrap().remove(&handle));
         layer::field_names(handle, false);
+    }
+
+    #[test]
+    fn frame_budget_env_defaults_to_3ms_and_zero_disables() {
+        assert_eq!(parse_frame_budget_us(None), 3_000);
+        assert_eq!(parse_frame_budget_us(Some("")), 3_000);
+        assert_eq!(parse_frame_budget_us(Some("not-a-number")), 3_000);
+        assert_eq!(parse_frame_budget_us(Some("0")), 0);
+        assert_eq!(parse_frame_budget_us(Some(" 4500 ")), 4_500);
+    }
+
+    #[test]
+    fn frame_budget_defers_only_after_present_and_resets_each_render_frame() {
+        let b = FrameBudget::new();
+        // Before first present or render_frame 0, never defer (boot / initial load).
+        assert!(!b.record_and_should_defer(3_000, 0, 10, 9_000));
+        assert!(!b.record_and_should_defer(3_000, 1, 0, 9_000));
+        // Disabled budget (0) never defers.
+        assert!(!b.record_and_should_defer(0, 1, 10, 9_000));
+        // Accumulates within frame 10 until >= 3_000 us.
+        assert!(!b.record_and_should_defer(3_000, 5, 10, 1_200));
+        assert!(!b.record_and_should_defer(3_000, 5, 10, 1_799));
+        assert!(b.record_and_should_defer(3_000, 5, 10, 1));
+        b.note_deferred();
+        // Frame 11 resets the accumulator: one sub-budget job does not defer,
+        // and a single heavy job still ran before triggering deferral of the next.
+        assert!(!b.record_and_should_defer(3_000, 6, 11, 2_000));
+        assert!(b.record_and_should_defer(3_000, 6, 11, 1_500));
+        b.note_deferred();
+        assert!(b.record_and_should_defer(3_000, 7, 12, 8_000));
+        assert_eq!(b.counts(), (9, 2));
+    }
+
+    #[test]
+    fn defer_pending_next_covers_load_and_due_jobs_without_shortening_future_gpu_waits() {
+        // Load-only job (`ready == 0`) gets deferred to `render_frame + 1`.
+        let mut load_only = 0u32;
+        assert!(defer_pending_next(&mut load_only, 42));
+        assert_eq!(load_only, 43);
+        // Due drop job (`ready == render_frame`) gets deferred to `render_frame + 1`.
+        let mut due_drop = 42u32;
+        assert!(defer_pending_next(&mut due_drop, 42));
+        assert_eq!(due_drop, 43);
+        // Future drop job (`ready == render_frame + 2`) is untouched.
+        let mut future_drop = 44u32;
+        assert!(!defer_pending_next(&mut future_drop, 42));
+        assert_eq!(future_drop, 44);
+        // Overflow guard at `u32::MAX`.
+        let mut max_frame = u32::MAX;
+        assert!(!defer_pending_next(&mut max_frame, u32::MAX));
+        assert_eq!(max_frame, u32::MAX);
     }
 }

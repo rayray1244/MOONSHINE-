@@ -18,12 +18,40 @@ pub(super) fn asked() -> bool {
     *ENABLED.get_or_init(|| crate::enabled_by_default("LARP_RR_SPECULAR_MOTION")) && hit::asked()
 }
 
+/// Single specular-motion target reused across serialized DIRECT-queue RR dispatches.
+/// Adapted from Larp More Better v0.9.1 (8e9044a, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE).
+struct SingleTarget<T> {
+    size: [u32; 2],
+    resource: T,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; each command list keeps a COM reference via `list.keep`.
+unsafe impl Send for SingleTarget<ID3D12Resource> {}
+
+fn ensure_single_target<T: Clone>(
+    slot: &mut Option<SingleTarget<T>>,
+    size: [u32; 2],
+    make: impl FnOnce([u32; 2]) -> Option<T>,
+    retire: impl FnOnce(T),
+) -> Option<T> {
+    if let Some(current) = slot.as_ref()
+        && current.size == size
+    {
+        return Some(current.resource.clone());
+    }
+    let resource = make(size)?;
+    if let Some(old) = slot.replace(SingleTarget { size, resource: resource.clone() }) {
+        retire(old.resource);
+    }
+    Some(resource)
+}
+
 /// Owned by the context's RR feature. Recreating it discards history,
 /// even when the dispatch index is continuous across the recreation.
 #[derive(Default)]
 pub(crate) struct History {
     previous: Option<(u64, View)>,
-    pool: hit::Pool,
+    output: Option<SingleTarget<ID3D12Resource>>,
     last_probe: Option<Instant>,
 }
 
@@ -193,7 +221,13 @@ impl History {
                 dst.copy_from_slice(&row.map(f32::to_bits));
             }
         }
-        let output = self.pool.output(list, input.render)?;
+        let output = ensure_single_target(
+            &mut self.output,
+            input.render,
+            |size| convert::create_texture(&host.device, size, DXGI_FORMAT_R16G16_FLOAT).ok(),
+            crate::host::retire,
+        )?;
+        list.keep(&output);
         let table = convert::Table::new(list, &host.device).ok()?;
         table.srv(0, Some(&guides.normals), DXGI_FORMAT_R16G16B16A16_FLOAT);
         table.srv(1, Some(input.depth), depth_format);
@@ -306,5 +340,18 @@ mod tests {
         let probe = samples.summary().unwrap();
         assert_eq!((probe.reflection_pct, probe.dry_fallback_pct), (0., Some(100.)));
         samples.values.clear();
+    }
+
+    #[test]
+    fn single_motion_target_reuses_same_size_and_retires_on_resize() {
+        let mut slot: Option<SingleTarget<u32>> = None;
+        let mut made = 0u32;
+        let mut retired = Vec::new();
+        let a = ensure_single_target(&mut slot, [1920, 1080], |_| { made += 1; Some(made) }, |old| retired.push(old));
+        let b = ensure_single_target(&mut slot, [1920, 1080], |_| { made += 1; Some(made) }, |old| retired.push(old));
+        assert_eq!((a, b, made), (Some(1), Some(1), 1));
+        assert!(retired.is_empty());
+        let c = ensure_single_target(&mut slot, [2560, 1440], |_| { made += 1; Some(made) }, |old| retired.push(old));
+        assert_eq!((c, made, retired), (Some(2), 2, vec![1]));
     }
 }

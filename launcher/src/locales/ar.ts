@@ -2484,4 +2484,12 @@ export default {
   "Reset Progress": "Reset Progress",
   "Achievement progress has been reset.": "Achievement progress has been reset.",
   "Set a Data Directory in Settings first to save toast preferences.": "Set a Data Directory in Settings first to save toast preferences.",
+  "Ultra+": "فائق+",
+  "Ambient lighting quality": "جودة الإضاءة المحيطة",
+  "Particle lighting quality": "جودة إضاءة الجسيمات",
+  "Volumetric ray-march quality": "جودة تتبع الأشعة الحجمية",
+  "Quality of the ambient lighting.": "جودة الإضاءة المحيطة.",
+  "Quality of the ray-tracing structures (ultra+ uses full-detail BVH geometry).": "جودة هياكل تتبع الأشعة (يستخدم ultra+ هندسة BVH كاملة التفاصيل).",
+  "Quality of the lighting of particles.": "جودة إضاءة الجسيمات.",
+  "Quality of the ray marching of volumetric effects.": "جودة تتبع الأشعة للتأثيرات الحجمية.",
 } satisfies Record<string, string>

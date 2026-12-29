@@ -148,8 +148,11 @@ pub(crate) fn wants_rr() -> bool {
     if !enabled() || !*ON.get_or_init(|| std::env::var("VODKA_PT_RR").as_deref() != Ok("0")) {
         return false;
     }
-    let c = *CONTROL.lock().unwrap_or_else(|e| e.into_inner());
-    c.on
+    let on = CONTROL.lock().unwrap_or_else(|e| e.into_inner()).on;
+    if !on && WORLD_ALLOCATED.load(Relaxed) {
+        release_if_off();
+    }
+    on
 }
 /// The model of Ray Reconstruction asked for while the game runs.
 pub(crate) fn rr_model() -> Option<u32> {
@@ -173,13 +176,13 @@ pub(crate) fn quick() -> Option<f32> {
     let quick = CONTROL.lock().unwrap_or_else(|e| e.into_inner()).quick;
     (enabled() && quick > 0.0).then_some(quick)
 }
-/// The private buffer, whatever it holds.
-pub(crate) fn buffer() -> Option<&'static ID3D12Resource> {
-    if enabled() { world() } else { None }
+/// The private buffer, whatever it holds (returns `None` while path tracing is off).
+pub(crate) fn buffer() -> Option<ID3D12Resource> {
+    if enabled() { world().map(|w| w.0.clone()) } else { None }
 }
 /// The private buffer, while the frame's mirrored light is ours.
-pub(crate) fn mirrored() -> Option<&'static ID3D12Resource> {
-    if enabled() && WHOLE.load(Relaxed) & 4 != 0 { world() } else { None }
+pub(crate) fn mirrored() -> Option<ID3D12Resource> {
+    if enabled() && WHOLE.load(Relaxed) & 4 != 0 { world().map(|w| w.0.clone()) } else { None }
 }
 /// As if the frame's mirrored light were ours, or not.
 #[cfg(test)]
@@ -216,9 +219,96 @@ fn folder() -> Option<&'static PathBuf> {
     DIR.get_or_init(|| std::env::var_os("VODKA_PT_OUT").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir()))
         .as_ref()
 }
-fn world() -> Option<&'static ID3D12Resource> {
-    static BUFFER: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-    BUFFER.get_or_init(|| crate::host::host()?.uav_buffer(Pool::RayTracing, WORLD)).as_ref()
+/// Releasable 405–960+ MiB `WORLD` UAV buffer holder.
+/// Adapted from Larp More Better v0.9.1 (8e9044a, GPL-3.0-or-later; see ATTRIBUTION.md and LICENSE).
+struct WorldBuffer(ID3D12Resource);
+// SAFETY: `ID3D12Resource` is free-threaded; every recording list keeps a COM reference via `list.keep`.
+unsafe impl Send for WorldBuffer {}
+unsafe impl Sync for WorldBuffer {}
+
+static WORLD_BUFFER: Mutex<Option<Arc<WorldBuffer>>> = Mutex::new(None);
+static WORLD_ALLOCATED: AtomicBool = AtomicBool::new(false);
+
+fn world_slot_get<T>(
+    slot: &Mutex<Option<Arc<T>>>,
+    allocated: &AtomicBool,
+    on: impl Fn() -> bool,
+    make: impl FnOnce() -> Option<T>,
+    retire: impl FnOnce(T),
+) -> Option<Arc<T>> {
+    if !on() {
+        return None;
+    }
+    if let Some(existing) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Some(Arc::clone(existing));
+    }
+    let created = make()?;
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if !on() {
+        drop(guard);
+        retire(created);
+        return None;
+    }
+    if let Some(existing) = guard.as_ref() {
+        let kept = Arc::clone(existing);
+        drop(guard);
+        retire(created);
+        return Some(kept);
+    }
+    let arc = Arc::new(created);
+    *guard = Some(Arc::clone(&arc));
+    allocated.store(true, Release);
+    Some(arc)
+}
+
+fn world_slot_release<T>(slot: &Mutex<Option<Arc<T>>>, allocated: &AtomicBool, retire: impl FnOnce(Arc<T>)) -> bool {
+    if !allocated.load(Acquire) {
+        return false;
+    }
+    let old = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        allocated.store(false, Release);
+        guard.take()
+    };
+    if let Some(old) = old {
+        retire(old);
+        true
+    } else {
+        false
+    }
+}
+
+fn pt_on() -> bool {
+    CONTROL.lock().unwrap_or_else(|e| e.into_inner()).on
+}
+
+fn world() -> Option<Arc<WorldBuffer>> {
+    world_slot_get(
+        &WORLD_BUFFER,
+        &WORLD_ALLOCATED,
+        pt_on,
+        || crate::host::host()?.uav_buffer(Pool::RayTracing, WORLD).map(WorldBuffer),
+        crate::host::retire,
+    )
+}
+
+/// Retires the `WORLD` UAV buffer (405–960+ MiB) once in-flight command lists complete.
+pub(crate) fn release() {
+    if world_slot_release(&WORLD_BUFFER, &WORLD_ALLOCATED, crate::host::retire) {
+        tracing::info!(mb = WORLD >> 20, "PT full: released WORLD buffer");
+    }
+}
+
+/// Clears active path-tracing state and retires the `WORLD` UAV buffer when path tracing is off.
+pub(crate) fn release_if_off() {
+    if !enabled() || !pt_on() {
+        WHOLE.store(0, Relaxed);
+        CUT.store(0, Relaxed);
+        FOG.store(false, Relaxed);
+        GLASS.store(0, Relaxed);
+        WATER.store(0, Relaxed);
+        release();
+    }
 }
 
 /// What the user can change while the game runs (`control.txt`, F3, F2).
@@ -848,10 +938,33 @@ pub(crate) fn before(list: &HostList, p: &HostPipeline, shifts: impl FnOnce() ->
         note_order(|| format!("{} {hash}{}", list.id(), if list.compute { " compute" } else { "" }));
     }
     let Some(param) = s.pt_world else { return false };
+    let is_gather = matches!(hash, GATHER_A | GATHER_B);
+    let polled_gather = if is_gather {
+        static DONE: AtomicU64 = AtomicU64::new(0);
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        if SCENES.load(Relaxed) == 0 || DONE.swap(list.id(), Relaxed) == list.id() {
+            return false;
+        }
+        let frame = FRAMES.fetch_add(1, Relaxed);
+        let c = control(frame);
+        if !c.on {
+            release_if_off();
+            return false;
+        }
+        Some((frame, c))
+    } else {
+        if !pt_on() {
+            if WORLD_ALLOCATED.load(Relaxed) {
+                release_if_off();
+            }
+            return false;
+        }
+        None
+    };
     let Some(w) = world() else { return false };
-    // SAFETY: an open list with the stage's root signature; the buffer lives
-    // as long as the process.
-    unsafe { list.list.SetComputeRootUnorderedAccessView(param, w.GetGPUVirtualAddress()) };
+    list.keep(&w.0);
+    // SAFETY: an open list with the stage's root signature; `list.keep` holds the buffer through GPU retirement.
+    unsafe { list.list.SetComputeRootUnorderedAccessView(param, w.0.GetGPUVirtualAddress()) };
     let run = |jobs: &[(&'static str, &'static [u8], [u32; 3])]| -> bool {
         let mut ready = Vec::with_capacity(jobs.len());
         for &(name, code, groups) in jobs {
@@ -933,7 +1046,10 @@ pub(crate) fn before(list: &HostList, p: &HostPipeline, shifts: impl FnOnce() ->
             ]) && panes(list, shifts, how)
         }
         SUN_FIRST => sun(list, shifts, run),
-        _ => gather(list, p, w, shifts, run),
+        _ => {
+            let Some((frame, c)) = polled_gather else { return false };
+            gather(list, p, &w.0, frame, c, shifts, run)
+        }
     }
 }
 
@@ -1010,9 +1126,10 @@ fn sun_over(list: &HostList) -> bool {
         return false;
     }
     let (Some(own), Some(w), Some((at, second))) = (own(), world(), scenes(list)) else { return false };
+    list.keep(&w.0);
     list.note_gpu_work();
     barrier(list);
-    own_root(list, own, w, at, SHIFTS.load(Relaxed), &sun_words(&c, second));
+    own_root(list, own, &w.0, at, SHIFTS.load(Relaxed), &sun_words(&c, second));
     let l = &list.list;
     // SAFETY: as in `own_root`; the depth, the normals and the mask are what
     // the title's dispatches before this used, in this list.
@@ -1041,13 +1158,14 @@ static WATERS_DONE: AtomicU64 = AtomicU64::new(0);
 fn panes(list: &HostList, shifts: u64, water: u32) -> bool {
     let c = *CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(own), Some(w), Some((at, near))) = (own(), world(), scenes(list)) else { return false };
+    list.keep(&w.0);
     let mut words = words(&c, WHOLE.load(Relaxed), CUT.load(Relaxed), near);
     words[14] |= EARLY;
     if water != 0 {
         words[1] = water;
     }
     list.note_gpu_work();
-    own_root(list, own, w, at, shifts, &words);
+    own_root(list, own, &w.0, at, shifts, &words);
     crate::cardzones::own(list, if water != 0 { "PT water" } else { "PT glass" });
     // SAFETY: as in `own_root`.
     unsafe { pane_passes(&list.list, own, if water != 0 { &own.water } else { &own.glass }, water != 0, &words) };
@@ -1106,18 +1224,11 @@ fn gather(
     list: &HostList,
     p: &HostPipeline,
     w: &ID3D12Resource,
+    frame: u64,
+    c: Control,
     shifts: impl FnOnce() -> Option<u64>,
     run: impl Fn(&[(&'static str, &'static [u8], [u32; 3])]) -> bool,
 ) -> bool {
-    // Once per frame, before its first gather: both are in one list. (Lists
-    // are recorded side by side: no count of frames holds here.)
-    static DONE: AtomicU64 = AtomicU64::new(0);
-    static FRAMES: AtomicU64 = AtomicU64::new(0);
-    if SCENES.load(Relaxed) == 0 || DONE.swap(list.id(), Relaxed) == list.id() {
-        return false;
-    }
-    let frame = FRAMES.fetch_add(1, Relaxed);
-    let c = control(frame);
     if census() {
         census_frame(frame);
     }
@@ -1341,6 +1452,7 @@ pub(crate) fn after(list: &HostList, p: &HostPipeline) -> bool {
         _ => return false,
     };
     let (Some(param), Some(w)) = (s.pt_world, world()) else { return false };
+    list.keep(&w.0);
     let mut ready = Vec::with_capacity(jobs.len());
     for &(name, code, groups) in jobs {
         let Some(state) = on_root(p, name, code) else {
@@ -1355,7 +1467,7 @@ pub(crate) fn after(list: &HostList, p: &HostPipeline) -> bool {
     barrier(list);
     // SAFETY: the same root signature and arguments as the title's dispatch.
     unsafe {
-        list.list.SetComputeRootUnorderedAccessView(param, w.GetGPUVirtualAddress());
+        list.list.SetComputeRootUnorderedAccessView(param, w.0.GetGPUVirtualAddress());
         for (state, [x, y, z]) in &ready {
             list.list.SetPipelineState(state);
             list.list.Dispatch(*x, *y, *z);
@@ -1685,5 +1797,33 @@ mod tests {
         eprintln!("water: {low} to {high}, above it {}", none.iter().fold(0.0f32, |a, b| a.max(*b)));
         // All of it, those without a ray too, mirrors nothing but the even sky.
         assert!(low > 0.45 && high < 0.52 && none.iter().all(|v| *v == 0.0), "{low} {high}");
+    }
+
+    #[test]
+    fn world_slot_allocates_when_on_and_retires_when_released() {
+        let slot: Mutex<Option<Arc<u32>>> = Mutex::new(None);
+        let allocated = AtomicBool::new(false);
+        let on = AtomicBool::new(false);
+        let mut made = 0u32;
+        let mut retired = Vec::new();
+        assert!(world_slot_get(&slot, &allocated, || on.load(Relaxed), || { made += 1; Some(made) }, |v| retired.push(v)).is_none());
+        assert_eq!(made, 0);
+        assert!(!world_slot_release(&slot, &allocated, |v| retired.push(*v)));
+
+        on.store(true, Relaxed);
+        let a = world_slot_get(&slot, &allocated, || on.load(Relaxed), || { made += 1; Some(made) }, |v| retired.push(v)).unwrap();
+        let b = world_slot_get(&slot, &allocated, || on.load(Relaxed), || { made += 1; Some(made) }, |v| retired.push(v)).unwrap();
+        assert_eq!((*a, *b, made), (1, 1, 1));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(allocated.load(Relaxed));
+
+        assert!(world_slot_release(&slot, &allocated, |v| retired.push(*v)));
+        assert!(!allocated.load(Relaxed));
+        assert_eq!(retired, vec![1]);
+        assert!(!world_slot_release(&slot, &allocated, |v| retired.push(*v)));
+
+        // Re-enabling allocates a fresh buffer cleanly.
+        let c = world_slot_get(&slot, &allocated, || on.load(Relaxed), || { made += 1; Some(made) }, |v| retired.push(v)).unwrap();
+        assert_eq!((*c, made), (2, 2));
     }
 }

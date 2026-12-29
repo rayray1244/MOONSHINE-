@@ -2314,7 +2314,10 @@ fn sweep() {
     match step {
         0 => crate::pipeline::save_lists_soon(),
         1 => crate::drivercache::start(),
-        2 => crate::shadow::let_go_idle(),
+        2 => {
+            crate::shadow::let_go_idle();
+            crate::card_pool::trim(2);
+        }
         3 => crate::rt::trim_live_tables(),
         4 => crate::poolheap::trim_layouts(),
         5 => crate::heaps::trim_idle_card_spare(),
@@ -4289,6 +4292,7 @@ fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
             );
             sample_shadow_ram(false);
             crate::ram::start();
+            crate::vram_trim::start();
         }
         Ok(host)
     })
@@ -5492,6 +5496,8 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// Depth-twin plane-pass descriptor leases held until submission retires.
+    plane_views: Mutex<Vec<crate::descriptor::host::PlaneViews>>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -6324,11 +6330,8 @@ const PLANE_VIEWS: u32 = 256;
 /// of twin (16-bit steps or floats) and depth format the root signature
 /// and pipeline, made when first needed (`None`: the host refused).
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
+    ring: std::sync::Arc<crate::descriptor::host::PlaneRing>,
     step: u32,
-    next: AtomicU32,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -6357,12 +6360,13 @@ fn plane_pass() -> Option<&'static PlanePass> {
                     NodeMask: 0,
                 })
                 .ok()?;
+            let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
+            let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
+            let step = host.device.GetDescriptorHandleIncrementSize(kind);
+            let ring = crate::descriptor::host::PlaneRing::new(views, cpu, gpu);
             Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
+                ring,
+                step,
                 made: Mutex::default(),
             })
         }
@@ -6513,13 +6517,14 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
+    list_id: u64,
     range: [u32; 6],
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+) -> Option<(crate::descriptor::host::PlaneViews, bool)> {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return None;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -6533,17 +6538,41 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return None;
     };
     let slice_count = u32::from(of.DepthOrArraySize);
     let mip_count = u32::from(of.MipLevels);
     if slice_count == 0 || mip_count == 0 {
-        return;
+        return None;
     }
+    let needed = (range[3] as usize).saturating_mul(range[1] as usize);
+    if needed == 0 {
+        return None;
+    }
+    let main_ring = crate::descriptor::host::bound_list_ring(list_id);
+    let lease = match crate::descriptor::host::PlaneLease::take(
+        needed,
+        main_ring.as_ref(),
+        &pass.ring,
+        finished(),
+        |count| crate::descriptor::host::overflow_views(&host.device, count),
+    ) {
+        Ok(lease) => lease,
+        Err(why) => {
+            tracing::warn!(?why, needed, "depth planes: no descriptor slots for plane pass");
+            return None;
+        }
+    };
+    let views = crate::descriptor::host::PlaneViews::new(lease, [depth.clone(), plane.clone()]);
+    let keeps_heap = views.lease().keeps_title_heap();
     // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
-    // SAFETY: an open list and live pass objects (alive for the process).
+    // When using the title's already-bound main heap (`PlaneRing`), skip
+    // `SetDescriptorHeaps` completely to avoid a mid-list GPU pipeline flush.
+    // SAFETY: an open list and live pass objects.
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        if !keeps_heap {
+            list.SetDescriptorHeaps(&[Some(views.lease().heap().clone())]);
+        }
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.IASetPrimitiveTopology(
@@ -6551,9 +6580,9 @@ fn record_plane_pass(
         );
     }
     let mut last_dims: (u32, u32) = (0, 0);
+    let mut sub_index = 0usize;
     for slice in range[2]..range[2] + range[3] {
         for mip in range[0]..range[0] + range[1] {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -6582,14 +6611,11 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            let (cpu_ptr, gpu_ptr) = views.lease().handles(sub_index, pass.step);
+            sub_index += 1;
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_ptr };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_ptr };
+            // SAFETY: an open list; a leased slot; live resources and objects.
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
@@ -6618,6 +6644,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    Some((views, keeps_heap))
 }
 
 /// Directly copies one plane (`plane_index`: 0 for depth, 1 for stencil) of
@@ -11391,6 +11418,10 @@ struct Touch {
     /// `draw.rs`) or raw 40-bit memory pointers (`SLOT_MEMORY`, `memory.rs`),
     /// which are not enumerated in the sets above.
     dynamic_heap: bool,
+    /// Separate open buffer/memory picks vs open untracked texture picks for
+    /// `LARP_ASYNC_NARROW_UNTOLD` (LMB v0.9.1 `8e9044a`, GPL-3.0-or-later).
+    open_picks: bool,
+    open_textures: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -11437,6 +11468,12 @@ impl Touch {
                         || deferred.textures.contains(&DYNAMIC_MEMORY_KEY)
                     {
                         t.dynamic_heap = true;
+                    }
+                    if deferred.textures.contains(&crate::draw::OPEN_PICKS_KEY) {
+                        t.open_picks = true;
+                    }
+                    if deferred.textures.contains(&crate::draw::OPEN_TEXTURES_KEY) {
+                        t.open_textures = true;
                     }
                     for step in &deferred.copies {
                         match step {
@@ -11618,7 +11655,9 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
 /// texture is behind every flight before it on its queue, and [`meet`]
 /// puts the submission behind it.
 fn untold(t: &Touch, newest: &Touch, trust_touches: bool) -> u32 {
-    if trust_touches && !newest.dynamic_heap {
+    let narrow = crate::renderopt::async_narrow_untold();
+    let newest_may_read_textures = if narrow { newest.open_textures } else { newest.dynamic_heap };
+    if trust_touches && !newest_may_read_textures {
         return 0;
     }
     t.textures.iter().filter(|(k, u)| u.bracket && !u.write && !newest.textures.contains_key(*k)).count() as u32
@@ -11640,7 +11679,9 @@ fn untold(t: &Touch, newest: &Touch, trust_touches: bool) -> u32 {
 /// not write (a first copy into a buffer just asked for) is asked about
 /// whatever the title's waits. A texture `t` names is [`meet`]'s.
 fn bracketed(t: &Touch, f: &Touch, floor: u64, trust_touches: bool) -> u32 {
-    if trust_touches && !t.dynamic_heap {
+    let narrow = crate::renderopt::async_narrow_untold();
+    let t_may_read_textures = if narrow { t.open_textures } else { t.dynamic_heap };
+    if trust_touches && !t_may_read_textures {
         return 0;
     }
     let into = floor > f.from;
@@ -11698,15 +11739,20 @@ fn across_with_trust(
         }
     }
     crate::queues::unordered(queue, pairs);
-    // When `trust_touches` is enabled, only a flight with `dynamic_heap` can
-    // sample `t`'s bracketed textures without naming them; checking the newest
-    // such flight above `waited` covers all earlier ones via queue FIFO order.
+    // When `trust_touches` is enabled, only a flight that can read untracked
+    // textures (`open_textures` under `LARP_ASYNC_NARROW_UNTOLD`, else
+    // `dynamic_heap`) can sample `t`'s bracketed textures without naming them.
+    let narrow = crate::renderopt::async_narrow_untold();
     let untold_flight = if trust_touches {
         flights
             .iter()
             .rev()
             .take_while(|&&(fence, _)| fence > waited)
-            .find_map(|&(fence, other)| other.filter(|o| o.dynamic_heap).map(|o| (fence, o)))
+            .find_map(|&(fence, other)| {
+                other
+                    .filter(|o| if narrow { o.open_textures } else { o.dynamic_heap })
+                    .map(|o| (fence, o))
+            })
     } else {
         flights
             .last()
@@ -14573,6 +14619,7 @@ impl Host {
                 names_pieces: Mutex::default(),
                 used_lately: std::array::from_fn(|_| UsedSet::default()),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                plane_views: Mutex::default(),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 behind: OnceLock::new(),
@@ -16385,7 +16432,9 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = crate::card_pool::buffer(&self.device, bytes)
+                    .or_else(|| self.uav_buffer(Pool::Copies, bytes))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -18268,6 +18317,7 @@ impl Host {
                 tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
             }
         }
+        crate::descriptor::sweep_ended_views(now_ms());
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -18301,6 +18351,16 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        crate::descriptor::host::stamp_view_heap_readers(runs, queue, this_submission);
+        for r in runs {
+            let mut pv = r.plane_views.lock().unwrap_or_else(|e| e.into_inner());
+            if !pv.is_empty() {
+                for views in pv.iter_mut() {
+                    views.set_sent(this_submission);
+                }
+                retire(std::mem::take(&mut *pv));
+            }
+        }
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -19965,6 +20025,8 @@ impl HostList {
             clear_recorded_textures(&self.record, dirty, &self.used_lately, &self.texture_reuse);
         }
         self.pass_state.store(false, Ordering::Relaxed);
+        self.plane_views.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        crate::descriptor::host::clear_list_view_state(self.id());
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
@@ -20707,7 +20769,10 @@ impl HostList {
                 }
                 crate::barriers::record_textures(&self.list, &[write]);
                 self.own_use_pair((&twin.colour, UNORDERED_ACCESS), (plane, PIXEL_SHADER_RESOURCE));
-                record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
+                if let Some((views, keeps_heap)) = record_plane_pass(self.id(), range, &self.list, &depth.texture, &plane.texture) {
+                    self.plane_views.lock().unwrap_or_else(|e| e.into_inner()).push(views);
+                    crate::descriptor::host::note_list_pass_left(self.id(), keeps_heap);
+                }
                 self.own_use(plane, UNORDERED_ACCESS);
                 crate::barriers::record_textures(&self.list, &[back]);
             });
@@ -20746,7 +20811,10 @@ impl HostList {
                             }
                             crate::barriers::record_textures(&self.list, &[write]);
                             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-                            record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
+                            if let Some((views, keeps_heap)) = record_plane_pass(self.id(), range, &self.list, &depth.texture, &plane.texture) {
+                                self.plane_views.lock().unwrap_or_else(|e| e.into_inner()).push(views);
+                                crate::descriptor::host::note_list_pass_left(self.id(), keeps_heap);
+                            }
                             self.own_use(plane, UNORDERED_ACCESS);
                             crate::barriers::record_textures(&self.list, &[back]);
                         });

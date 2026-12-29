@@ -1146,7 +1146,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             precise float v1691;
             precise float v1692;
             precise float v1693;
-            if (((abs(v1667) > 1.0f) | (abs(v1666) > 1.0f)))
+            [branch] if (((abs(v1667) > 1.0f) | (abs(v1666) > 1.0f)))
             {
                 v1690 = 1.0f;
                 v1691 = 0.0f;

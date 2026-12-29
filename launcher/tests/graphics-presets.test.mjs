@@ -135,7 +135,7 @@ test('all four graphics tiers preserve the console profile and personal choices 
         continue
       }
       if (value === 'default') continue
-      const table = line.match(/, (QUALITY|SWITCH), When::/)?.[1]
+      const table = line.match(/, (QUALITY_BVH|QUALITY|SWITCH), When::/)?.[1]
       const choices = table ? title.split('const ' + table + ':')[1].split('];')[0] : line
       assert.ok(choices.includes('c("' + value + '",'), key + '=' + value)
     }

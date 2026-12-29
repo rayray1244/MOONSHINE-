@@ -1,5 +1,7 @@
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Report unavailable NVIDIA settings in the Picture menu.
+// MOONSHINE v0.13.0: Single-slot NGX SR/RR residency release and RR Preset E default + Preset F
+// driver gate adapted from Larp More Better v0.9.1 (8e9044a), GPL-3.0-or-later. See ATTRIBUTION.md and LICENSE.
 //! The title's FidelityFX entry points, shared by DLSS, FSR and XeSS.
 //! The engine chooses its own upscaler (6) or these entry points (7) at a size reset.
 //!
@@ -441,22 +443,51 @@ pub(super) fn active_dlss() -> bool {
     backend(TAKEN.load(Acquire)) == DLSS
 }
 
+const RR_PRESET_D: u32 = 4;
+const RR_PRESET_E: u32 = 5;
+const RR_PRESET_F: u32 = 6;
+/// Minimum NVIDIA driver version (`580.00` = `58000`) required for RR2 Preset F (`nvngx_dlssd.dll`).
+const RR_PRESET_F_MIN_DRIVER: u32 = 580_00;
+
 static RR: AtomicBool = AtomicBool::new(false);
-static RR_PRESET: AtomicU32 = AtomicU32::new(4);
+static RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_E);
 
 pub(crate) fn choose_rr(value: Option<f64>) {
-    RR.store(value == Some(1.0), Relaxed);
+    let on = value == Some(1.0);
+    RR.store(on, Relaxed);
+    crate::engine::reflections::follow_rr(on);
 }
 
-pub(super) fn rr_requested() -> bool {
+pub(crate) fn rr_requested() -> bool {
     RR.load(Relaxed)
 }
 
 fn rr_hint(value: Option<f64>) -> u32 {
-    // Auto stays on D to avoid the night lighting flicker reported with F (#380).
+    // Auto selects Preset E (5), avoiding Preset F night-lighting flicker on older drivers (#380).
     match value.map(|n| n as u32) {
-        Some(n @ 4..=6) => n,
-        _ => 4,
+        Some(n @ RR_PRESET_D..=RR_PRESET_F) => n,
+        _ => RR_PRESET_E,
+    }
+}
+
+/// Wine's emulated NVAPI version cannot establish native Windows driver support for RR Preset F.
+fn is_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: ntdll is always loaded in-process; check for the Wine marker export.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+/// Driver-gates RR Preset F (`6`) on NVIDIA driver `>= 580.00` (`58000`), falling back to E (`5`).
+fn rr_preset_for_driver(requested: u32, driver: Option<u32>) -> (u32, Option<u32>) {
+    if requested != RR_PRESET_F {
+        return (requested, None);
+    }
+    match driver {
+        Some(v) if v > 0 && v < RR_PRESET_F_MIN_DRIVER => (RR_PRESET_E, Some(v)),
+        _ => (RR_PRESET_F, None),
     }
 }
 
@@ -701,7 +732,15 @@ pub(super) fn initialize(device: &ID3D12Device, warp: bool) -> Result<String, St
     }
     let preset = preset();
     let dlaa_preset = if std::env::var_os("LARP_DLSS_PRESET").is_some() { preset } else { PRESET_K };
-    let rr_preset = RR_PRESET.load(Relaxed);
+    let driver = (!is_wine()).then(super::driver_profile::version).flatten();
+    let (rr_preset, downgraded) = rr_preset_for_driver(RR_PRESET.load(Relaxed), driver);
+    if let Some(version) = downgraded {
+        tracing::warn!(
+            "DLSS RR: NVIDIA driver {}.{:02} is below 580.00, using preset E instead of F",
+            version / 100,
+            version % 100,
+        );
+    }
     tracing::info!("DLSS RR: available {rr_available}, preset {}", preset_name(rr_preset));
     let _ = NGX.set(Ngx { capability: get_capability, nr, allocate, destroy, create, evaluate, release, layout, preset, dlaa_preset, rr_available, rr_preset });
     Ok(format!("ready ({core}, preset {})", preset_name(preset)))
@@ -833,11 +872,54 @@ struct Context {
     features: Mutex<Features>,
 }
 
+/// Grace window before releasing an idle SR feature once RR is running steadily.
+/// Avoids recreating SR across brief menu fades while freeing 250–500 MiB of duplicate NGX VRAM.
+const SR_IDLE_FRAMES: u32 = 4;
+const SR_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Opt-in kill switch (`LARP_RR_KEEP_SR=1`) to retain NGX SR alongside RR.
+fn keep_sr_with_rr() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("LARP_RR_KEEP_SR")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[derive(Default)]
+struct SrIdle {
+    rr_streak: u32,
+    since: Option<std::time::Instant>,
+}
+
+impl SrIdle {
+    fn reset(&mut self) {
+        self.rr_streak = 0;
+        self.since = None;
+    }
+
+    fn should_release(&mut self, keep: bool, has_sr: bool, now: std::time::Instant) -> bool {
+        if keep || !has_sr {
+            self.reset();
+            return false;
+        }
+        self.rr_streak = self.rr_streak.saturating_add(1);
+        let since = *self.since.get_or_insert(now);
+        if self.rr_streak >= SR_IDLE_FRAMES && now.saturating_duration_since(since) >= SR_IDLE_GRACE {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 struct Features {
     sr: Slot,
     rr: Slot,
     last_rr: Option<bool>,
+    sr_idle: SrIdle,
 }
 
 #[derive(Default)]
@@ -1214,6 +1296,17 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
                 return;
             }
             if id != DLSS {
+                let stale = {
+                    let mut features = ctx.features.lock().unwrap_or_else(PoisonError::into_inner);
+                    if features.sr.feature.is_some() || features.rr.feature.is_some() {
+                        features.last_rr = None;
+                        features.sr_idle.reset();
+                        Some((features.sr.feature.take(), features.rr.feature.take()))
+                    } else {
+                        None
+                    }
+                };
+                drop(stale);
                 if let Some(card) = super::card::get() {
                     result = ctx.record(&mut history, id, &card.device, list, given, d);
                 }
@@ -1248,25 +1341,37 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
 }
 
 impl Slot {
-    fn ensure(&mut self, ngx: &Ngx, ctx: &Context, list: &ID3D12GraphicsCommandList7, render: [u32; 2], output: [u32; 2], rr: bool) -> Result<bool, String> {
+    fn ensure(
+        &mut self,
+        ngx: &Ngx,
+        ctx: &Context,
+        list: &ID3D12GraphicsCommandList7,
+        render: [u32; 2],
+        output: [u32; 2],
+        rr: bool,
+    ) -> Result<(bool, Option<Arc<Feature>>), String> {
         // RR requires a fixed render size. SR can use a subrectangle of the existing allocation.
         if self.feature.as_ref().is_some_and(|f| f.of == taken() && f.output == output
             && (f.render == render || (!rr && render[0] <= f.render[0] && render[1] <= f.render[1]))) {
-            return Ok(false);
+            return Ok((false, None));
         }
         let capacity = if rr { render } else { std::array::from_fn(|i| ctx.most[i].max(render[i])) };
         if self.refused == Some([capacity, output]) {
             return Err("there is no feature for this size".into());
         }
-        drop(self.feature.take());
-        let _held = lock();
-        match make(ngx, ctx.flags, list.as_raw(), capacity, output, rr) {
+        let previous = self.feature.take();
+        let created = {
+            let _held = lock();
+            make(ngx, ctx.flags, list.as_raw(), capacity, output, rr)
+        };
+        match created {
             Ok(feature) => {
                 self.feature = Some(Arc::new(feature));
                 self.refused = None;
-                Ok(true)
+                Ok((true, previous))
             }
             Err(why) => {
+                drop(previous);
                 self.refused = Some([capacity, output]);
                 Err(why)
             }
@@ -1318,36 +1423,62 @@ fn evaluate(ngx: &Ngx, ctx: &Context, list: &ID3D12GraphicsCommandList7, given: 
     let mut run = |guides: Option<&super::rr::Guides>| {
         let rr = guides.is_some();
         let slot = if rr { &mut features.rr } else { &mut features.sr };
-        let made = slot.ensure(ngx, ctx, list, render, output, rr)?;
-        let feature = slot.feature.as_ref().expect("feature was ensured");
-        given.keep = Some(feature.clone());
+        let (made, replaced) = slot.ensure(ngx, ctx, list, render, output, rr)?;
+        let feature = slot.feature.as_ref().expect("feature was ensured").clone();
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let _held = lock();
-        let mut color = given.color;
-        let mut exposure = given.exposure;
-        if let Some(guides) = guides {
-            let [diffuse, specular, normals, clean] = &guides.resources;
-            color = clean;
-            // RR has no exposure controls. As in larp-gpu, only SR receives this texture.
-            exposure = None;
-            map.set_resource(c"DLSS.Input.DiffuseAlbedo", diffuse.as_raw());
-            map.set_resource(c"DLSS.Input.SpecularAlbedo", specular.as_raw());
-            map.set_resource(c"GBuffer.Normals", normals.as_raw());
-            for name in [c"GBuffer.Roughness", c"DLSSD.SpecularHitDistance", c"DLSS.Input.Bias.Current.Color.Mask", c"GBuffer.SpecularMvec"] {
-                map.set_resource(name, std::ptr::null_mut());
+        let result = {
+            let _held = lock();
+            let mut color = given.color;
+            let mut exposure = given.exposure;
+            if let Some(guides) = guides {
+                let [diffuse, specular, normals, clean] = &guides.resources;
+                color = clean;
+                // RR has no exposure controls. As in larp-gpu, only SR receives this texture.
+                exposure = None;
+                map.set_resource(c"DLSS.Input.DiffuseAlbedo", diffuse.as_raw());
+                map.set_resource(c"DLSS.Input.SpecularAlbedo", specular.as_raw());
+                map.set_resource(c"GBuffer.Normals", normals.as_raw());
+                for name in [c"GBuffer.Roughness", c"DLSSD.SpecularHitDistance", c"DLSS.Input.Bias.Current.Color.Mask", c"GBuffer.SpecularMvec"] {
+                    map.set_resource(name, std::ptr::null_mut());
+                }
+            }
+            map.set_resource(c"Color", color.as_raw());
+            map.set_resource(c"Output", given.target().as_raw());
+            map.set_resource(c"Depth", given.depth.as_raw());
+            map.set_resource(c"MotionVectors", given.motion.as_raw());
+            map.set_resource(c"ExposureTexture", exposure.map_or(std::ptr::null_mut(), Interface::as_raw));
+            map.set_i32(c"Reset", i32::from(history_reset(last, rr, reset, made)));
+            picture.parameters(&map, rr);
+            // SAFETY: an open list, its live feature, parameters and input resources.
+            unsafe { (ngx.evaluate)(list.as_raw(), feature.handle as *const c_void, map.params, std::ptr::null()) }
+        };
+        if !succeeded(result) {
+            given.keep = Some(if let Some(old) = replaced { Arc::new((feature, old)) } else { feature });
+            return Err(format!("the core refuses ({result:#x})"));
+        }
+        features.last_rr = Some(rr);
+        let mut retired = None;
+        if rr {
+            let has_sr = features.sr.feature.is_some();
+            if features.sr_idle.should_release(keep_sr_with_rr(), has_sr, std::time::Instant::now()) {
+                retired = features.sr.feature.take();
+                features.sr.refused = None;
+                tracing::info!("DLSS: released idle SR feature while RR is active");
+            }
+        } else {
+            features.sr_idle.reset();
+            if !rr_on() && features.rr.feature.is_some() {
+                retired = features.rr.feature.take();
+                features.rr.refused = None;
+                tracing::info!("DLSS: released RR feature after Ray Reconstruction turned off");
             }
         }
-        map.set_resource(c"Color", color.as_raw());
-        map.set_resource(c"Output", given.target().as_raw());
-        map.set_resource(c"Depth", given.depth.as_raw());
-        map.set_resource(c"MotionVectors", given.motion.as_raw());
-        map.set_resource(c"ExposureTexture", exposure.map_or(std::ptr::null_mut(), Interface::as_raw));
-        map.set_i32(c"Reset", i32::from(history_reset(last, rr, reset, made)));
-        picture.parameters(&map, rr);
-        // SAFETY: an open list, its live feature, parameters and input resources.
-        let result = unsafe { (ngx.evaluate)(list.as_raw(), feature.handle as *const c_void, map.params, std::ptr::null()) };
-        if !succeeded(result) { return Err(format!("the core refuses ({result:#x})")); }
-        features.last_rr = Some(rr);
+        // Hold any retired NGX feature on this command list so ReleaseFeature only runs after GPU completion.
+        given.keep = Some(if replaced.is_some() || retired.is_some() {
+            Arc::new((feature, replaced, retired))
+        } else {
+            feature
+        });
         Ok(())
     };
     if let Some(guides) = guides.as_deref().filter(|_| ngx.rr_available) {
@@ -1424,8 +1555,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn rr_auto_uses_d_and_history_follows_the_last_successful_mode() {
-        assert_eq!([None, Some(0.0), Some(4.0), Some(5.0), Some(6.0)].map(rr_hint), [4, 4, 4, 5, 6]);
+    fn rr_auto_uses_e_gates_f_by_driver_and_history_follows_the_last_successful_mode() {
+        assert_eq!([None, Some(0.0), Some(4.0), Some(5.0), Some(6.0)].map(rr_hint), [5, 5, 4, 5, 6]);
+        assert_eq!(rr_preset_for_driver(RR_PRESET_F, Some(576_80)), (RR_PRESET_E, Some(576_80)));
+        assert_eq!(rr_preset_for_driver(RR_PRESET_F, Some(579_99)), (RR_PRESET_E, Some(579_99)));
+        assert_eq!(rr_preset_for_driver(RR_PRESET_F, Some(580_00)), (RR_PRESET_F, None));
+        assert_eq!(rr_preset_for_driver(RR_PRESET_F, Some(590_10)), (RR_PRESET_F, None));
+        assert_eq!(rr_preset_for_driver(RR_PRESET_F, None), (RR_PRESET_F, None));
+        assert_eq!(rr_preset_for_driver(RR_PRESET_F, Some(0)), (RR_PRESET_F, None));
+        assert_eq!(rr_preset_for_driver(RR_PRESET_E, Some(560_00)), (RR_PRESET_E, None));
+        assert_eq!(rr_preset_for_driver(RR_PRESET_D, Some(560_00)), (RR_PRESET_D, None));
         for rr in [false, true] {
             assert!(history_reset(None, rr, false, false));
             assert!(history_reset(Some(!rr), rr, false, false));
@@ -1433,6 +1572,26 @@ pub(super) mod tests {
             assert!(history_reset(Some(rr), rr, false, true));
             assert!(!history_reset(Some(rr), rr, false, false));
         }
+    }
+
+    #[test]
+    fn idle_sr_releases_after_rr_grace_window_unless_kept() {
+        let mut idle = SrIdle::default();
+        let t0 = std::time::Instant::now();
+        // Needs both >= 4 consecutive RR frames and >= 3s elapsed.
+        for i in 0..4 {
+            assert!(!idle.should_release(false, true, t0 + std::time::Duration::from_millis(500 * i)));
+        }
+        assert!(!idle.should_release(false, true, t0 + std::time::Duration::from_millis(2999)));
+        assert!(idle.should_release(false, true, t0 + SR_IDLE_GRACE));
+        // Resets after release; single frame after release does not fire again.
+        assert!(!idle.should_release(false, true, t0 + SR_IDLE_GRACE + std::time::Duration::from_secs(10)));
+        // Opt-in keep flag prevents release and resets streak.
+        let t1 = t0 + std::time::Duration::from_secs(20);
+        for _ in 0..4 {
+            assert!(!idle.should_release(true, true, t1 + SR_IDLE_GRACE));
+        }
+        assert!(!idle.should_release(false, false, t1 + SR_IDLE_GRACE));
     }
 
     #[test]

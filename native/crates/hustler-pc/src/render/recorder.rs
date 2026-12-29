@@ -1,3 +1,4 @@
+// VODKA Continued (MOONSHINE v0.13.0), 2026-12-29. Pure-D3D12 Native Mesh MultiDraw ExecuteIndirect batching and cross-frame pinned raw-view cache integration adapted from Larp More Better v0.9.1 (8e9044a), GPL-3.0-or-later. See ATTRIBUTION.md and LICENSE.
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Borrow the open command list for draws, dispatches and clears.
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1200, GPL-3.0-or-later.
@@ -54,6 +55,7 @@ use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
 use super::listing;
+use super::multidraw::{self, ARGUMENT_ALIGNMENT, DISPATCH_BYTES, DirtyRootMask, MAX_BATCH, MAX_PACKED_DWORDS, MIN_PACKED, MeshSignatureCache, PackedArg, PackedCommandSignature, PackedKey, SLOT16, SLOT32};
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs, Recent};
@@ -164,6 +166,23 @@ pub(crate) struct Open {
     pub(crate) sharpen: Option<Arc<super::sharpen::Flight>>,
 }
 
+impl Open {
+    /// Retains `item` until the GPU fence for this command list's submitted batch completes
+    /// (or drops it immediately if the list is wasted or discarded without executing).
+    pub(crate) fn keep_alive(&mut self, item: Arc<dyn Send + Sync>) {
+        self.upscaler = Some(match self.upscaler.take() {
+            None => item,
+            Some(prev) => Arc::new((prev, item)),
+        });
+    }
+
+    /// Transfers all retained keep-alive objects to [`super::submit::Submission`] upon queue submission.
+    #[inline]
+    pub(crate) fn take_keep_alive(&mut self) -> Option<Arc<dyn Send + Sync>> {
+        self.upscaler.take()
+    }
+}
+
 /// Borrow only the open list, leaving other recorder fields free to change. The recorder
 /// owns the interface until the list closes, including across a failed draw or dispatch.
 #[inline]
@@ -272,6 +291,8 @@ pub(crate) struct Renderer {
     queries: Queries,
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
+    /// Pure-D3D12 mesh multidraw command signatures (stride 12/16/32 + cached root-modifying signatures).
+    mesh_sigs: MeshSignatureCache,
     nothing: Mapped,
     pub(crate) kept: Kept,
     pub(crate) rays: Arc<Rays>,
@@ -344,6 +365,14 @@ counts! {
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
+    /// Native Mesh MultiDraw `ExecuteIndirect` batching telemetry.
+    mesh_batches,
+    mesh_coalesced,
+    mesh_indirect_runs,
+    mesh_packed_runs,
+    mesh_sequential,
+    /// Lock-free cross-frame pinned raw buffer view cache hits.
+    pinned_raw_hits,
 }
 
 impl Renderer {
@@ -387,14 +416,16 @@ impl Renderer {
         }));
         let rays = Arc::new(Rays::new(device, space.mapper())?);
         views.of_rays(rays.clone());
+        let mesh_sigs = MeshSignatureCache::new(device)?;
         Ok(Renderer {
             rr: super::rr::State::default(),
             signatures: [
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?,
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?,
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?,
-                signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?,
+                mesh_sigs.stride12().clone(),
             ],
+            mesh_sigs,
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
@@ -572,6 +603,15 @@ impl Renderer {
             n(&c.entered),
             n(&c.handed)
         ) + &format!("; {} draws of far windows, {} of them right behind a dispatch the engine did not have them wait for", n(&c.far_windows), n(&c.far_windows_unsaid))
+            + &format!(
+                "; mesh multidraw: {} batches ({} draws: {} indirect runs, {} packed runs, {} sequential); pinned raw hits: {}",
+                n(&c.mesh_batches),
+                n(&c.mesh_coalesced),
+                n(&c.mesh_indirect_runs),
+                n(&c.mesh_packed_runs),
+                n(&c.mesh_sequential),
+                n(&c.pinned_raw_hits),
+            )
     }
 }
 
@@ -708,6 +748,35 @@ impl Set {
     #[inline]
     fn invalidate_static_ro(&mut self) {
         self.valid &= !self.static_ro_mask;
+    }
+
+    /// Read-only check: whether the list already has `value` bound at `param`.
+    #[inline]
+    fn matches_value(&self, param: u32, value: u64) -> bool {
+        if param >= 64 {
+            return false;
+        }
+        let bit = 1u64 << param;
+        self.valid & bit != 0 && self.values[param as usize] == value
+    }
+
+    /// Read-only check: whether inline root constants at `param` already match `words`.
+    #[inline]
+    fn matches_words(&self, param: u32, words: &[u32]) -> bool {
+        let Some(&len) = self.lengths.get(param as usize) else { return false };
+        usize::from(len) == words.len() && self.words[param as usize][..words.len()] == *words
+    }
+
+    /// Invalidates all graphics root parameters dirtied by a root-modifying `ExecuteIndirect`.
+    /// Per D3D12 spec, modified root parameters become undefined after `ExecuteIndirect`.
+    #[inline]
+    fn invalidate_mask(&mut self, mask: DirtyRootMask) {
+        self.valid &= !mask.bits();
+        for param in mask.slots() {
+            if let Some(len) = self.lengths.get_mut(param as usize) {
+                *len = u8::MAX;
+            }
+        }
     }
 
     /// The inline constants already match if both length and contents are equal.
@@ -915,11 +984,377 @@ pub(crate) struct Recorder {
     beside: Map<(u64, u32), (u64, u64)>,
     /// Queries that have begun in this list.
     asking: Vec<Asking>,
+    /// Deferred Native Mesh MultiDraw batch waiting to be emitted as one `ExecuteIndirect`.
+    pending_mesh: PendingMesh,
+    /// Deduped per-list keep-alive objects (e.g. packed `ID3D12CommandSignature`s) moved to `Open::keep_alive` in `end()`.
+    list_keep_alive: Vec<Arc<dyn Send + Sync>>,
+    list_keep_alive_ptrs: Vec<usize>,
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
     piece: (u64, u64),
     ring: (u64, u32),
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
+}
+
+/// Active batching mode for consecutive mesh draws sharing identical PSO, root signature,
+/// render targets, fixed state, and zero intervening barriers.
+enum PendingMeshKind {
+    Empty,
+    Indirect {
+        buffer_raw: usize,
+        buffer: ID3D12Resource,
+        base_offset: u64,
+        room: u64,
+        stride: u32,
+        count: u32,
+    },
+    Direct {
+        signature: ID3D12RootSignature,
+        plan: Arc<Plan>,
+        packed_key: Option<PackedKey>,
+    },
+}
+
+struct PendingMesh {
+    state_raw: usize,
+    sig_raw: usize,
+    kind: PendingMeshKind,
+    /// DispatchMesh `ThreadGroupCountX` per item (`Y = 1, Z = 1`). Capacity reused across batches.
+    groups_x: Vec<u32>,
+    /// Flat per-item packed root payload dwords for `PendingMeshKind::Direct`. Capacity reused.
+    payload_words: Vec<u32>,
+    /// Scratch buffer for 1 -> 2 arg interleaving upgrades. Capacity reused.
+    upgrade_scratch: Vec<u32>,
+    /// Cached `WordsAt::View` uploads within the current batch `(param, len, words, va)`.
+    view_words: [(u32, u8, [u32; 64], u64); 2],
+    view_word_count: usize,
+}
+
+impl Default for PendingMesh {
+    fn default() -> Self {
+        Self {
+            state_raw: 0,
+            sig_raw: 0,
+            kind: PendingMeshKind::Empty,
+            groups_x: Vec::new(),
+            payload_words: Vec::new(),
+            upgrade_scratch: Vec::new(),
+            view_words: [(0, 0, [0; 64], 0); 2],
+            view_word_count: 0,
+        }
+    }
+}
+
+impl PendingMesh {
+    #[inline]
+    fn is_active(&self) -> bool {
+        !matches!(self.kind, PendingMeshKind::Empty)
+    }
+
+    fn record_view_words(&mut self, param: u32, words: &[u32], va: u64) {
+        for i in 0..self.view_word_count {
+            if self.view_words[i].0 == param {
+                let len = words.len().min(64);
+                self.view_words[i].1 = len as u8;
+                self.view_words[i].2[..len].copy_from_slice(&words[..len]);
+                self.view_words[i].3 = va;
+                return;
+            }
+        }
+        if self.view_word_count < self.view_words.len() {
+            let i = self.view_word_count;
+            let len = words.len().min(64);
+            self.view_words[i].0 = param;
+            self.view_words[i].1 = len as u8;
+            self.view_words[i].2[..len].copy_from_slice(&words[..len]);
+            self.view_words[i].3 = va;
+            self.view_word_count += 1;
+        }
+    }
+
+    #[inline]
+    fn find_view_words(&self, param: u32, words: &[u32]) -> Option<u64> {
+        for i in 0..self.view_word_count {
+            let (p, len, buf, va) = &self.view_words[i];
+            if *p == param && usize::from(*len) == words.len() && buf[..words.len()] == *words {
+                return Some(*va);
+            }
+        }
+        None
+    }
+}
+
+/// Stack-allocated staged graphics roots evaluated for a candidate batched mesh draw
+/// before mutating the command list or deciding whether to coalesce or flush.
+struct StagedRoots {
+    values: [(u32, Kind, u64); 64],
+    value_count: usize,
+    consts: [(u32, u8, [u32; 64]); 2],
+    const_count: usize,
+    view_words: [(u32, u8, [u32; 64], u64); 2],
+    view_word_count: usize,
+    overflow: bool,
+}
+
+impl Default for StagedRoots {
+    fn default() -> Self {
+        Self {
+            values: [(0, Kind::Views, 0); 64],
+            value_count: 0,
+            consts: [(0, 0, [0; 64]); 2],
+            const_count: 0,
+            view_words: [(0, 0, [0; 64], 0); 2],
+            view_word_count: 0,
+            overflow: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagedDiff {
+    None,
+    Packed([PackedArg; 2], usize),
+    Incompatible,
+}
+
+impl StagedRoots {
+    #[inline]
+    fn push_value(&mut self, param: u32, kind: Kind, value: u64) {
+        if self.value_count < self.values.len() {
+            self.values[self.value_count] = (param, kind, value);
+            self.value_count += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    #[inline]
+    fn push_consts(&mut self, param: u32, words: &[u32]) {
+        if self.const_count < self.consts.len() {
+            let len = words.len().min(64);
+            let i = self.const_count;
+            self.consts[i].0 = param;
+            self.consts[i].1 = len as u8;
+            self.consts[i].2[..len].copy_from_slice(&words[..len]);
+            self.const_count += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    #[inline]
+    fn push_view_words(&mut self, param: u32, words: &[u32], va: u64) {
+        if self.view_word_count < self.view_words.len() {
+            let len = words.len().min(64);
+            let i = self.view_word_count;
+            self.view_words[i].0 = param;
+            self.view_words[i].1 = len as u8;
+            self.view_words[i].2[..len].copy_from_slice(&words[..len]);
+            self.view_words[i].3 = va;
+            self.view_word_count += 1;
+        }
+    }
+
+    /// Computes how `self` differs from the baseline command-list roots `baseline`.
+    fn diff_against(&self, baseline: &Set) -> StagedDiff {
+        if self.overflow {
+            return StagedDiff::Incompatible;
+        }
+        let mut changed = [PackedArg::Cbv { param: 0 }; 2];
+        let mut count = 0usize;
+        let mut push_diff = |arg: PackedArg| -> bool {
+            if count >= 2 {
+                return false;
+            }
+            if count == 1 && changed[0].param() == arg.param() {
+                return false;
+            }
+            changed[count] = arg;
+            count += 1;
+            true
+        };
+        for &(param, kind, value) in &self.values[..self.value_count] {
+            if baseline.matches_value(param, value) {
+                continue;
+            }
+            let arg = match kind {
+                Kind::Constants if value.is_multiple_of(256) => PackedArg::Cbv { param },
+                Kind::Shader if value.is_multiple_of(4) => PackedArg::Srv { param },
+                _ => return StagedDiff::Incompatible,
+            };
+            if !push_diff(arg) {
+                return StagedDiff::Incompatible;
+            }
+        }
+        for i in 0..self.const_count {
+            let (param, len, buf) = &self.consts[i];
+            let (param, len) = (*param, *len);
+            let words = &buf[..usize::from(len)];
+            if baseline.matches_words(param, words) {
+                continue;
+            }
+            if (param as usize) >= baseline.lengths.len()
+                || words.is_empty()
+                || words.len() > MAX_PACKED_DWORDS
+                || usize::from(baseline.lengths[param as usize]) != words.len()
+            {
+                return StagedDiff::Incompatible;
+            }
+            if !push_diff(PackedArg::Constants { param, count: words.len() as u32 }) {
+                return StagedDiff::Incompatible;
+            }
+        }
+        if count == 0 {
+            StagedDiff::None
+        } else {
+            StagedDiff::Packed(changed, count)
+        }
+    }
+
+    fn has_arg(&self, arg: PackedArg) -> bool {
+        match arg {
+            PackedArg::Cbv { param } | PackedArg::Srv { param } => {
+                self.values[..self.value_count].iter().any(|&(p, _, _)| p == param)
+            }
+            PackedArg::Constants { param, count } => {
+                self.consts[..self.const_count].iter().any(|&(p, len, _)| p == param && u32::from(len) == count)
+            }
+        }
+    }
+
+    fn append_arg(&self, arg: PackedArg, out: &mut Vec<u32>) -> bool {
+        match arg {
+            PackedArg::Cbv { param } | PackedArg::Srv { param } => {
+                let Some(&(_, _, va)) = self.values[..self.value_count].iter().find(|&&(p, _, _)| p == param) else {
+                    return false;
+                };
+                out.push(va as u32);
+                out.push((va >> 32) as u32);
+                true
+            }
+            PackedArg::Constants { param, count } => {
+                let Some((_, len, buf)) = self.consts[..self.const_count].iter().find(|&&(p, len, _)| p == param && u32::from(len) == count) else {
+                    return false;
+                };
+                out.extend_from_slice(&buf[..usize::from(*len)]);
+                true
+            }
+        }
+    }
+}
+
+/// Extracts the baseline dwords for `arg` from `baseline` into `dst`, returning the filled length.
+fn baseline_arg_words(baseline: &Set, arg: PackedArg, dst: &mut [u32; MAX_PACKED_DWORDS]) -> Option<usize> {
+    match arg {
+        PackedArg::Cbv { param } | PackedArg::Srv { param } => {
+            if param >= 64 || baseline.valid & (1u64 << param) == 0 {
+                return None;
+            }
+            let va = baseline.values[param as usize];
+            dst[0] = va as u32;
+            dst[1] = (va >> 32) as u32;
+            Some(2)
+        }
+        PackedArg::Constants { param, count } => {
+            let idx = param as usize;
+            let n = count as usize;
+            if idx >= baseline.lengths.len() || usize::from(baseline.lengths[idx]) != n || n > MAX_PACKED_DWORDS {
+                return None;
+            }
+            dst[..n].copy_from_slice(&baseline.words[idx][..n]);
+            Some(n)
+        }
+    }
+}
+
+/// Upgrades `payload_words` for `item_count` already-queued draws from `old_key` to `new_key`
+/// using baseline values from `baseline`. Leaves `payload_words` untouched if baseline data is unavailable.
+fn upgrade_direct_payload(
+    baseline: &Set,
+    item_count: usize,
+    old_key: Option<PackedKey>,
+    new_key: PackedKey,
+    payload_words: &mut Vec<u32>,
+    upgrade_scratch: &mut Vec<u32>,
+) -> bool {
+    if old_key == Some(new_key) {
+        return true;
+    }
+    match old_key {
+        None => {
+            let mut b0 = [0u32; MAX_PACKED_DWORDS];
+            let mut b1 = [0u32; MAX_PACKED_DWORDS];
+            let Some(n0) = baseline_arg_words(baseline, new_key.first, &mut b0) else {
+                return false;
+            };
+            let n1 = match new_key.second {
+                Some(s) => match baseline_arg_words(baseline, s, &mut b1) {
+                    Some(n) => n,
+                    None => return false,
+                },
+                None => 0,
+            };
+            payload_words.clear();
+            payload_words.reserve(item_count * (n0 + n1));
+            for _ in 0..item_count {
+                payload_words.extend_from_slice(&b0[..n0]);
+                if n1 != 0 {
+                    payload_words.extend_from_slice(&b1[..n1]);
+                }
+            }
+            true
+        }
+        Some(old) => {
+            // Upgrading an active key can only add a second argument to a 1-arg key.
+            if old.second.is_some() || new_key.second.is_none() {
+                return false;
+            }
+            let old_first = old.first;
+            let (old_is_first, added) = if new_key.first == old_first {
+                (true, new_key.second.expect("checked above"))
+            } else if new_key.second == Some(old_first) {
+                (false, new_key.first)
+            } else {
+                return false;
+            };
+            let mut b_added = [0u32; MAX_PACKED_DWORDS];
+            let Some(n_added) = baseline_arg_words(baseline, added, &mut b_added) else {
+                return false;
+            };
+            let old_w = old_first.dwords() as usize;
+            debug_assert_eq!(payload_words.len(), item_count * old_w);
+            upgrade_scratch.clear();
+            upgrade_scratch.reserve(item_count * (old_w + n_added));
+            for i in 0..item_count {
+                let old_slice = &payload_words[i * old_w..(i + 1) * old_w];
+                if old_is_first {
+                    upgrade_scratch.extend_from_slice(old_slice);
+                    upgrade_scratch.extend_from_slice(&b_added[..n_added]);
+                } else {
+                    upgrade_scratch.extend_from_slice(&b_added[..n_added]);
+                    upgrade_scratch.extend_from_slice(old_slice);
+                }
+            }
+            std::mem::swap(payload_words, upgrade_scratch);
+            true
+        }
+    }
+}
+
+/// Whether a mesh pipeline binds explicit UAVs or RT acceleration structures.
+/// Unlike `Plan::may_write_uav()` (which conservatively returns true for read-only bindless
+/// `t252`/`t245` shaders to protect end-of-list barriers), standard bindless mesh pipelines
+/// without explicit UAVs/structures batch safely via `ExecuteIndirect` while still marking
+/// `self.tracker.drew_uav()` when `may_write_uav()` is true.
+#[inline]
+fn has_explicit_uav_or_structures(plan: &Plan) -> bool {
+    plan.stages.iter().any(|s| {
+        !s.uavs.is_empty()
+            || !s.root_uavs.is_empty()
+            || !s.structures.is_empty()
+            || s.pool.is_some()
+            || s.rt_counts.is_some()
+    })
 }
 
 /// Reads a `T` of the context.
@@ -989,6 +1424,9 @@ impl Recorder {
             frame: 0,
             beside: Map::default(),
             asking: Vec::new(),
+            pending_mesh: PendingMesh::default(),
+            list_keep_alive: Vec::new(),
+            list_keep_alive_ptrs: Vec::new(),
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
@@ -1010,12 +1448,30 @@ impl Recorder {
     /// The work recorded from here on is of this kind ([`clock`], [`crash`]).
     #[inline]
     pub(super) fn mark(&mut self, kind: u64, name: impl Fn() -> String) {
+        self.flush_mesh_batch();
         self.crumb(&name);
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
             clock.mark(open, kind, name);
         }
+    }
+
+    /// Retains a packed command signature on the open command list (deduped by pointer per list)
+    /// so `Pair::keep_alive` keeps it alive until the submitted GPU batch completes.
+    fn keep_alive_sig(&mut self, sig: &Arc<PackedCommandSignature>) {
+        let ptr = Arc::as_ptr(sig) as usize;
+        if !self.list_keep_alive_ptrs.contains(&ptr) {
+            self.list_keep_alive_ptrs.push(ptr);
+            self.list_keep_alive.push(sig.clone());
+        }
+    }
+
+    /// Flushes any pending batched mesh draws before recording an engine cache-flush memory barrier.
+    #[inline]
+    pub(crate) fn caches_flushed(&mut self) {
+        self.flush_mesh_batch();
+        self.tracker.memory();
     }
 
     /// Says of what comes next what it is, for when the card stops at it ([`crash`]).
@@ -1060,11 +1516,24 @@ impl Recorder {
     }
 
     /// Opens a list of ours: the next thing the engine's list has its queue do ([`super::submit::Order`]). `false`: there is none to be had.
+    /// Flushes any deferred mesh multidraw batch so non-draw commands (`clear`, `copy`, `dispatch`,
+    /// queries, RTAS builds) always execute strictly after preceding draws.
     ///
     /// # Safety
     /// This and every other `unsafe` function here: the recorder's context is one of the engine's, and this is the thread that records
     /// into it.
     pub(crate) unsafe fn begin(&mut self) -> bool {
+        self.flush_mesh_batch();
+        // SAFETY: the caller's.
+        unsafe { self.begin_open() }
+    }
+
+    /// Opens or reuses the current command list without flushing an active mesh batch unless
+    /// the engine rotated its underlying list token.
+    ///
+    /// # Safety
+    /// As [`Self::begin`].
+    unsafe fn begin_open(&mut self) -> bool {
         let r = self.shared();
         let list = self.block + block::LIST;
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
@@ -1103,6 +1572,8 @@ impl Recorder {
         }
         self.worked = false;
         self.calls = 0;
+        self.list_keep_alive.clear();
+        self.list_keep_alive_ptrs.clear();
         for set in &mut self.sets {
             set.anew(0);
         }
@@ -1140,7 +1611,15 @@ impl Recorder {
 
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
+        self.flush_mesh_batch();
         let Some(mut open) = self.open.take() else { return };
+        if !self.list_keep_alive.is_empty() {
+            let kept = std::mem::take(&mut self.list_keep_alive);
+            self.list_keep_alive_ptrs.clear();
+            if self.worked {
+                open.keep_alive(Arc::new(kept));
+            }
+        }
         let r = self.shared();
         self.end_queries(&open.list);
         let read = self.tracker.leave();
@@ -1265,7 +1744,7 @@ impl Recorder {
             if let Some(flight) = &open.sharpen {
                 flight.record(list);
             }
-            open.upscaler = Some(Arc::new((given.keep, given.copies, given.guides)));
+            open.keep_alive(Arc::new((given.keep, given.copies, given.guides)));
             super::layouts::to_write(list, &output, false);
         };
         // SAFETY: the caller's.
@@ -1346,6 +1825,7 @@ impl Recorder {
         if self.said.is_empty() {
             return;
         }
+        self.flush_mesh_batch();
         let mut said = std::mem::take(&mut self.said);
         for &s in &said {
             match s {
@@ -1360,6 +1840,7 @@ impl Recorder {
 
     /// One texture barrier of the engine's: its layouts before and after, the texture, the part.
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
+        self.flush_mesh_batch();
         const WRITTEN: u32 = 3;
         let [before, after] = layouts;
         // What a copy or shaders wrote, without a change of our layout to wait for it.
@@ -1384,6 +1865,7 @@ impl Recorder {
 
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
+        self.flush_mesh_batch();
         let open = self.open.is_some();
         if let Some(tex) = self.recent_textures.resolve(&self.r.textures, object, written, |textures| {
             match resources::what(object) {
@@ -1402,7 +1884,11 @@ impl Recorder {
     pub(crate) unsafe fn draw(&mut self, work: Work) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if !self.begin() {
+            let is_mesh = matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. });
+            if !is_mesh {
+                self.flush_mesh_batch();
+            }
+            if !self.begin_open() {
                 return;
             }
             let (bits, before) = self.raised(Pipe::Graphics);
@@ -1417,19 +1903,42 @@ impl Recorder {
             self.barriers();
             let r = self.shared();
             let Some(made) = self.graphics_program(bits) else {
+                self.flush_mesh_batch();
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            let (made, quad) = made;
+            let can_batch = is_mesh
+                && multidraw::enabled()
+                && self.asking.is_empty()
+                && !has_explicit_uav_or_structures(&made.plan)
+                && !listing::on()
+                && !listing::watches()
+                && !crash::on();
+            if !can_batch {
+                self.flush_mesh_batch();
+            } else if self.pending_mesh.is_active() {
+                let state_raw = made.state().map_or(0, |s| s.as_raw() as usize);
+                let sig_raw = made.signature.as_ref().map_or(0, |s| s.as_raw() as usize);
+                if state_raw == 0
+                    || sig_raw == 0
+                    || state_raw != self.pending_mesh.state_raw
+                    || sig_raw != self.pending_mesh.sig_raw
+                {
+                    self.flush_mesh_batch();
+                }
+            }
             if let Err(why) = self.bind_targets() {
+                self.flush_mesh_batch();
                 r.why(&why);
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (targets)", None, None, None);
                 return;
             }
-            let (made, quad) = made;
             self.mark_draw();
             let Some(work) = self.fixed_state(made, work) else {
+                self.flush_mesh_batch();
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
@@ -1439,9 +1948,20 @@ impl Recorder {
                 if self.tracker.unsaid() {
                     r.counts.far_windows_unsaid.fetch_add(1, Relaxed);
                     if far_windows_wait() {
+                        self.flush_mesh_batch();
                         self.tracker.memory_shading();
                     }
                 }
+            }
+            if can_batch {
+                // When no mesh batch is open, emit any pending barriers before binding/recording.
+                // When a mesh batch is already open, every barrier source (barriers(), bind_targets(),
+                // far_windows_wait(), caches_flushed(), non-draw begin()) flushed it first.
+                if !self.pending_mesh.is_active() && self.tracker.emit_for(commands(&self.open), self.compute_queue) {
+                    self.invalidate_views();
+                }
+                self.draw_mesh_batched(made, quad, work);
+                return;
             }
             if self.tracker.emit_for(commands(&self.open), self.compute_queue) {
                 self.invalidate_views();
@@ -1485,6 +2005,483 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
+        }
+    }
+
+    /// Emits any buffered mesh draws (`PendingMeshKind::Indirect` or `PendingMeshKind::Direct`)
+    /// via `ExecuteIndirect` (or sequential `DispatchMesh` below `MIN_PACKED`) and clears the batch.
+    #[inline]
+    pub(crate) fn flush_mesh_batch(&mut self) {
+        if !self.pending_mesh.is_active() {
+            return;
+        }
+        self.flush_mesh_batch_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_mesh_batch_slow(&mut self) {
+        let kind = std::mem::replace(&mut self.pending_mesh.kind, PendingMeshKind::Empty);
+        self.pending_mesh.state_raw = 0;
+        self.pending_mesh.sig_raw = 0;
+        self.pending_mesh.view_word_count = 0;
+        if self.open.is_none() {
+            self.pending_mesh.groups_x.clear();
+            self.pending_mesh.payload_words.clear();
+            return;
+        }
+        let r = self.shared();
+        match kind {
+            PendingMeshKind::Empty => {}
+            PendingMeshKind::Indirect { buffer, base_offset, stride, count, .. } => {
+                if count <= 1 {
+                    // SAFETY: live buffer validated when queued; stride12 owned by `Renderer`.
+                    unsafe { commands(&self.open).ExecuteIndirect(r.mesh_sigs.stride12(), 1, &buffer, base_offset, None, 0) };
+                    self.tally.mesh_sequential += 1;
+                } else {
+                    let sig = r.mesh_sigs.dispatch_only(stride);
+                    // SAFETY: live buffer with validated contiguous span; dispatch-only signature owned by `Renderer`.
+                    unsafe { commands(&self.open).ExecuteIndirect(sig, count, &buffer, base_offset, None, 0) };
+                    self.tally.mesh_batches += 1;
+                    self.tally.mesh_indirect_runs += 1;
+                    self.tally.mesh_coalesced += u64::from(count);
+                }
+            }
+            PendingMeshKind::Direct { signature, plan, packed_key } => {
+                let n = self.pending_mesh.groups_x.len();
+                if n == 0 {
+                    self.pending_mesh.payload_words.clear();
+                    return;
+                }
+                match packed_key {
+                    None => {
+                        if n < MIN_PACKED {
+                            let list = commands(&self.open);
+                            for &x in &self.pending_mesh.groups_x {
+                                // SAFETY: PSO, root signature, targets, and roots are bound on the open list.
+                                unsafe { list.DispatchMesh(x, 1, 1) };
+                            }
+                            self.tally.mesh_sequential += n as u64;
+                        } else {
+                            let bytes = (n as u64) * u64::from(DISPATCH_BYTES);
+                            let (at, to) = self.room(bytes, 64);
+                            // SAFETY: `to` has `n * 3` writable 64-byte-aligned u32s in `views.tables`.
+                            unsafe { multidraw::pack_dispatch_only(to, &self.pending_mesh.groups_x) };
+                            // SAFETY: `views.tables` lives for the renderer lifetime; `stride12` modifies no roots.
+                            unsafe {
+                                commands(&self.open).ExecuteIndirect(
+                                    r.mesh_sigs.stride12(),
+                                    n as u32,
+                                    &r.views.tables.resource,
+                                    at,
+                                    None,
+                                    0,
+                                );
+                            }
+                            self.tally.mesh_batches += 1;
+                            self.tally.mesh_packed_runs += 1;
+                            self.tally.mesh_coalesced += n as u64;
+                        }
+                    }
+                    Some(key) => {
+                        let packed_sig = if n >= MIN_PACKED {
+                            r.mesh_sigs.get_or_create_packed(&r.device, &signature, &plan, key)
+                        } else {
+                            None
+                        };
+                        if let Some(packed_sig) = packed_sig {
+                            let bytes = (n as u64) * u64::from(packed_sig.stride);
+                            debug_assert!(bytes <= PIECE);
+                            let (at, to) = self.room(bytes, 64);
+                            // SAFETY: `to` has `n * key.stride_dwords()` writable 64-byte-aligned u32s.
+                            unsafe { multidraw::pack_with_roots(to, key, &self.pending_mesh.payload_words, &self.pending_mesh.groups_x) };
+                            self.keep_alive_sig(&packed_sig);
+                            // SAFETY: `packed_sig` is retained via `Pair::keep_alive`; `views.tables` outlives execution.
+                            unsafe {
+                                commands(&self.open).ExecuteIndirect(
+                                    &packed_sig.signature,
+                                    n as u32,
+                                    &r.views.tables.resource,
+                                    at,
+                                    None,
+                                    0,
+                                );
+                            }
+                            self.sets[0].invalidate_mask(packed_sig.dirty);
+                            self.tally.mesh_batches += 1;
+                            self.tally.mesh_packed_runs += 1;
+                            self.tally.mesh_coalesced += n as u64;
+                        } else {
+                            // Sequential fallback (below `MIN_PACKED` or signature cache refused/full).
+                            let payload_w = key.payload_dwords();
+                            let w0 = key.first.dwords() as usize;
+                            for i in 0..n {
+                                let base = i * payload_w;
+                                // SAFETY: open list has matching graphics root signature bound.
+                                unsafe {
+                                    self.emit_packed_arg(key.first, base);
+                                    if let Some(second) = key.second {
+                                        self.emit_packed_arg(second, base + w0);
+                                    }
+                                    commands(&self.open).DispatchMesh(self.pending_mesh.groups_x[i], 1, 1);
+                                }
+                            }
+                            self.tally.mesh_sequential += n as u64;
+                        }
+                    }
+                }
+                self.pending_mesh.groups_x.clear();
+                self.pending_mesh.payload_words.clear();
+            }
+        }
+    }
+
+    /// Emits one packed root argument from `self.pending_mesh.payload_words[offset..]` onto the
+    /// graphics root while keeping `self.sets[0]` in sync (used on the sequential fallback path).
+    unsafe fn emit_packed_arg(&mut self, arg: PackedArg, offset: usize) {
+        match arg {
+            PackedArg::Cbv { param } => {
+                let lo = self.pending_mesh.payload_words[offset];
+                let hi = self.pending_mesh.payload_words[offset + 1];
+                self.set(0, param, Kind::Constants, u64::from(lo) | (u64::from(hi) << 32));
+            }
+            PackedArg::Srv { param } => {
+                let lo = self.pending_mesh.payload_words[offset];
+                let hi = self.pending_mesh.payload_words[offset + 1];
+                self.set(0, param, Kind::Shader, u64::from(lo) | (u64::from(hi) << 32));
+            }
+            PackedArg::Constants { param, count } => {
+                let n = count as usize;
+                let mut tmp = [0u32; MAX_PACKED_DWORDS];
+                tmp[..n].copy_from_slice(&self.pending_mesh.payload_words[offset..offset + n]);
+                if !self.sets[0].has(param, &tmp[..n]) {
+                    // SAFETY: valid graphics root constant parameter on open list.
+                    unsafe {
+                        commands(&self.open).SetGraphicsRoot32BitConstants(param, count, tmp.as_ptr().cast(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queues a batchable mesh draw (`Work::Groups` or `Work::Indirect { kind: 3 }`) into
+    /// `self.pending_mesh`, coalescing with an active compatible batch or flushing and starting anew.
+    unsafe fn draw_mesh_batched(&mut self, made: &Made, quad: u32, work: Work) {
+        let r = self.shared();
+        let (Some(state), Some(signature)) = (made.state(), made.signature.as_ref()) else {
+            self.flush_mesh_batch();
+            r.counts.left_out.fetch_add(1, Relaxed);
+            return;
+        };
+        // SAFETY: caller guarantees valid graphics context on this thread.
+        let Some(roots) = (unsafe { Pipe::Graphics.roots(self.ctx) }) else {
+            self.flush_mesh_batch();
+            r.why("a draw or dispatch without the engine's layout");
+            r.counts.left_out.fetch_add(1, Relaxed);
+            return;
+        };
+        for i in 0..4 {
+            // SAFETY: as above.
+            unsafe { self.table(Pipe::Graphics, 0, i, &roots) };
+        }
+        let state_raw = state.as_raw() as usize;
+        let sig_raw = signature.as_raw() as usize;
+
+        if !self.pending_mesh.is_active() {
+            // First draw of a new potential batch: bind directly with zero staging overhead.
+            // SAFETY: objects live as long as pipelines; list is open.
+            if !unsafe { self.bind_mesh_first(made, state, signature, &roots, quad) } {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                return;
+            }
+            // SAFETY: caller guarantees valid indirect address / work item.
+            unsafe { self.start_mesh_batch(made, state_raw, sig_raw, signature, work) };
+            return;
+        }
+
+        // Active batch with matching PSO, root signature, targets, fixed state, and zero barriers.
+        // Stage all graphics roots without emitting D3D12 calls so we can diff against `self.sets[0]`.
+        let mut staged = StagedRoots::default();
+        // SAFETY: caller guarantees valid context and tables.
+        if !unsafe { self.stage_graphics_roots(made, &roots, quad, &mut staged) } {
+            self.flush_mesh_batch();
+            r.counts.left_out.fetch_add(1, Relaxed);
+            return;
+        }
+        let diff = staged.diff_against(&self.sets[0]);
+        match work {
+            Work::Indirect { kind: 3, address } => {
+                if diff == StagedDiff::None && matches!(self.pending_mesh.kind, PendingMeshKind::Indirect { .. }) {
+                    let address = r.space.title_address(address);
+                    self.reach("arguments of the card's", address, 20);
+                    let Some((buffer, at)) = r.space.place(address) else {
+                        self.flush_mesh_batch();
+                        r.why("arguments of the card's outside the space");
+                        return;
+                    };
+                    let room = r.space.room(address);
+                    let extended = if let PendingMeshKind::Indirect { buffer_raw, base_offset, room: batch_room, stride, count, .. } = &mut self.pending_mesh.kind {
+                        if buffer.as_raw() as usize == *buffer_raw && (*count as usize) < MAX_BATCH {
+                            if *count == 1 {
+                                let delta = at.checked_sub(*base_offset).and_then(|d| u32::try_from(d).ok());
+                                if let Some(d @ (DISPATCH_BYTES | SLOT16 | SLOT32)) = delta
+                                    && multidraw::argument_fits(*batch_room, 0, 2, d)
+                                {
+                                    *stride = d;
+                                    *count = 2;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                let expected = base_offset.saturating_add(u64::from(*count) * u64::from(*stride));
+                                if at == expected && multidraw::argument_fits(*batch_room, 0, *count as usize + 1, *stride) {
+                                    *count += 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if extended {
+                        if made.plan.may_write_uav() {
+                            self.tracker.drew_uav();
+                        }
+                        self.worked = true;
+                        self.tally.draws += 1;
+                        self.tally.indirect += 1;
+                        return;
+                    }
+                    // Same roots, non-contiguous or different buffer: flush batch and open fresh indirect batch without rebinding roots.
+                    self.flush_mesh_batch();
+                    self.copy_staged_view_words(&staged);
+                    self.begin_indirect_mesh_batch(made, state_raw, sig_raw, buffer, at, room);
+                    return;
+                }
+                // Root changed or switching from Direct -> Indirect: flush, apply changed roots, open fresh indirect batch.
+                self.flush_mesh_batch();
+                // SAFETY: list is open with matching signature.
+                unsafe { self.apply_staged_roots(&staged) };
+                self.copy_staged_view_words(&staged);
+                // SAFETY: caller guarantees valid indirect address.
+                unsafe { self.start_mesh_batch(made, state_raw, sig_raw, signature, work) };
+            }
+            Work::Groups { count } => {
+                if let PendingMeshKind::Direct { packed_key, .. } = &self.pending_mesh.kind
+                    && self.pending_mesh.groups_x.len() < MAX_BATCH
+                {
+                    let packed_key = *packed_key;
+                    let target_key: Option<Option<PackedKey>> = match diff {
+                        StagedDiff::None => Some(packed_key),
+                        StagedDiff::Packed(args, len) => PackedKey::merge(packed_key, &args[..len]).map(Some),
+                        StagedDiff::Incompatible => None,
+                    };
+                    if let Some(target_key) = target_key {
+                        let can_append = match target_key {
+                            None => true,
+                            Some(k) => {
+                                staged.has_arg(k.first)
+                                    && k.second.is_none_or(|s| staged.has_arg(s))
+                                    && upgrade_direct_payload(
+                                        &self.sets[0],
+                                        self.pending_mesh.groups_x.len(),
+                                        packed_key,
+                                        k,
+                                        &mut self.pending_mesh.payload_words,
+                                        &mut self.pending_mesh.upgrade_scratch,
+                                    )
+                            }
+                        };
+                        if can_append {
+                            if let Some(k) = target_key {
+                                let ok0 = staged.append_arg(k.first, &mut self.pending_mesh.payload_words);
+                                let ok1 = k.second.is_none_or(|s| staged.append_arg(s, &mut self.pending_mesh.payload_words));
+                                debug_assert!(ok0 && ok1);
+                                if let PendingMeshKind::Direct { packed_key: slot, .. } = &mut self.pending_mesh.kind {
+                                    *slot = Some(k);
+                                }
+                            }
+                            self.pending_mesh.groups_x.push(count);
+                            if made.plan.may_write_uav() {
+                                self.tracker.drew_uav();
+                            }
+                            self.worked = true;
+                            self.tally.draws += 1;
+                            return;
+                        }
+                    }
+                }
+                // Incompatible root change, batch full, or switching Indirect -> Direct.
+                self.flush_mesh_batch();
+                // SAFETY: list is open with matching signature.
+                unsafe { self.apply_staged_roots(&staged) };
+                self.copy_staged_view_words(&staged);
+                // SAFETY: direct work item.
+                unsafe { self.start_mesh_batch(made, state_raw, sig_raw, signature, work) };
+            }
+            _ => unreachable!("draw_mesh_batched only accepts mesh Work"),
+        }
+    }
+
+    fn copy_staged_view_words(&mut self, staged: &StagedRoots) {
+        self.pending_mesh.view_word_count = staged.view_word_count;
+        for i in 0..staged.view_word_count {
+            self.pending_mesh.view_words[i] = staged.view_words[i];
+        }
+    }
+
+    unsafe fn start_mesh_batch(
+        &mut self,
+        made: &Made,
+        state_raw: usize,
+        sig_raw: usize,
+        signature: &ID3D12RootSignature,
+        work: Work,
+    ) {
+        let r = self.shared();
+        match work {
+            Work::Groups { count } => {
+                self.pending_mesh.groups_x.clear();
+                self.pending_mesh.payload_words.clear();
+                self.pending_mesh.groups_x.push(count);
+                self.pending_mesh.state_raw = state_raw;
+                self.pending_mesh.sig_raw = sig_raw;
+                self.pending_mesh.kind = PendingMeshKind::Direct {
+                    signature: signature.clone(),
+                    plan: made.plan.clone(),
+                    packed_key: None,
+                };
+                if made.plan.may_write_uav() {
+                    self.tracker.drew_uav();
+                }
+                self.worked = true;
+                self.tally.draws += 1;
+            }
+            Work::Indirect { kind: 3, address } => {
+                let address = r.space.title_address(address);
+                self.reach("arguments of the card's", address, 20);
+                let Some((buffer, at)) = r.space.place(address) else {
+                    r.why("arguments of the card's outside the space");
+                    return;
+                };
+                let room = r.space.room(address);
+                self.begin_indirect_mesh_batch(made, state_raw, sig_raw, buffer, at, room);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn begin_indirect_mesh_batch(
+        &mut self,
+        made: &Made,
+        state_raw: usize,
+        sig_raw: usize,
+        buffer: &ID3D12Resource,
+        at: u64,
+        room: u64,
+    ) {
+        let r = self.shared();
+        if !at.is_multiple_of(u64::from(ARGUMENT_ALIGNMENT)) || room < u64::from(DISPATCH_BYTES) {
+            // Unaligned or edge-of-buffer indirect call: emit single command immediately.
+            // SAFETY: live buffer, stride12 owned by `Renderer`.
+            unsafe { commands(&self.open).ExecuteIndirect(r.mesh_sigs.stride12(), 1, buffer, at, None, 0) };
+            self.tally.mesh_sequential += 1;
+        } else {
+            self.pending_mesh.state_raw = state_raw;
+            self.pending_mesh.sig_raw = sig_raw;
+            self.pending_mesh.kind = PendingMeshKind::Indirect {
+                buffer_raw: buffer.as_raw() as usize,
+                buffer: buffer.clone(),
+                base_offset: at,
+                room,
+                stride: 0,
+                count: 1,
+            };
+        }
+        if made.plan.may_write_uav() {
+            self.tracker.drew_uav();
+        }
+        self.worked = true;
+        self.tally.draws += 1;
+        self.tally.indirect += 1;
+    }
+
+    unsafe fn bind_mesh_first(
+        &mut self,
+        made: &Made,
+        state: &ID3D12PipelineState,
+        signature: &ID3D12RootSignature,
+        roots: &Roots,
+        quad: u32,
+    ) -> bool {
+        // SAFETY: objects live as long as pipelines; list is open.
+        unsafe {
+            let list = commands(&self.open);
+            if self.state != state.as_raw() as usize {
+                self.state = state.as_raw() as usize;
+                made.set(list);
+            }
+            if self.sets[0].signature != signature.as_raw() as usize {
+                self.sets[0].anew(signature.as_raw() as usize);
+                list.SetGraphicsRootSignature(signature);
+            }
+        }
+        self.pending_mesh.view_word_count = 0;
+        let plan = &made.plan;
+        if let Some(param) = plan.words_root {
+            self.set(0, param, Kind::VolatileShader, self.r.views.tables.va);
+        }
+        if let Some(param) = plan.system
+            && !self.sets[0].system
+        {
+            self.sets[0].system = true;
+            let value = self.r.views.card(SYSTEM).ptr;
+            self.set(0, param, Kind::Views, value);
+        }
+        for stage in &plan.stages {
+            // SAFETY: caller guarantees valid context and tables.
+            if unsafe { self.stage_into(Pipe::Graphics, 0, roots, plan, stage, quad, None, true) }.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe fn stage_graphics_roots(&mut self, made: &Made, roots: &Roots, quad: u32, staged: &mut StagedRoots) -> bool {
+        let plan = &made.plan;
+        if let Some(param) = plan.words_root {
+            staged.push_value(param, Kind::VolatileShader, self.r.views.tables.va);
+        }
+        if let Some(param) = plan.system {
+            staged.push_value(param, Kind::Views, self.r.views.card(SYSTEM).ptr);
+        }
+        for stage in &plan.stages {
+            // SAFETY: caller guarantees valid context and tables.
+            if unsafe { self.stage_into(Pipe::Graphics, 0, roots, plan, stage, quad, Some(staged), false) }.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe fn apply_staged_roots(&mut self, staged: &StagedRoots) {
+        for &(param, kind, value) in &staged.values[..staged.value_count] {
+            self.set(0, param, kind, value);
+        }
+        for i in 0..staged.const_count {
+            let (param, len, buf) = &staged.consts[i];
+            let words = &buf[..usize::from(*len)];
+            if !self.sets[0].has(*param, words) {
+                // SAFETY: valid graphics root constant parameter on open list.
+                unsafe {
+                    commands(&self.open).SetGraphicsRoot32BitConstants(*param, words.len() as u32, words.as_ptr().cast(), 0);
+                }
+            }
         }
     }
 
@@ -1555,21 +2552,26 @@ impl Recorder {
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
     fn mark_draw(&mut self) {
         if crash::on() {
+            self.flush_mesh_batch();
             let names = self.current_program().map(Program::names).unwrap_or_default();
             self.crumb(|| format!("draw {names}"));
         }
-        if let Some(clock) = clock::running()
-            && let Some(open) = &mut self.open
-        {
+        if let Some(clock) = clock::running() {
             let mut kind = DefaultHasher::new();
             let by_program = clock::wanted() == 2;
             (self.targets_of, by_program.then_some(self.object)).hash(&mut kind);
-            let (bound, recent, program_slot) = (&self.bound, &self.recent, self.program);
-            clock.mark(open, kind.finish() | 1 << 63, || {
-                let to: Vec<String> = bound.iter().map(|b| b.says()).collect();
-                let names = program_slot.filter(|_| by_program).and_then(|(_, b, i)| recent.at(b, i)).map(Program::names).unwrap_or_default();
-                format!("draws {names} to [{}]", to.join(" "))
-            });
+            let mark = kind.finish() | 1 << 63;
+            if self.pending_mesh.is_active() && self.open.as_ref().is_some_and(|o| o.marks.last().copied() != Some(mark)) {
+                self.flush_mesh_batch();
+            }
+            if let Some(open) = &mut self.open {
+                let (bound, recent, program_slot) = (&self.bound, &self.recent, self.program);
+                clock.mark(open, mark, || {
+                    let to: Vec<String> = bound.iter().map(|b| b.says()).collect();
+                    let names = program_slot.filter(|_| by_program).and_then(|(_, b, i)| recent.at(b, i)).map(Program::names).unwrap_or_default();
+                    format!("draws {names} to [{}]", to.join(" "))
+                });
+            }
         }
     }
 
@@ -1876,6 +2878,7 @@ impl Recorder {
         }
         views[8] = ctx!(self, at::DEPTH);
         if self.targets_of != Some((views, colours)) {
+            self.flush_mesh_batch();
             self.targets_of = None;
             self.targets.room();
             self.bound.clear();
@@ -1915,31 +2918,40 @@ impl Recorder {
         let r = self.shared();
         // SAFETY: the caller's; plain settings on a list of ours, with values on our stack.
         unsafe {
-            let list = commands(&self.open);
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
+            let [x, y, w, h, ..] = viewport.map(f32::from_bits);
+            let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
+            let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
+            let stencil: u32 = ctx!(self, at::STENCIL);
+            let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
+            if self.pending_mesh.is_active()
+                && (self.fixed.viewport != Some(viewport)
+                    || self.fixed.scissor != Some(scissor)
+                    || self.fixed.blend != Some(blend)
+                    || self.fixed.stencil != Some(stencil)
+                    || self.fixed.bounds != Some(bounds))
+            {
+                self.flush_mesh_batch();
+            }
+            let list = commands(&self.open);
             if self.fixed.viewport != Some(viewport) {
                 self.fixed.viewport = Some(viewport);
                 let [x, y, w, h, from, to] = viewport.map(f32::from_bits);
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]);
             }
-            let [x, y, w, h, ..] = viewport.map(f32::from_bits);
-            let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
             if self.fixed.scissor != Some(scissor) {
                 self.fixed.scissor = Some(scissor);
                 let [left, top, right, bottom] = scissor;
                 list.RSSetScissorRects(&[RECT { left, top, right, bottom }]);
             }
-            let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
             if self.fixed.blend != Some(blend) {
                 self.fixed.blend = Some(blend);
                 list.OMSetBlendFactor(Some(&blend.map(f32::from_bits)));
             }
-            let stencil: u32 = ctx!(self, at::STENCIL);
             if self.fixed.stencil != Some(stencil) {
                 self.fixed.stencil = Some(stencil);
                 list.OMSetStencilRef(stencil & 0xff);
             }
-            let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
                 self.fixed.bounds = Some(bounds);
                 list.OMSetDepthBounds(f32::from_bits(bounds[0]), f32::from_bits(bounds[1]));
@@ -2323,6 +3335,20 @@ impl Recorder {
         if let Some(buffer) = decoded {
             let record = buffer.record;
             let address = buffer.view.address;
+            // Cross-frame lock-free pinned raw-view cache for stable, non-arena raw buffers
+            // (eliminates per-frame / per-segment ring descriptor recreation across all recording threads).
+            if let Some((slot, va, hit)) = r.views.pinned_raw_buffer(&buffer) {
+                if hit {
+                    self.tally.pinned_raw_hits += 1;
+                }
+                if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
+                    cell.slot = slot;
+                    if cell.va == 0 {
+                        cell.va = va;
+                    }
+                }
+                return slot;
+            }
             // Frame-scoped cache for non-persistent buffer views backed by a stable window
             // (`!space.may_go()`): never caches textures and never caches ephemeral `may_go` buffers.
             if !r.space.may_go(address)
@@ -2594,9 +3620,35 @@ impl Recorder {
 
     /// Sets what one program of a pipeline wants.
     unsafe fn stage(&mut self, pipe: Pipe, n: usize, roots: &Roots, plan: &Plan, stage: &StagePlan, quad: u32) -> Option<()> {
+        // SAFETY: the caller's.
+        unsafe { self.stage_into(pipe, n, roots, plan, stage, quad, None, false) }
+    }
+
+    /// Evaluates one program stage's root parameters, either emitting directly onto the command list
+    /// (`staged == None`) or capturing them into `staged` without mutating D3D12 state.
+    #[expect(clippy::too_many_arguments, reason = "shared stage evaluator for immediate and batched mesh root staging")]
+    unsafe fn stage_into(
+        &mut self,
+        pipe: Pipe,
+        n: usize,
+        roots: &Roots,
+        plan: &Plan,
+        stage: &StagePlan,
+        quad: u32,
+        mut staged: Option<&mut StagedRoots>,
+        record_view_words: bool,
+    ) -> Option<()> {
         let r = self.shared();
         let nothing = r.nothing.va;
         let (_, constants, shader, unordered) = pipe.values();
+        macro_rules! put_root {
+            ($param:expr, $kind:expr, $val:expr) => {
+                match staged.as_deref_mut() {
+                    Some(s) => s.push_value($param, $kind, $val),
+                    None => self.set(n, $param, $kind, $val),
+                }
+            };
+        }
         // SAFETY: the caller's, all the way down.
         unsafe {
             let mut shifts = 0u32;
@@ -2606,24 +3658,24 @@ impl Recorder {
                     None => 0,
                 };
                 shifts |= ((va % 16 / 4) as u32) << (2 * v.shift_index);
-                self.set(n, v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
+                put_root!(v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
             }
             for v in &stage.structures {
                 let at = match roots.table_at(v.slot) {
                     Some(i) => self.structure_of(n, i, v.entry)?,
                     None => 0,
                 };
-                self.set(n, v.param, Kind::Shader, at);
+                put_root!(v.param, Kind::Shader, at);
                 if let Some(param) = v.places {
                     let places = r.rays.beside(at).map_or(nothing, |place| r.rays.pool() + place);
-                    self.set(n, param, Kind::Unordered, places);
+                    put_root!(param, Kind::Unordered, places);
                 }
             }
             if let Some(param) = stage.pool {
-                self.set(n, param, Kind::Unordered, r.rays.pool());
+                put_root!(param, Kind::Unordered, r.rays.pool());
             }
             if let Some(param) = stage.rt_counts {
-                self.set(n, param, Kind::Unordered, r.rays.rt_counts());
+                put_root!(param, Kind::Unordered, r.rays.rt_counts());
             }
             for v in &stage.cbvs {
                 let va = match roots.table_at(v.slot) {
@@ -2641,7 +3693,7 @@ impl Recorder {
                         r.why_of("a program's constants that are nowhere", || format!("entry {} of table {}: {:?} says {}", v.entry, v.slot, c.map(|c| (c.slot, c.short)), r.of_record(c.map_or(0, |c| c.record))));
                     }
                 }
-                self.set(n, v.param, Kind::Constants, if va == 0 { nothing } else { va });
+                put_root!(v.param, Kind::Constants, if va == 0 { nothing } else { va });
             }
             for (all, (first, count), values, kind) in
                 [(&stage.root_srvs, roots.shader, shader, Kind::Shader), (&stage.root_uavs, roots.unordered, unordered, Kind::Unordered)]
@@ -2654,24 +3706,26 @@ impl Recorder {
                         self.reach("a root address", address, 4);
                         va = r.space.va(address);
                     }
-                    self.set(n, v.param, kind, if va == 0 { nothing } else { va });
+                    put_root!(v.param, kind, if va == 0 { nothing } else { va });
                 }
             }
             if !stage.root_cbvs.is_empty() {
                 r.why("a root constant view of the title's");
-                stage.root_cbvs.iter().for_each(|v| self.set(n, v.param, Kind::Constants, nothing));
+                for v in &stage.root_cbvs {
+                    put_root!(v.param, Kind::Constants, nothing);
+                }
             }
             for run in stage.srvs.iter().chain(&stage.uavs) {
                 let (slot, of_run) = self.run(n, roots, run, &stage.halves);
                 shifts |= of_run;
-                self.set(n, run.param, Kind::Views, r.views.card(slot).ptr);
+                put_root!(run.param, Kind::Views, r.views.card(slot).ptr);
             }
             for s in &stage.samplers {
                 // (All of them name the engine's sampler heap itself, by number.)
                 if s.slot != 0xff {
                     r.why("samplers out of a table");
                 }
-                self.set(n, s.param, Kind::Views, r.views.sampler_card(s.first).ptr);
+                put_root!(s.param, Kind::Views, r.views.sampler_card(s.first).ptr);
             }
             let Some(w) = &stage.words else { return Some(()) };
             let mut words = [0u32; 64];
@@ -2704,6 +3758,10 @@ impl Recorder {
             let words = &words[..(w.count as usize).min(64)];
             match w.at {
                 WordsAt::Constants { param } => {
+                    if let Some(s) = staged.as_deref_mut() {
+                        s.push_consts(param, words);
+                        return Some(());
+                    }
                     if self.sets[n].has(param, words) {
                         return Some(());
                     }
@@ -2715,9 +3773,27 @@ impl Recorder {
                     }
                 }
                 WordsAt::View { param } => {
+                    if let Some(s) = staged.as_deref_mut() {
+                        let va = if let Some(prev_va) = self.pending_mesh.find_view_words(param, words)
+                            && self.sets[0].matches_value(param, prev_va)
+                        {
+                            prev_va
+                        } else {
+                            let (at, to) = self.room(256, 256);
+                            std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
+                            r.views.tables.va + at
+                        };
+                        s.push_view_words(param, words, va);
+                        s.push_value(param, Kind::Constants, va);
+                        return Some(());
+                    }
                     let (at, to) = self.room(256, 256);
                     std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
-                    self.set(n, param, Kind::Constants, r.views.tables.va + at);
+                    let va = r.views.tables.va + at;
+                    if record_view_words {
+                        self.pending_mesh.record_view_words(param, words, va);
+                    }
+                    self.set(n, param, Kind::Constants, va);
                 }
             }
         }
@@ -2804,6 +3880,105 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
         (Rectangles::GeometryStage, w) => Some(w),
         (Rectangles::Itself, Work::Vertices { count, instances, first }) => Some(Work::Vertices { count: 2 * count, instances, first: 2 * first }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod multidraw_unit_tests {
+    use super::*;
+    use super::super::multidraw::{RootArgument, RootParameter, SignaturePlan};
+
+    #[test]
+    fn dirty_root_mask_invalidates_modified_views_and_constants_only() {
+        let mut set = Set::default();
+        set.anew(0x42);
+        assert!(!set.has(0, &[1, 2, 3, 4]));
+        assert!(!set.has(1, &[10, 20]));
+        assert!(!set.has_kind(2, Kind::Constants, 0x1000));
+        assert!(!set.has_kind(3, Kind::Views, 0x2000));
+        assert!(!set.has_kind(4, Kind::Shader, 0x3000));
+
+        let params = [
+            RootParameter::Constants(4),
+            RootParameter::Constants(2),
+            RootParameter::Cbv,
+            RootParameter::DescriptorTable,
+            RootParameter::Srv,
+        ];
+        let plan = SignaturePlan::dispatch_mesh(
+            &params,
+            &[RootArgument::Constants { index: 0, offset: 0, count: 4 }, RootArgument::Cbv(2)],
+            40,
+        )
+        .unwrap();
+        set.invalidate_mask(plan.dirty_roots());
+        assert!(!set.matches_words(0, &[1, 2, 3, 4]));
+        assert!(set.matches_words(1, &[10, 20]));
+        assert!(!set.matches_value(2, 0x1000));
+        assert!(set.matches_value(3, 0x2000));
+        assert!(set.matches_value(4, 0x3000));
+    }
+
+    #[test]
+    fn staged_roots_diff_and_payload_upgrade_handle_0_1_and_2_varying_args() {
+        let mut baseline = Set::default();
+        baseline.anew(0x99);
+        assert!(!baseline.has(0, &[100, 101, 102, 103]));
+        assert!(!baseline.has_kind(2, Kind::Constants, 0x4000));
+        assert!(!baseline.has_kind(3, Kind::Views, 0x5000));
+
+        // Identical draw -> None diff.
+        let mut s0 = StagedRoots::default();
+        s0.push_consts(0, &[100, 101, 102, 103]);
+        s0.push_value(2, Kind::Constants, 0x4000);
+        s0.push_value(3, Kind::Views, 0x5000);
+        assert_eq!(s0.diff_against(&baseline), StagedDiff::None);
+
+        // Changing param 0 constants -> 1 packed arg.
+        let mut s1 = StagedRoots::default();
+        s1.push_consts(0, &[200, 201, 202, 203]);
+        s1.push_value(2, Kind::Constants, 0x4000);
+        s1.push_value(3, Kind::Views, 0x5000);
+        let c0 = PackedArg::Constants { param: 0, count: 4 };
+        let cbv2 = PackedArg::Cbv { param: 2 };
+        let StagedDiff::Packed(a1, 1) = s1.diff_against(&baseline) else { panic!("expected 1 arg") };
+        assert_eq!(a1[0], c0);
+
+        let k1 = PackedKey::merge(None, &a1[..1]).unwrap();
+        let mut payload = Vec::new();
+        let mut scratch = Vec::new();
+        // Two baseline draws existed before s1: upgrade None -> k1 backfills 2 copies of baseline.
+        assert!(upgrade_direct_payload(&baseline, 2, None, k1, &mut payload, &mut scratch));
+        assert!(s1.append_arg(k1.first, &mut payload));
+        assert_eq!(payload, vec![100, 101, 102, 103, 100, 101, 102, 103, 200, 201, 202, 203]);
+
+        // Now draw 3 changes BOTH param 0 and param 2 CBV -> upgrade k1 -> k2 interleaves baseline CBV 0x4000.
+        let mut s2 = StagedRoots::default();
+        s2.push_consts(0, &[300, 301, 302, 303]);
+        s2.push_value(2, Kind::Constants, 0x8000);
+        s2.push_value(3, Kind::Views, 0x5000);
+        let StagedDiff::Packed(a2, 2) = s2.diff_against(&baseline) else { panic!("expected 2 args") };
+        let k2 = PackedKey::merge(Some(k1), &a2[..2]).unwrap();
+        assert_eq!((k2.first, k2.second), (c0, Some(cbv2)));
+        assert!(upgrade_direct_payload(&baseline, 3, Some(k1), k2, &mut payload, &mut scratch));
+        assert!(s2.append_arg(k2.first, &mut payload));
+        assert!(s2.append_arg(k2.second.unwrap(), &mut payload));
+        assert_eq!(
+            payload,
+            vec![
+                100, 101, 102, 103, 0x4000, 0,
+                100, 101, 102, 103, 0x4000, 0,
+                200, 201, 202, 203, 0x4000, 0,
+                300, 301, 302, 303, 0x8000, 0,
+            ]
+        );
+
+        // Changing descriptor table param 3 -> Incompatible.
+        let mut s_bad = StagedRoots::default();
+        s_bad.push_consts(0, &[100, 101, 102, 103]);
+        s_bad.push_value(2, Kind::Constants, 0x4000);
+        s_bad.push_value(3, Kind::Views, 0x9999);
+        assert_eq!(s_bad.diff_against(&baseline), StagedDiff::Incompatible);
     }
 }
 
